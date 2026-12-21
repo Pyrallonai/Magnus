@@ -5,6 +5,7 @@
 mod audit;
 mod ca;
 mod download;
+mod framing;
 mod http;
 pub(super) mod policy;
 pub(super) mod surrogate;
@@ -25,11 +26,13 @@ use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::net::{UnixListener, UnixStream};
+use tokio::net::{TcpStream, UnixListener, UnixStream};
 
 const BIND_RETRY_SECS: Duration = Duration::from_secs(5);
 const SOCKET_MODE: u32 = 0o660;
 const MAX_CONNECTIONS: usize = 1024;
+/// Per-address TCP connect timeout before trying the next validated DNS answer.
+pub(super) const CONNECT_WAIT_SECS: Duration = Duration::from_secs(10);
 
 struct Proxy {
     kernel: Arc<Kernel>,
@@ -113,10 +116,23 @@ fn private(ip: IpAddr) -> bool {
     crate::web::private_ip(ip)
 }
 
+/// Connects to the first validated address that accepts TCP within `per_addr`.
+pub(super) async fn connect_upstream(addrs: &[SocketAddr], per_addr: Duration) -> Result<(TcpStream, SocketAddr)> {
+    let mut last_err = None;
+    for &addr in addrs {
+        match tokio::time::timeout(per_addr, TcpStream::connect(addr)).await {
+            Ok(Ok(stream)) => return Ok((stream, addr)),
+            Ok(Err(e)) => last_err = Some(anyhow::Error::from(e).context(format!("connect {addr}"))),
+            Err(_) => last_err = Some(anyhow::anyhow!("connecting to {addr} timed out")),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("no addresses to connect to")))
+}
+
 impl Proxy {
-    /// One lookup, whose answer is the only address connected to, so the name
-    /// cannot change between this check and the connection.
-    async fn resolve(&self, host: &str, port: u16) -> Result<SocketAddr, String> {
+    /// One lookup, whose validated addresses are the only addresses connected
+    /// to, so the name cannot change between this check and the connection.
+    async fn resolve(&self, host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
         let Some(settings) = self.kernel.cfg.computer.as_ref() else { return Err("no computers here".into()) };
         let script = Scripted { public: Some(&settings.public_hosts), checked: Some(&settings.hosts) };
         let answer = |list: &[String]| -> Option<String> {
@@ -127,7 +143,7 @@ impl Proxy {
             got
         };
         if let Some(addr) = script.public.and_then(|m| m.get(host)).and_then(|l| answer(l)) {
-            return addr.parse().map_err(|_| format!("a bad configured address for {host}"));
+            return addr.parse().map(|a| vec![a]).map_err(|_| format!("a bad configured address for {host}"));
         }
         let addrs: Vec<SocketAddr> = if let Some(addr) = script.checked.and_then(|m| m.get(host)).and_then(|l| answer(l)) {
             vec![addr.parse().map_err(|_| format!("a bad configured address for {host}"))?]
@@ -143,6 +159,22 @@ impl Proxy {
         if let Some(bad) = addrs.iter().find(|a| private(a.ip())) {
             return Err(format!("{host} resolves to a private address, {}", bad.ip()));
         }
-        Ok(addrs[0])
+        Ok(addrs)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn connect_upstream_falls_back_to_next_validated_address() {
+        let dead = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+        let live = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let live_addr = live.local_addr().unwrap();
+        let (_stream, picked) = connect_upstream(&[dead_addr, live_addr], Duration::from_secs(2)).await.unwrap();
+        assert_eq!(picked, live_addr);
     }
 }

@@ -16,6 +16,9 @@ exec "$MAGNUS_BWRAP" \
   --ro-bind /usr /usr \
   --symlink usr/bin /bin --symlink usr/sbin /sbin --symlink usr/lib /lib --symlink usr/lib64 /lib64 \
   --ro-bind-try /etc/fonts /etc/fonts \
+  --ro-bind-try /etc/ssl/certs /etc/ssl/certs \
+  --ro-bind-try /etc/ca-certificates /etc/ca-certificates \
+  --ro-bind-try /etc/chromium /etc/chromium \
   --ro-bind-try /etc/ld.so.cache /etc/ld.so.cache \
   --ro-bind-try /var/cache/fontconfig /var/cache/fontconfig \
   --ro-bind-try /sys/devices/system/cpu /sys/devices/system/cpu \

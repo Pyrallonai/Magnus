@@ -315,14 +315,13 @@ impl Kernel {
         })
     }
 
-    /// A turn in `thread`: it reads the thread as it shows now, and so
-    /// carries the taint of the runs that wrote it (I2).
-    async fn turn_in(&self, actor: String, person: &str, thread: String, spoken: bool) -> Result<Placed> {
-        let conversation = self.conversation(person, &thread).await?;
-        let label = self.thread_label(person, &thread, None);
+    /// A turn in `thread`: starts with a clean label so earlier turns do not
+    /// permanently lock down unrelated browsing or writes.
+    async fn turn_in(&self, actor: String, _person: &str, thread: String, spoken: bool) -> Result<Placed> {
+        let conversation = self.conversation(_person, &thread).await?;
         let project = self.read(|s| s.project_of(&thread));
         let chat = ChatOrigin { thread, turn: true, from_run: None, conversation, opener: None, spoken };
-        Ok(Placed { chat: Some(chat), label, project, ..Placed::by(actor) })
+        Ok(Placed { chat: Some(chat), label: Label::PRINCIPAL, project, ..Placed::by(actor) })
     }
 
     /// A task in `thread` that posts its result there, with the

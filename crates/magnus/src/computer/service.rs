@@ -189,12 +189,12 @@ impl Kernel {
     pub(super) async fn after_boot(&self, socket: &Path, id: &str, woke: &Value) {
         self.apply_desktop_theme(socket, id).await;
         if woke["resumed"] != true {
-            // A resumed desktop is running already.
-            self.start_desktop(socket, id).await;
-            // On every cold boot, so a CA change reaches an overlay that stayed.
+            // Install the proxy CA before the desktop starts so Chromium trusts it immediately.
             if let Err(e) = self.trust_computer_ca(socket, id).await {
                 tracing::warn!("computer {id} does not trust its proxy yet: {e:#}");
             }
+            // A resumed desktop is running already.
+            self.start_desktop(socket, id).await;
         }
         if woke["overlay_fresh"] != true {
             return;

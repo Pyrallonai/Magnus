@@ -162,7 +162,7 @@ impl crate::kernel::Kernel {
             format!("Their calls still happened: {}.", done.iter().map(|(n, k)| format!("{n} ×{k}")).collect::<Vec<_>>().join(", "))
         };
         let closing = if final_try {
-            "The same approach gets the same result. If the run goes in circles again, it stops for the person; task_fail ends a task that cannot be done."
+            "The same approach gets the same result. If the run goes in circles again, it stops for the person."
         } else {
             "The same approach gets the same result."
         };

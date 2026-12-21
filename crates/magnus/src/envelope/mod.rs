@@ -11,7 +11,6 @@
 pub mod names;
 pub mod resolve;
 
-use crate::state::Run;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 
@@ -140,21 +139,6 @@ impl Envelope {
     pub fn allows_all(&self, targets: &[Destination]) -> bool {
         !targets.is_empty() && targets.iter().all(|t| self.allows_destination(t))
     }
-}
-
-/// Deterministic check for cross-thread replies to an untrusted external sender:
-/// when a run has read untrusted content AND holds private data from outside
-/// the current thread/app, replying to that sender must be staged as a draft
-/// rather than sent automatically.
-pub fn is_cross_thread_untrusted_reply(run: &Run, current_app: &str) -> bool {
-    if !run.untrusted || !run.private {
-        return false;
-    }
-    if run.private_from.is_empty() {
-        // Private taint came from uploads, commitments, or inherited private context.
-        return true;
-    }
-    run.private_from.iter().any(|src| src != current_app)
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]

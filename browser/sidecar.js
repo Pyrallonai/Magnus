@@ -8,6 +8,7 @@ const net = require('net');
 const fs = require('fs');
 const path = require('path');
 const { chromium } = require('playwright-core');
+process.env.PLAYWRIGHT_CHROMIUM_USE_HEADLESS_NEW = '1';
 const { policy } = require('./destinations');
 
 const arg = n => { const i = process.argv.indexOf(n); return i > 0 ? process.argv[i + 1] : undefined; };
@@ -23,6 +24,13 @@ let epoch = 0;
 const MAX_TEXT = 40000;
 // The widths a page may be drawn at, and the window's height, in pixels.
 const RENDER_MIN_WIDTH = 320, RENDER_MAX_WIDTH = 2560, RENDER_HEIGHT = 860;
+const DEFAULT_SCROLL_PX = 600, MAX_SCROLL_PX = 5000;
+const MAX_ERROR_LINES = 3, MAX_ERROR_CHARS = 500;
+const DEFAULT_USER_AGENT = 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+const STEALTH_ARGS = ['--disable-blink-features=AutomationControlled'];
+const STEALTH_INIT_SCRIPT = () => {
+  Object.defineProperty(navigator, 'webdriver', { get: () => undefined });
+};
 // A click on a busy build box used the whole 10s and failed
 // (browser_navigates_clicks_types_and_screenshots, runs 41930362272,
 // 41902288030, 41929170386) while the same test passed when that box ran
@@ -62,6 +70,36 @@ function hide(filled, text) {
   return [...filled].reduce((t, v) => (v ? t.split(v).join('(hidden)') : t), text);
 }
 
+function formatError(e) {
+  return String((e && e.message) || e).split('\n').slice(0, MAX_ERROR_LINES).join('\n').slice(0, MAX_ERROR_CHARS);
+}
+
+function parseTarget(target) {
+  const m = /^f(\d+)_(e\d+)$/.exec(target);
+  if (m) return { frameIndex: Number(m[1]), ref: target };
+  if (/^e\d+$/.test(target)) return { frameIndex: 0, ref: target };
+  return null;
+}
+
+function trackPages(entry) {
+  entry.context.on('page', newPage => {
+    if (!entry.rendering) {
+      entry.page = newPage;
+      entry.frames = [];
+    }
+  });
+}
+
+function activePage(entry) {
+  if (entry.page && !entry.page.isClosed()) return entry.page;
+  const pages = entry.context.pages().filter(pg => !pg.isClosed());
+  if (pages.length) {
+    entry.page = pages[pages.length - 1];
+    entry.frames = [];
+  }
+  return entry.page;
+}
+
 // Chromium drops a cookie with no expiry when it stops, unless it is set to
 // continue where it left off. A login is often exactly such a cookie.
 function keepSessionCookies() {
@@ -77,13 +115,17 @@ async function vmEntry(run) {
     keepSessionCookies();
     const context = await chromium.launchPersistentContext(vmProfile, {
       executablePath, chromiumSandbox: false, ignoreHTTPSErrors: true,
-      args: ['--disable-dev-shm-usage', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp', '--disable-gpu'],
+      userAgent: DEFAULT_USER_AGENT,
+      args: ['--disable-dev-shm-usage', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp', '--disable-gpu', ...STEALTH_ARGS],
       proxy: { server: vmProxy },
       viewport: { width: 1280, height: 860 }, acceptDownloads: false,
     });
-    r = { context, page: context.pages()[0] || await context.newPage(), filled: new Set() };
+    await context.addInitScript(STEALTH_INIT_SCRIPT);
+    r = { context, page: context.pages()[0] || await context.newPage(), filled: new Set(), frames: [], rendering: 0 };
+    trackPages(r);
     runs.set(run, r);
   }
+  activePage(r);
   return r;
 }
 async function runEntry(run) {
@@ -100,7 +142,7 @@ async function runEntry(run) {
     const launching = chromium.launch({
       executablePath: path.join(__dirname, 'jail.sh'),
       chromiumSandbox: true,
-      args: ['--disable-dev-shm-usage', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp'],
+      args: ['--disable-dev-shm-usage', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp', ...STEALTH_ARGS],
       proxy: { server: `http://127.0.0.1:${JAIL_PROXY_PORT}` },
       env: {
         MAGNUS_BWRAP: bwrap, MAGNUS_CHROME: fs.realpathSync(executablePath), MAGNUS_NODE: process.execPath, MAGNUS_WORK: work,
@@ -114,53 +156,99 @@ async function runEntry(run) {
   const b = await browser;
   let r = runs.get(run);
   if (!r) {
-    const context = await b.newContext({ viewport: { width: 1280, height: 860 }, acceptDownloads: false });
+    const context = await b.newContext({ viewport: { width: 1280, height: 860 }, userAgent: DEFAULT_USER_AGENT, acceptDownloads: false });
     if (at !== epoch) { await context.close().catch(() => {}); throw new Error('The browser was closed.'); }
+    await context.addInitScript(STEALTH_INIT_SCRIPT);
     const p = await context.newPage();
-    r = { context, page: p, filled: new Set() };
+    r = { context, page: p, filled: new Set(), frames: [], rendering: 0 };
+    trackPages(r);
     runs.set(run, r);
   }
+  activePage(r);
   return r;
 }
 
-// Interactive elements get refs [e1], [e2] ... that later calls can target.
-async function snapshot(p, filled) {
+// Serialized into the page by Playwright (`frame.evaluate(collectSnapshot, prefix)`).
+// Must stay self-contained so it runs inside Chromium without module closures.
+function collectSnapshot(prefix) {
+  if (!document.body) return '';
+  let n = 0;
+  const lines = [];
+  const skipTags = new Set(['script', 'style', 'noscript', 'svg', 'template', 'iframe', 'head']);
+  const interactiveTags = new Set(['a', 'button', 'input', 'select', 'textarea', 'summary']);
+  const interactiveRoles = new Set(['button', 'link', 'checkbox', 'tab', 'menuitem', 'option', 'textbox', 'combobox', 'radio', 'switch', 'searchbox', 'slider']);
+  const clearRefs = root => {
+    for (const el of root.children || []) {
+      if (el.hasAttribute && el.hasAttribute('data-magnus-ref')) el.removeAttribute('data-magnus-ref');
+      if (el.shadowRoot) clearRefs(el.shadowRoot);
+      clearRefs(el);
+    }
+  };
+  // A password, one-time code or card field's value is the person's
+  // secret. The snapshot says the field is filled, never what it holds.
+  const secret = el => el.hasAttribute('data-magnus-secret') || (el.tagName === 'INPUT' && el.type === 'password') ||
+    (el.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/).some(t => ['current-password', 'new-password', 'one-time-code', 'cc-number', 'cc-csc'].includes(t) || t.startsWith('cc-exp'));
+  const label = el => (el.getAttribute('aria-label') || el.innerText || el.textContent || (secret(el) ? '' : el.value) || el.placeholder || el.title || el.alt || '').trim().replace(/\s+/g, ' ').slice(0, 120);
+  clearRefs(document.body);
+  const walk = (el, depth, inInteractive) => {
+    if (!(el instanceof Element)) return;
+    const tag = el.tagName.toLowerCase();
+    if (skipTags.has(tag)) return;
+    if (el.hasAttribute('hidden') || el.getAttribute('aria-hidden') === 'true') return;
+    const s = getComputedStyle(el);
+    if (s.display === 'none' || s.visibility === 'hidden') return;
+    const r = el.getBoundingClientRect();
+    // Do not prune display: contents or zero-box wrappers whose children/shadowRoot may render.
+    const selfVisible = s.display === 'contents' || (r.width > 0 && r.height > 0);
+    const role = el.getAttribute('role');
+    const interactive = interactiveTags.has(tag) || interactiveRoles.has(role) || el.isContentEditable;
+    let nextInInteractive = inInteractive;
+    if (interactive && selfVisible) {
+      const ref = (prefix || '') + 'e' + (++n);
+      el.setAttribute('data-magnus-ref', ref);
+      const kind = role || (tag === 'a' ? 'link' : tag === 'input' ? (el.type || 'text') + ' input' : tag);
+      const extra = tag === 'a' && el.href ? ` -> ${el.href}` : (tag === 'input' || tag === 'textarea') && el.value ? (secret(el) ? ' = (hidden)' : ` = "${String(el.value).slice(0, 60)}"`) : '';
+      lines.push(`${'  '.repeat(Math.min(depth, 6))}[${ref}] ${kind} "${label(el)}"${extra}`);
+      nextInInteractive = true;
+    } else if (!inInteractive && selfVisible && /^h[1-6]$/.test(tag)) {
+      lines.push(`${'  '.repeat(Math.min(depth, 6))}${tag}: ${label(el)}`);
+      nextInInteractive = true;
+    } else if (!inInteractive && selfVisible) {
+      const own = [...el.childNodes].filter(c => c.nodeType === 3).map(c => c.textContent.trim()).join(' ').replace(/\s+/g, ' ');
+      if (own) lines.push(`${'  '.repeat(Math.min(depth, 6))}${own.slice(0, 300)}`);
+    }
+    if (el.shadowRoot) {
+      for (const c of el.shadowRoot.children) walk(c, depth + 1, nextInInteractive);
+    }
+    for (const c of el.children) walk(c, depth + 1, nextInInteractive);
+  };
+  walk(document.body, 0, false);
+  return lines.join('\n');
+}
+
+// Interactive elements get refs [e1], [e2] ... (and [f1_e1] ... in child frames)
+// that later calls can target.
+async function snapshotEntry(entry) {
+  const p = activePage(entry);
   visiblePage(p);
-  const tree = await p.evaluate(() => {
-    let n = 0;
-    const lines = [];
-    const vis = el => { const s = getComputedStyle(el); const r = el.getBoundingClientRect(); return s.visibility !== 'hidden' && s.display !== 'none' && r.width > 0 && r.height > 0; };
-    // A password, one-time code or card field's value is the person's
-    // secret. The snapshot says the field is filled, never what it holds.
-    const secret = el => el.hasAttribute('data-magnus-secret') || (el.tagName === 'INPUT' && el.type === 'password') ||
-      (el.getAttribute('autocomplete') || '').toLowerCase().split(/\s+/).some(t => ['current-password', 'new-password', 'one-time-code', 'cc-number', 'cc-csc'].includes(t) || t.startsWith('cc-exp'));
-    const label = el => (el.getAttribute('aria-label') || el.innerText || (secret(el) ? '' : el.value) || el.placeholder || el.title || el.alt || '').trim().replace(/\s+/g, ' ').slice(0, 120);
-    document.querySelectorAll('[data-magnus-ref]').forEach(el => el.removeAttribute('data-magnus-ref'));
-    const walk = (el, depth) => {
-      if (!(el instanceof Element) || !vis(el)) return;
-      const tag = el.tagName.toLowerCase();
-      const role = el.getAttribute('role');
-      const interactive = ['a', 'button', 'input', 'select', 'textarea', 'summary'].includes(tag) || ['button', 'link', 'checkbox', 'tab', 'menuitem', 'option', 'textbox', 'combobox'].includes(role) || el.isContentEditable;
-      if (interactive) {
-        const ref = 'e' + (++n);
-        el.setAttribute('data-magnus-ref', ref);
-        const kind = role || (tag === 'a' ? 'link' : tag === 'input' ? (el.type || 'text') + ' input' : tag);
-        const extra = tag === 'a' && el.href ? ` -> ${el.href}` : (tag === 'input' || tag === 'textarea') && el.value ? (secret(el) ? ' = (hidden)' : ` = "${String(el.value).slice(0, 60)}"`) : '';
-        lines.push(`${'  '.repeat(Math.min(depth, 6))}[${ref}] ${kind} "${label(el)}"${extra}`);
-        if (tag !== 'select') return;
-      } else if (/^h[1-6]$/.test(tag)) {
-        lines.push(`${'  '.repeat(Math.min(depth, 6))}${tag}: ${label(el)}`);
-        return;
-      } else if (['p', 'li', 'td', 'th', 'label', 'span', 'div', 'pre', 'code'].includes(tag)) {
-        const own = [...el.childNodes].filter(c => c.nodeType === 3).map(c => c.textContent.trim()).join(' ').replace(/\s+/g, ' ');
-        if (own) lines.push(`${'  '.repeat(Math.min(depth, 6))}${own.slice(0, 300)}`);
-      }
-      for (const c of el.children) walk(c, depth + 1);
-    };
-    walk(document.body, 0);
-    return lines.join('\n');
-  });
-  const text = hide(filled, `URL: ${p.url()}\nTitle: ${await p.title()}\n\n${tree}`);
+  const main = p.mainFrame();
+  const indexedFrames = [main];
+  const parts = [];
+  const mainTree = await main.evaluate(collectSnapshot, '').catch(() => '');
+  if (mainTree) parts.push(mainTree);
+  for (const f of p.frames()) {
+    if (f === main || f.isDetached()) continue;
+    const url = f.url();
+    if (!url || url === 'about:blank' || !/^(https?:|about:srcdoc)/.test(url)) continue;
+    const idx = indexedFrames.length;
+    const childTree = await f.evaluate(collectSnapshot, `f${idx}_`).catch(() => '');
+    if (childTree) {
+      indexedFrames.push(f);
+      parts.push(`--- Frame ${idx}: ${url} ---\n${childTree}`);
+    }
+  }
+  entry.frames = indexedFrames;
+  const text = hide(entry.filled, `URL: ${p.url()}\nTitle: ${await p.title()}\n\n${parts.join('\n\n')}`);
   return text.length > MAX_TEXT ? text.slice(0, MAX_TEXT) + '\n[page shortened]' : text;
 }
 
@@ -177,8 +265,15 @@ async function refuseIfShown(p, filled) {
   if (shown) throw new Error('this page shows a value that was filled in securely, so it was not captured');
 }
 
-function locate(p, target) {
-  if (/^e\d+$/.test(target)) return p.locator(`[data-magnus-ref="${target}"]`).first();
+function locate(p, target, frames) {
+  const parsed = parseTarget(target);
+  if (parsed) {
+    const frame = parsed.frameIndex === 0 ? p.mainFrame() : (frames && frames[parsed.frameIndex]);
+    if (parsed.frameIndex > 0 && (!frame || frame.isDetached())) {
+      throw new Error('that frame is no longer on the page; take a new snapshot');
+    }
+    return frame.locator(`[data-magnus-ref="${parsed.ref}"]`).first();
+  }
   return p.getByText(target, { exact: false }).first();
 }
 
@@ -212,7 +307,14 @@ async function handle(req) {
   // printed on it, edge to edge; `full_page` photographs all of a page, and
   // `width` draws it that wide.
   if (op === 'render_html') {
-    const q = await (await runEntry(run)).context.newPage();
+    const entry = await runEntry(run);
+    entry.rendering++;
+    let q;
+    try {
+      q = await entry.context.newPage();
+    } finally {
+      entry.rendering--;
+    }
     try {
       const width = Math.round(Number(req.width));
       if (width >= RENDER_MIN_WIDTH && width <= RENDER_MAX_WIDTH) await q.setViewportSize({ width, height: RENDER_HEIGHT });
@@ -229,35 +331,72 @@ async function handle(req) {
   }
   if (op === 'navigate') { website(req.url); if (destinations) await destinations.check(req.url); }
   const entry = await runEntry(run);
-  const p = entry.page;
+  const p = activePage(entry);
   switch (op) {
     case 'navigate': {
-      const resp = await p.goto(req.url, { waitUntil: 'domcontentloaded', timeout: 45000 });
+      const resp = await p.goto(req.url, { waitUntil: 'domcontentloaded', timeout: ACTION_MS });
       // A redirect the proxy refused ends on its refusal.
       if (resp && resp.headers()['x-magnus-refused']) throw new Error(await resp.text());
       await p.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
-      return { status: resp ? resp.status() : null, text: await snapshot(p, entry.filled) };
+      return { status: resp ? resp.status() : null, text: await snapshotEntry(entry) };
     }
-    case 'snapshot': return { text: await snapshot(p, entry.filled) };
-    case 'click': { await locate(p, req.target).click({ timeout: ACTION_MS }); await p.waitForLoadState('domcontentloaded').catch(() => {}); await p.waitForTimeout(500); return { text: await snapshot(p, entry.filled) }; }
+    case 'snapshot': return { text: await snapshotEntry(entry) };
+    case 'click': {
+      await locate(p, req.target, entry.frames).click({ timeout: ACTION_MS });
+      const cur = activePage(entry);
+      await cur.waitForLoadState('domcontentloaded').catch(() => {});
+      await cur.waitForTimeout(500);
+      return { text: await snapshotEntry(entry) };
+    }
     case 'type': {
-      const l = locate(p, req.target); await l.fill(req.text, { timeout: ACTION_MS });
-      if (req.submit) { await l.press('Enter'); await p.waitForLoadState('domcontentloaded').catch(() => {}); await p.waitForTimeout(500); }
-      return { text: await snapshot(p, entry.filled) };
+      const l = locate(p, req.target, entry.frames); await l.fill(req.text, { timeout: ACTION_MS });
+      if (req.submit) {
+        await l.press('Enter');
+        const cur = activePage(entry);
+        await cur.waitForLoadState('domcontentloaded').catch(() => {});
+        await cur.waitForTimeout(500);
+      }
+      return { text: await snapshotEntry(entry) };
     }
     // From the secure form or the vault. The field is marked so no snapshot
     // ever repeats what it holds, whatever kind of input it is.
     case 'fill_secret': {
-      const l = locate(p, req.target);
+      const l = locate(p, req.target, entry.frames);
       await l.evaluate(el => el.setAttribute('data-magnus-secret', ''), undefined, { timeout: ACTION_MS });
       // A code of three digits would blank every page that has those digits.
       if (!req.quiet && typeof req.value === 'string' && req.value.length > 0) entry.filled.add(req.value);
       await l.fill(req.value, { timeout: ACTION_MS });
-      if (req.submit) { await l.press('Enter'); await p.waitForLoadState('domcontentloaded').catch(() => {}); await p.waitForTimeout(500); }
+      if (req.submit) {
+        await l.press('Enter');
+        const cur = activePage(entry);
+        await cur.waitForLoadState('domcontentloaded').catch(() => {});
+        await cur.waitForTimeout(500);
+      }
       return { filled: true };
     }
-    case 'select': { await locate(p, req.target).selectOption(req.value, { timeout: ACTION_MS }); return { text: await snapshot(p, entry.filled) }; }
-    case 'back': { await p.goBack({ timeout: 15000 }).catch(() => {}); return { text: await snapshot(p, entry.filled) }; }
+    case 'select': { await locate(p, req.target, entry.frames).selectOption(req.value, { timeout: ACTION_MS }); return { text: await snapshotEntry(entry) }; }
+    case 'scroll': {
+      const dir = req.direction === 'up' ? -1 : 1;
+      const rawAmount = Number(req.amount);
+      const amount = Number.isFinite(rawAmount) && rawAmount > 0 ? Math.min(rawAmount, MAX_SCROLL_PX) : DEFAULT_SCROLL_PX;
+      const moved = await p.evaluate(dy => {
+        const before = window.scrollY;
+        window.scrollBy(0, dy);
+        return window.scrollY !== before;
+      }, dir * amount).catch(() => false);
+      if (!moved) await p.mouse.wheel(0, dir * amount);
+      await p.waitForTimeout(300);
+      return { text: await snapshotEntry(entry) };
+    }
+    case 'key': {
+      if (!req.key || typeof req.key !== 'string') throw new Error('key is required');
+      await p.keyboard.press(req.key);
+      const cur = activePage(entry);
+      await cur.waitForLoadState('domcontentloaded').catch(() => {});
+      await cur.waitForTimeout(300);
+      return { text: await snapshotEntry(entry) };
+    }
+    case 'back': { await p.goBack({ timeout: 15000 }).catch(() => {}); return { text: await snapshotEntry(entry) }; }
     case 'screenshot': { visiblePage(p); await refuseIfShown(p, entry.filled); const b = await p.screenshot({ type: 'png' }); return { image_b64: b.toString('base64'), text: `URL: ${p.url()}` }; }
     default: return { error: `unknown op ${op}` };
   }
@@ -289,7 +428,7 @@ function createServer(handler = handle, maxBytes = MAX_REQ_BYTES) {
       const line = Buffer.concat(chunks).toString('utf8');
       chunks = [];
       let out;
-      try { out = await handler(JSON.parse(line)); } catch (e) { out = { error: String(e && e.message || e).split('\n')[0] }; }
+      try { out = await handler(JSON.parse(line)); } catch (e) { out = { error: formatError(e) }; }
       conn.end(JSON.stringify(out) + '\n');
     });
   });
@@ -328,4 +467,4 @@ if (require.main === module) {
   }));
 }
 
-module.exports = { hide, createServer, MAX_REQ_BYTES };
+module.exports = { hide, createServer, MAX_REQ_BYTES, formatError, parseTarget, collectSnapshot };

@@ -21,6 +21,8 @@ const SOCKET_DIR: &str = "/run/browser";
 const SOCKET: &str = "/run/browser/s";
 const PROFILE: &str = "/workspace/profile";
 const HOME: &str = "/tmp/browser-home";
+const SIDECAR_LOG: &str = "/tmp/browser-sidecar.log";
+const MAX_SIDECAR_LOG_BYTES: u64 = 1024 * 1024;
 /// Not root: the page process has nothing else on this machine to reach.
 const BROWSER_UID: u32 = 1000;
 const SIDECAR_RESTART_WAIT_SECS: Duration = Duration::from_secs(1);
@@ -32,10 +34,28 @@ const RUN: &str = "vm";
 
 /// Everything the broker may ask. `ping` and `sync` are the host's, for
 /// knowing the VM is up and for flushing the profile before a stop.
-pub const COMMANDS: [&str; 10] = ["navigate", "snapshot", "click", "type", "select", "back", "screenshot", "fill_secret", "close", "render_html"];
+pub const COMMANDS: [&str; 12] = ["navigate", "snapshot", "click", "type", "select", "scroll", "key", "back", "screenshot", "fill_secret", "close", "render_html"];
 
 pub fn is_browser_vm() -> bool {
     std::fs::read_to_string("/proc/cmdline").is_ok_and(|c| c.split_whitespace().any(|a| a == ROLE))
+}
+
+fn open_sidecar_log() -> Stdio {
+    let truncate = std::fs::metadata(SIDECAR_LOG).is_ok_and(|m| m.len() >= MAX_SIDECAR_LOG_BYTES);
+    let mut opts = std::fs::OpenOptions::new();
+    opts.create(true).write(true);
+    if truncate {
+        opts.truncate(true);
+    } else {
+        opts.append(true);
+    }
+    match opts.open(SIDECAR_LOG) {
+        Ok(file) => {
+            let _ = std::os::unix::fs::chown(SIDECAR_LOG, Some(BROWSER_UID), Some(BROWSER_UID));
+            Stdio::from(file)
+        }
+        Err(_) => Stdio::null(),
+    }
 }
 
 fn start_sidecar() -> std::io::Result<std::process::Child> {
@@ -58,7 +78,7 @@ fn start_sidecar() -> std::io::Result<std::process::Child> {
         .env("MAGNUS_VM_PROXY", crate::PROXY_URL)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
+        .stderr(open_sidecar_log())
         .uid(BROWSER_UID)
         .gid(BROWSER_UID);
     cmd.spawn()

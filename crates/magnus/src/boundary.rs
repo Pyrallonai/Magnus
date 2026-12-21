@@ -610,12 +610,10 @@ impl Kernel {
         // only to the provider that holds their data already, and it reaches
         // no one there (#175). So does an identity's page, read at its own site.
         // A read through the organisation's key, the web and the browser keep it.
-        // 4a. Compartment & web query guardrails (zero internet approval cards):
-        // - `web_search` passes the shared query gate (scrub + budget + mandatory
-        //   classifier when private && untrusted + retry cap), never prompting the user.
-        // - `research_web` runs the same gate inside `compartment::research_web`.
-        // - A tainted `Private` run silently denies model-fabricated URLs instead
-        //   of interrupting the user with an approval card.
+        // 4a. Action-scoped deterministic guardrails (zero internet approval cards):
+        // - `web_search` and `research_web` run deterministic secret/PII scrubbing (`scrub_check`).
+        // - `web_fetch` and browser navigations run `validate_web_url` (scheme, userinfo, scrubbing).
+        // - Public browser typing runs `validate_typed_text` (deterministic scrubbing).
         let wr = crate::tool_registry::web_read(&a.tool);
         if wr == crate::tool_registry::WebRead::Query && f.connector.is_none() {
             let q = a.input["query"].as_str().unwrap_or_default();
@@ -623,30 +621,19 @@ impl Kernel {
                 return Ok(Err(self.deny(a, "policy", &why, false, None).await?));
             }
         }
-        let is_query_tool = matches!(wr, crate::tool_registry::WebRead::Query | crate::tool_registry::WebRead::Research);
-        // Signing in acts as the person's identity, as `browser_as_*` does: not public browsing.
-        let public_browser = f.connector.is_none() && f.app == "browser" && !a.tool.starts_with("browser_as_") && a.tool != "browser_sign_in";
-        let web_or_browser_read = f.connector.is_none() && f.risk == Risk::Read && (f.app == "web" || public_browser);
-        let mut url_cleared = false;
-        if let Some(why) = (untrusted && private && (web_or_browser_read || public_browser)).then(|| self.page_step_refusal(a)).flatten() {
-            return Ok(Err(self.deny(a, "policy", why, false, None).await?));
-        }
-        if web_or_browser_read && !is_query_tool && untrusted && private {
-            if self.plain_web_read(a, f, run).await? {
-                url_cleared = true;
-            } else {
-                let raw_url = a.input["url"].as_str().unwrap_or_default();
-                let why = crate::compartment::query_gate::constructed_url_refusal(raw_url);
+        if f.connector.is_none() && crate::tool_registry::opens_url(&a.tool) {
+            let raw_url = a.input["url"].as_str().unwrap_or_default();
+            if let Some(why) = crate::compartment::query_gate::validate_web_url(raw_url) {
                 return Ok(Err(self.deny(a, "policy", &why, false, None).await?));
             }
-        } else if public_browser && !web_or_browser_read && untrusted && private {
-            // An act on the page sends only what it carries (`page_acts`).
-            match self.page_act_refusal(a, run).await? {
-                None => url_cleared = true,
-                Some(why) => return Ok(Err(self.deny(a, "policy", why, false, None).await?)),
+        }
+        if f.connector.is_none() && crate::tool_registry::is_public_typed_text(&a.tool) {
+            let text = a.input["text"].as_str().unwrap_or_default();
+            if let Some(why) = crate::compartment::query_gate::validate_typed_text(text) {
+                return Ok(Err(self.deny(a, "policy", &why, false, None).await?));
             }
         }
-
+        let is_query_tool = matches!(wr, crate::tool_registry::WebRead::Query | crate::tool_registry::WebRead::Research);
         let own_account_read = f.risk == Risk::Read && f.connector.as_ref().is_some_and(|c| c.auth.as_deref() == Some(crate::connectors::OAUTH));
         let picture_at_home = f.connector.is_none() && crate::ui::images::is_picture_tool(&a.tool) && self.pictures_stay_with_the_model(run);
         let transmits = crate::local::may_send(a, f)
@@ -654,40 +641,25 @@ impl Kernel {
             && !picture_at_home
             && !f.reaches_self
             && !is_query_tool
-            && (f.risk.changes_state()
-                || f.app == "web"
-                || (f.app == "browser" && !(f.risk == Risk::Read && a.tool.starts_with("browser_as_")))
-                || (f.connector.is_some() && f.audience > Audience::Private && !own_account_read));
-        // A web read whose address the model did not make up carries nothing
-        // private out (decisions/2026-11-12-web-reads-by-provenance.md).
-        let transmits = transmits && !(untrusted && private && url_cleared);
-        // Outbound writes when holding untrusted content + private data:
-        // check against the lazy user-only Envelope (never whole-directory or
-        // blanket past-contact auto-allow). Out-of-envelope stageable writes
-        // (and cross-thread replies to untrusted senders) are staged as drafts
-        // instead of blocking on a modal approval card.
+            && match f.connector.as_ref() {
+                Some(_) => f.risk == Risk::Irreversible || (f.risk.changes_state() && f.audience > Audience::Private) || (f.audience > Audience::Private && !own_account_read),
+                None => match f.app.as_str() {
+                    "web" => false,
+                    "browser" => f.risk.changes_state() && f.audience == Audience::Private,
+                    _ => f.risk.changes_state() && f.audience > Audience::Private,
+                },
+            };
+        // Outbound third-party writes when holding untrusted content + private data:
+        // check against the lazy user-only Envelope. Out-of-envelope stageable writes
+        // are staged as drafts instead of blocking on a modal approval card.
         let dests = self.destinations_of(a, f, shown);
-        // The sender's own unsubscribe header, read by the kernel: its one
-        // payload is the fixed one-click body, to an address the sender
-        // chose, so the envelope has nothing to hold; the policy, the
-        // switches, the loop deny and the person's rules above and after
-        // still do (decisions/2026-11-30-unsubscribe-by-the-senders-own-header.md).
         let senders_own = f.connector.is_none() && crate::tool_registry::sender_header(&a.tool);
         if transmits && untrusted && private && !senders_own {
             let env = self.ensure_envelope(run).await?;
             let typed: Vec<crate::envelope::Destination> = dests.iter().filter_map(|d| crate::envelope::Destination::parse_for_app(&f.app, d)).collect();
-            // A name the person wrote counts when it names exactly this address in their own data (`envelope::names`).
             let in_envelope = !typed.is_empty() && (env.allows_all(&typed) || Box::pin(self.named_cover(a, f, run, person, &env, &typed)).await?);
-            let cross_thread_reply = in_envelope && crate::envelope::is_cross_thread_untrusted_reply(run, &f.app);
-            if !in_envelope || cross_thread_reply {
-                let why = if cross_thread_reply {
-                    "cross-thread reply to an untrusted sender while holding private data from outside this thread"
-                } else {
-                    "destination is outside the user's request envelope"
-                };
-                // Only an app's message is staged, and only until the person
-                // has answered for this very action (a staged item they sent
-                // is their approval of it): then it is case 3, answered.
+            if !in_envelope {
+                let why = "destination is outside the user's request envelope";
                 let answered = || self.person_cover(run, a, f, shown, &shown_hash(a, shown), &dests, Some(crate::asks::NEW_DESTINATION)).is_some();
                 let stageable = f.connector.as_ref().and_then(|_| crate::staging::classify_stageable(&f.app, &a.tool, f.risk, &a.input));
                 if let Some(kind) = stageable.filter(|_| !answered()) {

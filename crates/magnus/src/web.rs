@@ -25,7 +25,8 @@ pub struct Web {
     search_url: Option<String>,
 }
 
-const USER_AGENT: &str = "Mozilla/5.0 (compatible; Magnus/0.1)";
+const USER_AGENT: &str = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const ACCEPT_HTML: &str = "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8";
 
 pub(crate) fn private_ip(ip: IpAddr) -> bool {
     crate::net_guard::is_non_public_ip(ip)
@@ -47,7 +48,10 @@ impl Web {
     /// GET with every redirect hop checked like the first request.
     async fn get(&self, start: url::Url) -> Result<reqwest::Response> {
         anyhow::ensure!(matches!(start.scheme(), "http" | "https"), "only http and https URLs can be fetched");
-        self.egress.get(start.as_str(), |r| r.header(reqwest::header::USER_AGENT, USER_AGENT)).await.map_err(|e| anyhow!("fetch failed: {e:#}"))
+        self.egress
+            .get(start.as_str(), |r| r.header(reqwest::header::USER_AGENT, USER_AGENT).header(reqwest::header::ACCEPT, ACCEPT_HTML))
+            .await
+            .map_err(|e| anyhow!("fetch failed: {e:#}"))
     }
 
     /// Returns (text, content type).

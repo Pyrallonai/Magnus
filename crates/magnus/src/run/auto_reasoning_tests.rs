@@ -272,3 +272,21 @@ async fn trivial_greetings_short_circuit_to_low_without_calling_model() {
     assert!(f.asked(Asked::Choice).is_empty(), "greeting should not invoke choice LLM");
     s.done().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn auto_reasoning_bumps_one_level_after_context_reset() {
+    let (s, f) = boot(Choice::Calls(json!({ "level": "low" }))).await;
+    for (id, start, expected) in [("r-low", "low", "medium"), ("r-med", "medium", "high"), ("r-high", "high", "high")] {
+        run(&s, id, None, None).await;
+        emit(&s, "kernel", json!({ "kind": "reasoning_chosen", "run": id, "level": start })).await;
+        emit(&s, "kernel", json!({ "kind": "context_reset", "run": id, "from": 0, "to": 1, "signal": "loop", "note": "reset" })).await;
+        let r = current(&s, id);
+        assert_eq!(s.k.reasoning_for(&r).await.unwrap().as_deref(), Some(expected), "{start} -> {expected}");
+    }
+    run(&s, "r-pin", Some("low"), None).await;
+    emit(&s, "kernel", json!({ "kind": "context_reset", "run": "r-pin", "from": 0, "to": 1, "signal": "loop", "note": "reset" })).await;
+    let pinned = current(&s, "r-pin");
+    assert_eq!(s.k.reasoning_for(&pinned).await.unwrap().as_deref(), Some("low"), "explicit user pick must not be overridden");
+    assert!(f.asked(Asked::Choice).is_empty());
+    s.done().await;
+}

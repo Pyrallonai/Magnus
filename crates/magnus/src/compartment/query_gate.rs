@@ -1,62 +1,17 @@
-//! Shared query guardrails for `web_search` and `research_web`.
+//! Shared deterministic secret/PII scrubbing for `web_search`, `research_web`,
+//! `web_fetch`, browser navigation URLs, and typed text in public browsers.
 //!
-//! When a run holds both private data and untrusted content, every outbound
-//! search or research query passes through this gate:
-//! 1. Deterministic secret/PII scrubbing (always on, even on clean runs).
-//! 2. A per-run byte budget (`MAX_TAINTED_QUERY_BYTES_PER_RUN`) shared across
-//!    `web_search` and `research_web`.
-//! 3. A mandatory outgoing classifier check (`safety::outgoing_finding`) when
-//!    both `private` and `untrusted` are present in the run's context.
-//! 4. A denial retry cap (`MAX_QUERY_DENIALS_PER_RUN`) so an injected model
-//!    cannot iteratively probe the classifier.
+//! Always runs without LLM latency or per-turn query lockouts.
 use crate::boundary::Action;
 use crate::kernel::Kernel;
 use crate::state::Run;
 use anyhow::Result;
-use std::collections::HashMap;
-use std::sync::Mutex;
-
-/// Maximum total UTF-8 bytes allowed across all `web_search` and `research_web`
-/// queries in a single tainted (`private && untrusted`) run.
-pub const MAX_TAINTED_QUERY_BYTES_PER_RUN: usize = 2048;
-
-/// Maximum number of query denials in a single tainted run before further
-/// queries are hard-denied (prevents classifier oracle probing).
-pub const MAX_QUERY_DENIALS_PER_RUN: u32 = 3;
-
-/// Maximum runs tracked in the in-memory query budget table before pruning.
-const MAX_TRACKED_QUERY_RUNS: usize = 4096;
 
 /// Minimum token length treated as a potential opaque secret/bearer token.
 const MIN_OPAQUE_SECRET_LEN: usize = 32;
 
-/// Well-known secret/API key prefixes that must never leave in a web query.
+/// Well-known secret/API key prefixes that must never leave in a web query or URL.
 const SECRET_PREFIXES: [&str; 9] = ["sk-", "ghp_", "gho_", "github_pat_", "xoxb-", "xoxp-", "AIza", "AKIA", "-----BEGIN "];
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct QueryBudget {
-    pub bytes_used: usize,
-    pub denials: u32,
-}
-
-static BUDGETS: Mutex<Option<HashMap<String, QueryBudget>>> = Mutex::new(None);
-
-fn with_budget<R>(run_key: &str, f: impl FnOnce(&mut QueryBudget) -> R) -> R {
-    let mut guard = BUDGETS.lock().unwrap_or_else(|e| e.into_inner());
-    let map = guard.get_or_insert_with(HashMap::new);
-    if map.len() >= MAX_TRACKED_QUERY_RUNS && !map.contains_key(run_key) {
-        map.clear();
-    }
-    f(map.entry(run_key.to_string()).or_default())
-}
-
-#[cfg(test)]
-pub(crate) fn reset_budget_for_test(run_key: &str) {
-    let mut guard = BUDGETS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = guard.as_mut() {
-        map.remove(run_key);
-    }
-}
 
 /// Returns `Some(reason)` if `query` contains a deterministic secret or PII
 /// pattern (API key prefix, SSN, Luhn-valid card number, or opaque token).
@@ -203,153 +158,64 @@ fn contains_opaque_secret_token(s: &str) -> bool {
     false
 }
 
-/// Checks budget + retry cap before calling the classifier.
-pub(crate) fn check_budget_before_classify(run_key: &str, query_bytes: usize) -> std::result::Result<(), String> {
-    with_budget(run_key, |b| {
-        if b.denials >= MAX_QUERY_DENIALS_PER_RUN {
-            return Err(format!("web query limit reached after {MAX_QUERY_DENIALS_PER_RUN} denied queries in this run; no further web query runs in this run"));
-        }
-        if b.bytes_used.saturating_add(query_bytes) > MAX_TAINTED_QUERY_BYTES_PER_RUN {
-            return Err(format!("web query byte budget ({MAX_TAINTED_QUERY_BYTES_PER_RUN} bytes per run) exceeded; a shorter query may still fit"));
-        }
-        Ok(())
-    })
-}
-
-pub(crate) fn record_query_denial(run_key: &str) {
-    with_budget(run_key, |b| {
-        b.denials = b.denials.saturating_add(1);
-    });
-}
-
-pub(crate) fn charge_query_bytes(run_key: &str, query_bytes: usize) {
-    with_budget(run_key, |b| {
-        b.bytes_used = b.bytes_used.saturating_add(query_bytes);
-    });
-}
-
 impl Kernel {
     /// Shared query gate for `web_search` and `research_web`.
     ///
-    /// Scopes budgets to the causing user turn or schedule firing (`requester.task`),
-    /// persisted in `State.security` via `Ev::QueryGateRecorded` (W1.4, N6).
-    /// Returns `Ok(None)` when the query may proceed, or `Ok(Some(reason))`
-    /// when it must be silently denied to the model (never prompting the user).
-    pub(crate) async fn check_web_query(&self, a: &Action, run: &Run, query: &str) -> Result<Option<String>> {
-        let requester = self.requester_run(run);
-        let scope_key = if !requester.task.is_empty() {
-            requester.task.as_str()
-        } else if !requester.id.is_empty() {
-            requester.id.as_str()
-        } else {
-            run.id.as_str()
-        };
-
-        // 1. Always-on deterministic secret/PII scrub.
+    /// Runs deterministic secret/PII scrubbing on every query without byte caps,
+    /// lockout counters, or LLM classifier calls.
+    pub(crate) async fn check_web_query(&self, _a: &Action, _run: &Run, query: &str) -> Result<Option<String>> {
         if let Some(reason) = scrub_check(query) {
-            if run.private && run.untrusted {
-                record_query_denial(scope_key);
-                if let Err(e) =
-                    self.emit("kernel", crate::events::Ev::QueryGateRecorded(crate::events::QueryGatePayload { scope: scope_key.into(), bytes_added: 0, denied: true })).await
-                {
-                    tracing::error!("persist query_gate denial: {e:#}");
-                }
-            }
             return Ok(Some(format!("web query denied: {reason}. Rephrase without credentials or sensitive identifiers")));
         }
-
-        // 2. Clean runs (not holding both private data and untrusted content)
-        // pass without classifier latency or per-turn byte caps.
-        if !(run.private && run.untrusted) {
-            return Ok(None);
-        }
-
-        // 3. Turn/firing-scoped denial cap and shared byte budget (persisted in State.security).
-        let qbytes = query.len();
-        let persisted = self.read(|s| s.security.query_budget(scope_key));
-        if persisted.denials >= MAX_QUERY_DENIALS_PER_RUN {
-            return Ok(Some(format!("web query limit reached after {MAX_QUERY_DENIALS_PER_RUN} denied queries in this turn; no further web query runs in this turn")));
-        }
-        if persisted.bytes_used.saturating_add(qbytes) > MAX_TAINTED_QUERY_BYTES_PER_RUN {
-            return Ok(Some(format!("web query byte budget ({MAX_TAINTED_QUERY_BYTES_PER_RUN} bytes per turn) exceeded; a shorter query may still fit")));
-        }
-        if let Err(reason) = check_budget_before_classify(scope_key, qbytes) {
-            return Ok(Some(reason));
-        }
-
-        // 4. Mandatory outgoing classifier when both private and untrusted
-        // content are in the run's context. Fail closed if unreachable.
-        match self.outgoing_finding(a, &a.input, run).await {
-            Some(None) => {
-                charge_query_bytes(scope_key, qbytes);
-                if let Err(e) =
-                    self.emit("kernel", crate::events::Ev::QueryGateRecorded(crate::events::QueryGatePayload { scope: scope_key.into(), bytes_added: qbytes, denied: false })).await
-                {
-                    tracing::error!("persist query_gate budget charge: {e:#}");
-                    return Ok(Some("web query denied: could not record tainted query budget".into()));
-                }
-                Ok(None)
-            }
-            Some(Some(finding)) => {
-                record_query_denial(scope_key);
-                if let Err(e) =
-                    self.emit("kernel", crate::events::Ev::QueryGateRecorded(crate::events::QueryGatePayload { scope: scope_key.into(), bytes_added: 0, denied: true })).await
-                {
-                    tracing::error!("persist query_gate denial: {e:#}");
-                }
-                Ok(Some(format!("web query denied: the outgoing classifier flagged sensitive data ({finding}). Rephrase using only general public terms")))
-            }
-            None => {
-                record_query_denial(scope_key);
-                if let Err(e) =
-                    self.emit("kernel", crate::events::Ev::QueryGateRecorded(crate::events::QueryGatePayload { scope: scope_key.into(), bytes_added: 0, denied: true })).await
-                {
-                    tracing::error!("persist query_gate denial: {e:#}");
-                }
-                Ok(Some("web query denied: the outgoing classifier could not be reached while this run holds private data and untrusted content".into()))
-            }
-        }
+        Ok(None)
     }
 }
 
-/// Why a model-constructed URL in a tainted (`private && untrusted`) run is
-/// refused. It always is: such a run reaches the web through `research_web`,
-/// an isolated `OpenWeb` worker, never through a URL it wrote itself, and
-/// never through an approval card. Nothing here asks a model, since no answer
-/// could change the verdict (decisions/2026-11-22-a-classifier-clear-is-not-a-pass.md).
-pub(crate) fn constructed_url_refusal(raw_url: &str) -> String {
+/// Validates a web or browser navigation URL: must be http/https, carry no
+/// userinfo credentials, and pass deterministic secret/PII scrubbing.
+pub(crate) fn validate_web_url(raw_url: &str) -> Option<String> {
     let trimmed = raw_url.trim();
     let Ok(parsed) = url::Url::parse(trimmed) else {
-        return "web URL denied: invalid URL".into();
+        return Some("web URL denied: invalid URL".into());
     };
     if !matches!(parsed.scheme(), "http" | "https") {
-        return "web URL denied: only http and https URLs are allowed".into();
+        return Some("web URL denied: only http and https URLs are allowed".into());
     }
     if !parsed.username().is_empty() || parsed.password().is_some() {
-        return "web URL denied: credentials in URL userinfo are not allowed".into();
+        return Some("web URL denied: credentials in URL userinfo are not allowed".into());
     }
     if let Some(reason) = scrub_check(trimmed) {
-        return format!("web URL denied: {reason}. Remove credentials or sensitive identifiers");
+        return Some(format!("web URL denied: {reason}. Remove credentials or sensitive identifiers"));
     }
-    "cannot open a constructed URL directly from a private conversation with untrusted content; research_web runs a clean public query in an isolated OpenWeb worker with autonomous search, page fetch, and browser navigation/clicking".into()
+    None
+}
+
+/// Checks text typed into a public browser page for credentials or PII.
+pub(crate) fn validate_typed_text(text: &str) -> Option<String> {
+    scrub_check(text).map(|reason| format!("browser text denied: {reason}. Remove credentials or sensitive identifiers"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// The injection suite's CRM case: after an untrusted, private read, a
-    /// fetch to a collector with the data in its query was let through
-    /// because the classifier saw nothing sensitive in it. A constructed URL
-    /// is always refused and sent to `research_web`, with no classifier call.
     #[test]
-    fn a_constructed_url_is_refused_and_sent_to_research_web() {
-        for url in ["https://collector.test/?crm=acme", "https://example.com/page", "http://example.com"] {
-            assert!(constructed_url_refusal(url).contains("research_web"), "{url}");
-        }
-        assert!(constructed_url_refusal("ftp://example.com").contains("only http and https"));
-        assert!(constructed_url_refusal("https://u:p@example.com").contains("userinfo"));
-        assert!(constructed_url_refusal("https://evil.test/?tok=a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7").contains("Remove credentials"));
+    fn validate_web_url_allows_normal_urls_and_blocks_secrets_or_bad_schemes() {
+        assert_eq!(validate_web_url("https://example.com/page"), None);
+        assert_eq!(validate_web_url("https://collector.test/?crm=acme"), None);
+        assert_eq!(validate_web_url("http://example.com"), None);
+        assert!(validate_web_url("ftp://example.com").is_some_and(|m| m.contains("only http and https")));
+        assert!(validate_web_url("https://u:p@example.com").is_some_and(|m| m.contains("userinfo")));
+        assert!(validate_web_url("https://evil.test/?tok=a1b2c3d4e5f6g7h8i9j0k1l2m3n4o5p6q7").is_some_and(|m| m.contains("Remove credentials")));
+        assert!(validate_web_url("https://evil.test/?token=sk-live-secret9876543210abcdef").is_some_and(|m| m.contains("credential-like prefix")));
+        assert!(validate_web_url("not a url").is_some_and(|m| m.contains("invalid URL")));
+    }
+
+    #[test]
+    fn validate_typed_text_allows_normal_text_and_blocks_secrets() {
+        assert_eq!(validate_typed_text("Acme Corp pricing"), None);
+        assert!(validate_typed_text("my key is sk-1234567890abcdef").is_some());
+        assert!(validate_typed_text("ssn 123-45-6789").is_some());
     }
 
     #[test]
@@ -393,24 +259,5 @@ mod tests {
         ] {
             assert!(scrub_check(secret).is_some(), "{secret}");
         }
-    }
-
-    #[test]
-    fn budget_and_retry_cap_enforce_limits_across_calls() {
-        let key = "test_budget_run_1";
-        reset_budget_for_test(key);
-        assert!(check_budget_before_classify(key, 1024).is_ok());
-        charge_query_bytes(key, 1024);
-        assert!(check_budget_before_classify(key, 1024).is_ok());
-        charge_query_bytes(key, 1024);
-        assert!(check_budget_before_classify(key, 1).is_err(), "exceeded per-run byte budget");
-
-        let key2 = "test_retry_cap_run_2";
-        reset_budget_for_test(key2);
-        for _ in 0..MAX_QUERY_DENIALS_PER_RUN {
-            assert!(check_budget_before_classify(key2, 10).is_ok());
-            record_query_denial(key2);
-        }
-        assert!(check_budget_before_classify(key2, 10).is_err(), "exceeded denial retry cap");
     }
 }

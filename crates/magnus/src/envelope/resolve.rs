@@ -88,9 +88,38 @@ pub fn extract_literal_destinations(prompt: &str) -> (Vec<String>, BTreeSet<Dest
                 named.push(tok.to_string());
                 dests.insert(d);
             }
+        } else if let Some(d) = parse_literal_bare_host(tok) {
+            named.push(tok.to_string());
+            dests.insert(d);
         }
     }
     (named, dests)
+}
+
+/// Common non-domain file extensions excluded when extracting bare hosts from prompts.
+const FILE_EXTENSIONS: &[&str] = &[
+    "pdf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "csv", "txt", "md", "json", "toml", "yaml", "yml", "xml", "html", "htm", "js", "ts", "mjs", "rs", "py", "go", "sh", "png",
+    "jpg", "jpeg", "gif", "svg", "webp", "zip", "tar", "gz", "log", "sql",
+];
+
+fn parse_literal_bare_host(tok: &str) -> Option<Destination> {
+    if tok.contains("://") || tok.contains('@') || tok.contains('/') || tok.starts_with('.') || tok.ends_with('.') || tok.starts_with('#') {
+        return None;
+    }
+    let labels: Vec<&str> = tok.split('.').collect();
+    if labels.len() < 2 {
+        return None;
+    }
+    let tld = labels.last()?.to_ascii_lowercase();
+    if tld.len() < 2 || !tld.bytes().all(|b| b.is_ascii_alphabetic()) || FILE_EXTENSIONS.contains(&tld.as_str()) {
+        return None;
+    }
+    let valid_labels =
+        labels.iter().all(|l| !l.is_empty() && l.len() <= 63 && !l.starts_with('-') && !l.ends_with('-') && l.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+    if !valid_labels {
+        return None;
+    }
+    Destination::parse_host(tok)
 }
 
 fn parse_literal_github_repo(tok: &str) -> Option<Destination> {
@@ -301,5 +330,14 @@ mod tests {
         let prompt2 = "Post to C0123456789 and open PR on AtonoRobotics/magnus-teams";
         assert_eq!(validate_model_candidate(prompt2, "C0123456789"), Some(Destination::parse_slack_channel("default", "C0123456789").unwrap()));
         assert_eq!(validate_model_candidate(prompt2, "AtonoRobotics/magnus-teams"), Some(Destination::parse_github_repo("AtonoRobotics/magnus-teams").unwrap()));
+    }
+
+    #[test]
+    fn bare_hosts_are_extracted_while_file_names_are_skipped() {
+        let (_, dests) = extract_literal_destinations("Check pricing on acme.com and docs.stripe.com, then update report.pdf and notes.md.");
+        assert!(dests.contains(&Destination::parse_host("acme.com").unwrap()));
+        assert!(dests.contains(&Destination::parse_host("docs.stripe.com").unwrap()));
+        assert!(!dests.contains(&Destination::parse_host("report.pdf").unwrap()));
+        assert!(!dests.contains(&Destination::parse_host("notes.md").unwrap()));
     }
 }

@@ -164,6 +164,9 @@ impl Kernel {
         let _one_boot = BOOT.lock().await;
         super::idle::touch(&c.id);
         if client::ask(&socket, Request::Status { id: c.id.clone() }).await?["state"] == "running" {
+            if c.status != Status::Running {
+                self.emit("kernel", Ev::Computer(Change::Started { id: c.id.clone() })).await?;
+            }
             return Ok(());
         }
         if matches!(c.role, Role::Identity { .. }) {

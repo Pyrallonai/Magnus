@@ -6,7 +6,13 @@ use crate::computer::{Computer, Status};
 use std::collections::{BTreeSet, HashMap};
 
 const READ_METHODS: [&str; 2] = ["GET", "HEAD"];
+const PAGE_READ_METHODS: [&str; 3] = ["GET", "HEAD", "OPTIONS"];
 const WEB_PORTS: [u16; 2] = [80, 443];
+
+/// Hosts that frequently appear as XML/license/comment literals inside JS/CSS
+/// bundles and should not consume the learned-host cap.
+const ASSET_NOISE_HOSTS: &[&str] =
+    &["www.w3.org", "w3.org", "schemas.xmlsoap.org", "purl.org", "creativecommons.org", "opensource.org", "spdx.org", "localhost", "example.com", "example.org"];
 
 fn matches(pattern: &str, host: &str) -> bool {
     match pattern.strip_prefix("*.") {
@@ -17,6 +23,17 @@ fn matches(pattern: &str, host: &str) -> bool {
         }
         None => pattern.eq_ignore_ascii_case(host),
     }
+}
+
+/// Whether `host` is the open page's host or one of its subdomains (e.g.
+/// `www.example.com` matches an identity page registered for `example.com`).
+pub(super) fn host_matches_page(page_host: &str, host: &str) -> bool {
+    if page_host.eq_ignore_ascii_case(host) {
+        return true;
+    }
+    host.len() > page_host.len() + 1
+        && host.as_bytes()[host.len() - page_host.len() - 1] == b'.'
+        && host.as_bytes()[host.len() - page_host.len()..].eq_ignore_ascii_case(page_host.as_bytes())
 }
 
 /// Curated host packs a person can add to their computer in one step instead of
@@ -48,6 +65,7 @@ pub fn classify(registries: &[String], c: &Computer, learned: &Learned, live: &d
         return Ok("a throwaway browser");
     }
     let read = READ_METHODS.contains(&method);
+    let page_read = PAGE_READ_METHODS.contains(&method);
     if c.apps.iter().flat_map(|a| &a.hosts).any(|h| matches(h, host)) {
         return Ok("declared by an app");
     }
@@ -61,15 +79,15 @@ pub fn classify(registries: &[String], c: &Computer, learned: &Learned, live: &d
         return if read { Ok("package registry") } else { Err(format!("a package registry is for downloads only, not {method}")) };
     }
     for page in &c.pages {
-        if page.host.eq_ignore_ascii_case(host) || learned.get(&page.id).is_some_and(|hosts| hosts.iter().any(|h| h.eq_ignore_ascii_case(host))) {
-            return if read { Ok("a page the agent opened") } else { Err(format!("a page the agent opened is only read, not {method}")) };
+        if host_matches_page(&page.host, host) || learned.get(&page.id).is_some_and(|hosts| hosts.iter().any(|h| h.eq_ignore_ascii_case(host))) {
+            return if page_read { Ok("a page the agent opened") } else { Err(format!("a page the agent opened is only read, not {method}")) };
         }
     }
     Err(format!("{host} is not a declared destination"))
 }
 
 /// Maximum number of subresource hosts learned per open page.
-pub const MAX_LEARNED_HOSTS_PER_PAGE: usize = 32;
+pub const MAX_LEARNED_HOSTS_PER_PAGE: usize = 96;
 
 /// Exact script/style URLs referenced by an open page's own HTML (1-level-deep
 /// SPA host learning only; off-page URLs fetched by the guest never learn hosts).
@@ -183,9 +201,11 @@ pub fn hosts_from_asset_body(body: &str, remaining_cap: usize) -> BTreeSet<Strin
             let end = rest.find(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | '`' | ')' | ']' | '}' | '<' | '>' | ',' | ';')).unwrap_or(rest.len());
             let candidate = &rest[..end];
             if let Some(host) = url::Url::parse(candidate).ok().and_then(|u| u.host_str().map(|h| h.to_ascii_lowercase())) {
-                hosts.insert(host);
-                if hosts.len() >= remaining_cap {
-                    return hosts;
+                if !ASSET_NOISE_HOSTS.contains(&host.as_str()) {
+                    hosts.insert(host);
+                    if hosts.len() >= remaining_cap {
+                        return hosts;
+                    }
                 }
             }
             rest = &rest[scheme.len()..];
@@ -247,13 +267,30 @@ mod tests {
     }
 
     #[test]
-    fn asset_body_learning_is_capped() {
-        let mut js = String::new();
-        for i in 0..50 {
+    fn asset_body_learning_is_capped_and_skips_noise_hosts() {
+        let mut js = String::from("const ns = 'http://www.w3.org/2000/svg'; const lic = 'https://opensource.org/licenses/MIT';\n");
+        for i in 0..120 {
             js.push_str(&format!("fetch('https://api{i}.example.test/v1');\n"));
         }
         let found = hosts_from_asset_body(&js, MAX_LEARNED_HOSTS_PER_PAGE);
         assert_eq!(found.len(), MAX_LEARNED_HOSTS_PER_PAGE);
+        assert!(!found.contains("www.w3.org"));
+        assert!(!found.contains("opensource.org"));
+    }
+
+    #[test]
+    fn open_page_matches_subdomains_and_allows_options_preflight() {
+        let mut l = Ledger::default();
+        let mut c = computer(&mut l);
+        c.pages.push(OpenPage { id: "p1".into(), host: "news.test".into() });
+        let mut learned = Learned::new();
+        learned.insert("p1".into(), ["api.cdn.test".into()].into());
+        assert!(host_matches_page("news.test", "www.news.test"));
+        assert!(host_matches_page("news.test", "news.test"));
+        assert!(!host_matches_page("news.test", "evil-news.test"));
+        assert!(classify(&[], &c, &learned, &|_| false, "www.news.test", 443, "GET").is_ok());
+        assert!(classify(&[], &c, &learned, &|_| false, "api.cdn.test", 443, "OPTIONS").is_ok());
+        assert!(classify(&[], &c, &learned, &|_| false, "api.cdn.test", 443, "POST").is_err());
     }
 
     /// A source granted to one task is reached while that task runs, and

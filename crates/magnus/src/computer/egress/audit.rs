@@ -4,7 +4,7 @@
 use anyhow::{Context, Result};
 
 /// Maximum concurrent Postgres connections for egress audit writes.
-const EGRESS_AUDIT_POOL_SIZE: usize = 8;
+const EGRESS_AUDIT_POOL_SIZE: usize = 32;
 
 pub fn migrate_sql(role: &str) -> String {
     format!(

@@ -367,6 +367,11 @@ pub(super) static DECLS: &[Decl] = &[
     })
     .doing(BROWSING),
     Decl::tool("browser_select", BROWSE_ACT, Exec::Core(Op::Browser), BROWSER, |_| obj(json!({ "target": target(), "value": { "type": "string" } }), &["target", "value"])).doing(BROWSING),
+    Decl::tool("browser_scroll", BROWSE_ACT, Exec::Core(Op::Browser), BROWSER, |_| {
+        obj(json!({ "direction": { "type": "string", "enum": ["down", "up"] }, "amount": { "type": "integer", "minimum": 1, "maximum": 5000 } }), &["direction"])
+    })
+    .doing(BROWSING),
+    Decl::tool("browser_key", BROWSE_ACT, Exec::Core(Op::Browser), BROWSER, |_| obj(json!({ "key": { "type": "string" } }), &["key"])).doing(BROWSING),
     Decl::tool("browser_back", BROWSE, Exec::Core(Op::Browser), BROWSER, |_| obj(json!({}), &[])).doing(BROWSING).web(WebRead::OpenPage),
     Decl::tool("browser_screenshot", BROWSE, Exec::Core(Op::Browser), BROWSER, |_| obj(json!({}), &[])).doing(BROWSING).web(WebRead::Picture),
     // As a person's signed-in identity: never a shared thread's.
@@ -378,6 +383,11 @@ pub(super) static DECLS: &[Decl] = &[
     })
     .doing(BROWSING),
     Decl::tool("browser_as_select", AS_ACT, Exec::Core(Op::Browser), COMPUTER, |_| as_identity(json!({ "target": target(), "value": { "type": "string" } }), &["target", "value"])).doing(BROWSING),
+    Decl::tool("browser_as_scroll", AS_ACT, Exec::Core(Op::Browser), COMPUTER, |_| {
+        as_identity(json!({ "direction": { "type": "string", "enum": ["down", "up"] }, "amount": { "type": "integer", "minimum": 1, "maximum": 5000 } }), &["direction"])
+    })
+    .doing(BROWSING),
+    Decl::tool("browser_as_key", AS_ACT, Exec::Core(Op::Browser), COMPUTER, |_| as_identity(json!({ "key": { "type": "string" } }), &["key"])).doing(BROWSING),
     Decl::tool("browser_as_back", AS_READ, Exec::Core(Op::Browser), COMPUTER, |_| as_identity(json!({}), &[])).doing(BROWSING),
     Decl::tool("browser_as_screenshot", AS_READ, Exec::Core(Op::Browser), COMPUTER, |_| as_identity(json!({}), &[])).doing(BROWSING),
     Decl::tool("browser_sign_in", mine("browser", Risk::ReversibleWrite), Exec::Core(Op::Browser), COMPUTER, |_| {

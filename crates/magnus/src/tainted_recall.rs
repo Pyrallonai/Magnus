@@ -97,15 +97,10 @@ impl Kernel {
         Ok((out, false, Some(json!({ "untrusted": joined.untrusted, "private": joined.private }))))
     }
 
-    /// Compute the clean-only starting label for a new task (folding only clean
-    /// playbook items and clean open commitments so untrusted items never
-    /// permanently taint clean runs).
-    pub(crate) fn clean_starting_label(&self, person: &str, playbook_version: u64, base: Option<Label>) -> Label {
-        self.read(|s| {
-            let pb = s.playbook_at(person, playbook_version).into_iter().filter(|i| !i.label.untrusted).fold(base.unwrap_or_default(), |l, i| l.join(i.label));
-            let cm = s.arrangements.commitments().values().filter(|c| c.person == person && c.status == "open" && !c.label.untrusted).fold(pb, |l, c| l.join(c.label));
-            s.open_work.open_of(person).filter(|i| !i.label.untrusted).fold(cm, |l, i| l.join(i.label))
-        })
+    /// Return the explicit starting label for a new run without folding
+    /// unrelated background playbook items, commitments, or open work into it.
+    pub(crate) fn clean_starting_label(&self, _person: &str, _playbook_version: u64, base: Option<Label>) -> Label {
+        base.unwrap_or_default()
     }
 }
 

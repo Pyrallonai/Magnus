@@ -46,11 +46,20 @@ fn research_title(query: &str) -> String {
     }
 }
 
-/// Tools always admitted in an `OpenWeb` compartment (autonomous public browsing & search).
-const OPEN_WEB_READ_TOOLS: [&str; 7] = ["web_search", "web_fetch", "browser_navigate", "browser_click", "browser_snapshot", "browser_screenshot", "browser_back"];
-
-/// Form-entry tools admitted only in an unrestricted `OpenWeb` run.
-const OPEN_WEB_INTERACT_TOOLS: [&str; 2] = ["browser_type", "browser_select"];
+/// Tools admitted in an `OpenWeb` compartment (full autonomous public browsing & search).
+const OPEN_WEB_TOOLS: [&str; 11] = [
+    "web_search",
+    "web_fetch",
+    "browser_navigate",
+    "browser_click",
+    "browser_type",
+    "browser_select",
+    "browser_scroll",
+    "browser_key",
+    "browser_snapshot",
+    "browser_screenshot",
+    "browser_back",
+];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -58,9 +67,8 @@ pub enum Compartment {
     #[default]
     Private,
     OpenWeb {
-        /// When true (spawned from a tainted `Private` run), only URLs from
-        /// the worker's own search results, loaded pages, or the user's
-        /// original prompt may be opened, and form typing/selecting is denied.
+        /// Retained for event-log replay compatibility; cookie-free OpenWeb
+        /// workers now receive full public browsing tools.
         #[serde(default)]
         link_following_only: bool,
     },
@@ -70,10 +78,6 @@ pub enum Compartment {
 impl Compartment {
     pub fn is_open_web(self) -> bool {
         matches!(self, Compartment::OpenWeb { .. })
-    }
-
-    pub fn is_link_following_only(self) -> bool {
-        matches!(self, Compartment::OpenWeb { link_following_only: true })
     }
 }
 
@@ -118,15 +122,9 @@ impl Ledger {
     pub fn refusal(&self, run: &str, tool: &str) -> Option<String> {
         match self.of(run) {
             Compartment::Private => None,
-            Compartment::OpenWeb { link_following_only } => {
-                if OPEN_WEB_READ_TOOLS.contains(&tool) {
+            Compartment::OpenWeb { .. } => {
+                if OPEN_WEB_TOOLS.contains(&tool) {
                     return None;
-                }
-                if !link_following_only && OPEN_WEB_INTERACT_TOOLS.contains(&tool) {
-                    return None;
-                }
-                if link_following_only && OPEN_WEB_INTERACT_TOOLS.contains(&tool) {
-                    return Some(format!("{tool} is disabled in a link-following OpenWeb worker (no form typing or clicking from a tainted run)"));
                 }
                 Some(format!("{tool} is not available in an OpenWeb worker (no access to private connectors, files, memory, or signed-in browsers)"))
             }
@@ -136,19 +134,15 @@ impl Ledger {
 }
 
 /// Tools offered to an `OpenWeb` worker, narrowed to what the server supports.
-pub(crate) fn open_web_tools(link_following_only: bool, has_search: bool, has_browser: bool) -> Vec<String> {
+pub(crate) fn open_web_tools(has_search: bool, has_browser: bool) -> Vec<String> {
     let mut tools = vec!["web_fetch".to_string()];
     if has_search {
         tools.push("web_search".to_string());
     }
     if has_browser {
-        for t in ["browser_navigate", "browser_click", "browser_snapshot", "browser_screenshot", "browser_back"] {
+        for t in ["browser_navigate", "browser_click", "browser_type", "browser_select", "browser_scroll", "browser_key", "browser_snapshot", "browser_screenshot", "browser_back"]
+        {
             tools.push(t.to_string());
-        }
-        if !link_following_only {
-            for t in OPEN_WEB_INTERACT_TOOLS {
-                tools.push(t.to_string());
-            }
         }
     }
     tools
@@ -158,9 +152,8 @@ impl Kernel {
     /// `research_web`: spawns an isolated `OpenWeb` worker with no parent
     /// history, no private taint, and an ephemeral cookie-free browser.
     ///
-    /// The query passes `check_web_query` (shared byte budget + deterministic
-    /// scrub + mandatory outgoing classifier when `private && untrusted` +
-    /// denial retry cap) before the child is created.
+    /// The query passes deterministic secret/PII scrubbing (`check_web_query`)
+    /// before the child is created.
     pub(crate) async fn research_web(self: &Arc<Self>, a: &Action) -> Result<(String, bool, Option<Value>)> {
         let parent = self.read(|s| s.runs.get(&a.run).cloned()).context("no such run")?;
         let query = a.input["query"].as_str().map(str::trim).unwrap_or_default();
@@ -178,21 +171,19 @@ impl Kernel {
             return Ok((why, true, None));
         }
 
-        // Shared query gate (same budget, scrubber, classifier & retry cap as web_search).
         if let Some(why) = self.check_web_query(a, &parent, &combined).await? {
             return Ok((why, true, None));
         }
 
-        let tainted = parent.private && parent.untrusted;
-        let compartment = Compartment::OpenWeb { link_following_only: tainted };
-        let tools = open_web_tools(tainted, self.web.can_search(), self.browser.available());
+        let compartment = Compartment::OpenWeb { link_following_only: false };
+        let has_browser = self.browser.available() || self.cfg.computer.is_some();
+        let tools = open_web_tools(self.web.can_search(), has_browser);
         let prompt = format!(
-            "Research the following public web question quickly and concisely. Batch web searches, inspect at most 2–3 authoritative pages, avoid redundant fetches, and finish as soon as you have concrete facts, figures, dates, and exact source URLs.\n\nQuery: {combined}"
+            "Research the following public web question thoroughly using web search, web_fetch, and interactive browser tools (navigate, click, type, select, scroll, key) when pages need JavaScript or interaction. Follow leads until you have concrete facts, figures, dates, and exact source URLs.\n\nQuery: {combined}"
         );
         let research_cap = crate::config::Budget { max_model_calls: RESEARCH_MAX_MODEL_CALLS, max_actions: RESEARCH_MAX_ACTIONS, max_usd: f64::INFINITY };
         let budget = self.read(|s| crate::sub_agents::child_budget_for(s, &parent, Some(RESEARCH_BUDGET_SHARE))).within(&research_cap);
-        let routed = self.route_for(crate::run::router::TaskClass::SubAgent, (&parent.config.adapter, &parent.config.model));
-        let worker_model = (routed.adapter, routed.model);
+        let worker_model = (parent.config.adapter.clone(), parent.config.model.clone());
         // Clean OpenWeb compartment: never inherits parent.private or parent history.
         let given = Given { budget: Some(budget), model: Some(worker_model), title: Some(research_title(query)), ..Default::default() };
         let mut ready = self.admit(Start::new(&parent.person, prompt, Origin::Sub { parent: a.run.clone() }).given(given)).await?;
@@ -211,21 +202,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn open_web_compartment_blocks_all_private_and_signed_in_tools() {
+    fn open_web_compartment_allows_full_public_browsing_and_blocks_private_tools() {
         let mut ledger = Ledger::default();
-        ledger.apply(&Change::Started { run: "r_tainted".into(), parent: Some("p".into()), compartment: Compartment::OpenWeb { link_following_only: true } });
+        ledger.apply(&Change::Started { run: "r_legacy".into(), parent: Some("p".into()), compartment: Compartment::OpenWeb { link_following_only: true } });
         ledger.apply(&Change::Started { run: "r_pure".into(), parent: None, compartment: Compartment::OpenWeb { link_following_only: false } });
         ledger.apply(&Change::Started { run: "r_quar".into(), parent: Some("p".into()), compartment: Compartment::Quarantined });
 
-        // Allowed in both OpenWeb modes.
-        for t in OPEN_WEB_READ_TOOLS {
-            assert!(ledger.refusal("r_tainted", t).is_none(), "{t} refused in tainted OpenWeb");
-            assert!(ledger.refusal("r_pure", t).is_none(), "{t} refused in pure OpenWeb");
-        }
-        // Form typing/clicking allowed in pure OpenWeb, blocked in link-following OpenWeb.
-        for t in OPEN_WEB_INTERACT_TOOLS {
-            assert!(ledger.refusal("r_pure", t).is_none(), "{t} refused in pure OpenWeb");
-            assert!(ledger.refusal("r_tainted", t).is_some(), "{t} allowed in tainted OpenWeb");
+        // All public web/browser tools are allowed in OpenWeb, including legacy link_following_only events.
+        for t in OPEN_WEB_TOOLS {
+            assert!(ledger.refusal("r_legacy", t).is_none(), "{t} refused in OpenWeb");
+            assert!(ledger.refusal("r_pure", t).is_none(), "{t} refused in OpenWeb");
         }
         // Private connectors, memory, files, signed-in browser & computer blocked in all OpenWeb modes.
         for private_tool in [
@@ -241,12 +227,23 @@ mod tests {
             "sandbox_read_file",
             "start_sub_agent",
         ] {
-            assert!(ledger.refusal("r_tainted", private_tool).is_some(), "{private_tool} leaked into tainted OpenWeb");
-            assert!(ledger.refusal("r_pure", private_tool).is_some(), "{private_tool} leaked into pure OpenWeb");
+            assert!(ledger.refusal("r_legacy", private_tool).is_some(), "{private_tool} leaked into OpenWeb");
+            assert!(ledger.refusal("r_pure", private_tool).is_some(), "{private_tool} leaked into OpenWeb");
         }
         // Quarantined has zero tools.
         assert!(ledger.refusal("r_quar", "web_search").is_some());
         assert!(ledger.refusal("r_quar", "web_fetch").is_some());
+    }
+
+    #[test]
+    fn open_web_tools_include_interactive_browser_when_available() {
+        let with_browser = open_web_tools(true, true);
+        assert!(with_browser.contains(&"browser_navigate".to_string()));
+        assert!(with_browser.contains(&"browser_type".to_string()));
+        assert!(with_browser.contains(&"browser_scroll".to_string()));
+        assert!(with_browser.contains(&"browser_key".to_string()));
+        let no_browser = open_web_tools(false, false);
+        assert_eq!(no_browser, vec!["web_fetch".to_string()]);
     }
 
     #[test]

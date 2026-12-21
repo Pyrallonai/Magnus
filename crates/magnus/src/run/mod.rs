@@ -459,7 +459,7 @@ impl Kernel {
             vec![]
         };
         watched.sort();
-        let mut text = harness_text(&who, self.web.can_search(), self.sandboxes.available(), self.browser.available(), &watched);
+        let mut text = harness_text(&who, self.web.can_search(), self.sandboxes.available(), self.browser.available() || self.cfg.computer.is_some(), &watched);
         // How they work, beside their zone, once they set it: what a calendar
         // or scheduling action honours.
         let set = self.read(|s| s.identity.preferences_of(&run.person).cloned());

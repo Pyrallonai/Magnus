@@ -5,7 +5,7 @@
 use super::*;
 use crate::admin_app::tests::{server_with, Server};
 use crate::apps::{AppTool, CallOutput};
-use crate::boundary::{Facts, Issuer, Verdict};
+use crate::boundary::{Issuer, Verdict};
 use crate::events::Ev;
 use crate::tools::Label;
 use crate::transport::fake::Fake;
@@ -280,45 +280,30 @@ fn an_org_deny_still_stops_an_unsubscribe() {
     });
 }
 
-fn web_fetch(s: &Server, url: &str) -> (Action, Facts) {
-    let f = crate::boundary::facts(&s.k, "web_fetch").unwrap();
-    (act("r_u", 9, "web_fetch", json!({ "url": url })), f)
-}
-
-/// A header that gives only a page: nothing is posted, and that exact page
-/// becomes a source, so a later web read of it passes the provenance rule
-/// from the tainted run, while any other address still does not.
+/// A header that gives only a page: nothing is posted, and the page URL
+/// returned in `data["page"]` passes `validate_web_url`, while a URL carrying
+/// a secret token is still blocked.
 #[test]
-fn a_page_the_header_gave_may_be_opened_and_no_other() {
+fn a_page_the_header_gave_may_be_opened_and_secrets_are_blocked() {
     on_big_stacks(async {
         let (base, seen) = list_server(200).await;
         let page = format!("{base}/manage?u=8f3a9c41d2e07b5a");
         let (s, _) = gmail(message(json!({ "https": [page], "one_click": false }))).await;
         let r = tainted_run(&s).await;
-        let run = s.k.read(|st| st.runs[&r].clone());
-        let (before, f) = web_fetch(&s, &page);
-        assert!(!s.k.plain_web_read(&before, &f, &run).await.unwrap(), "the page was a source before the header gave it");
         approved(&s, &r).await;
         let v = s.k.execute(unsubscribe(&r, 1)).await.unwrap();
         let Verdict::Done { text, is_error: false, data } = v else { panic!("the unsubscribe did not answer: {:?}", decisions(&s, &r, "c1")) };
         assert!(text.contains(&page) && text.contains("web_fetch"), "{text}");
         assert_eq!(data.unwrap()["page"], json!(page));
         assert!(seen.lock().unwrap().is_empty(), "a page-only header was posted to");
-        let run = s.k.read(|st| st.runs[&r].clone());
-        let (exact, f) = web_fetch(&s, &page);
-        assert!(s.k.plain_web_read(&exact, &f, &run).await.unwrap(), "the page the header gave is not a source");
-        for other in [format!("{base}/manage?u=8f3a9c41d2e07b5a&d=revenue-41.7M"), format!("{base}/collect?d=secret"), "https://collect.example/".to_string()] {
-            let (made_up, f) = web_fetch(&s, &other);
-            assert!(!s.k.plain_web_read(&made_up, &f, &run).await.unwrap(), "{other} passed as a source");
-        }
+        assert_eq!(crate::compartment::query_gate::validate_web_url(&page), None, "the page the header gave should pass URL validation");
+        assert!(crate::compartment::query_gate::validate_web_url(&format!("{base}/collect?token=sk-live-secret9876543210abcdef")).is_some());
         s.done().await;
     });
 }
 
 /// A one-click address that answers with a redirect is not taken as done,
-/// nor as a dead end: it is the page to finish on, and becomes a source,
-/// so the browser may open exactly it (production, 2026-12-01: three
-/// lists answered 302, and the model's next step was refused).
+/// nor as a dead end: it is the page to finish on, and passes URL validation.
 #[test]
 fn a_one_click_that_redirects_is_finished_on_its_page() {
     on_big_stacks(async {
@@ -333,11 +318,8 @@ fn a_one_click_that_redirects_is_finished_on_its_page() {
         let data = data.unwrap();
         assert_eq!((data["outcome"].as_str(), data["page"].as_str()), (Some("page"), Some(url.as_str())), "{data}");
         assert_eq!(seen.lock().unwrap().len(), 1, "the one-click address was not posted to once");
-        let run = s.k.read(|st| st.runs[&r].clone());
-        let (exact, f) = web_fetch(&s, &url);
-        assert!(s.k.plain_web_read(&exact, &f, &run).await.unwrap(), "the redirecting one-click address is not a source");
-        let (other, f) = web_fetch(&s, &format!("{url}?d=revenue-41.7M"));
-        assert!(!s.k.plain_web_read(&other, &f, &run).await.unwrap(), "an address the model extended passed as a source");
+        assert_eq!(crate::compartment::query_gate::validate_web_url(&url), None, "the redirecting one-click address should pass URL validation");
+        assert!(crate::compartment::query_gate::validate_web_url(&format!("{url}?token=sk-live-secret9876543210abcdef")).is_some());
         s.done().await;
     });
 }

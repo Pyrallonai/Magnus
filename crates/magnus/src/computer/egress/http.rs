@@ -1,24 +1,26 @@
 //! One connection from a computer: HTTP/1.1, plain or inside a CONNECT whose
-//! TLS the proxy ends itself. Every request is decided, recorded and only
-//! then sent, on a new upstream connection pinned to the address checked.
+//! TLS the proxy ends itself. Keep-alive requests inside a CONNECT tunnel are
+//! each decided, recorded, and sent on a fresh upstream connection pinned to
+//! the validated address that answered.
 
 use super::audit::Row;
-use super::{download, policy, surrogate, Proxy};
+use super::framing::{
+    copy_chunked_request, header_has_token, header_value, is_websocket_upgrade, read_chunk_part, read_final_response_head, response_body_mode, rewrite_response_head, status_code,
+    validate_request_body, BodyMode, ChunkState, RequestBody, COPY_BUFFER_BYTES, MAX_HEAD_BYTES,
+};
+use super::{connect_upstream, download, policy, surrogate, Proxy, CONNECT_WAIT_SECS};
 use anyhow::{bail, Context, Result};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::io::{AsyncBufRead, AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
-use tokio::net::{TcpStream, UnixStream};
+use tokio::net::UnixStream;
 
 const HEAD_WAIT_SECS: Duration = Duration::from_secs(30);
 const UPSTREAM_WAIT_SECS: Duration = Duration::from_secs(300);
-const MAX_HEAD_BYTES: usize = 64 << 10;
-const MAX_BODY_BYTES: u64 = 256 << 20;
 const MAX_PAGE_BYTES: usize = 2 << 20;
 const MAX_PAGE_ASSETS_PER_PAGE: usize = 64;
 const MAX_TRACKED_PAGES: usize = 1024;
-const COPY_BUFFER_BYTES: usize = 64 << 10;
 const HOP_BY_HOP: [&str; 8] = ["connection", "proxy-connection", "proxy-authorization", "keep-alive", "te", "trailer", "transfer-encoding", "upgrade"];
 
 pub(super) struct Head {
@@ -78,32 +80,6 @@ async fn read_head(from: &mut (impl AsyncBufRead + Unpin)) -> Result<Option<Head
     Ok(Some(Head { method: method.to_string(), target: target.to_string(), headers }))
 }
 
-fn validated_content_length(head: &Head) -> Result<u64> {
-    anyhow::ensure!(head.header("transfer-encoding").is_none(), "a Transfer-Encoding request body is not carried");
-    let mut lengths = head.headers.iter().filter(|(n, _)| n.eq_ignore_ascii_case("content-length")).map(|(_, v)| v.as_str());
-    let Some(first) = lengths.next() else { return Ok(0) };
-    anyhow::ensure!(lengths.next().is_none(), "multiple Content-Length headers");
-    // Digits only: `u64::from_str` also takes "+12", which a server behind
-    // may read otherwise.
-    anyhow::ensure!(!first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()), "a bad Content-Length");
-    let length: u64 = first.parse().context("a bad Content-Length")?;
-    anyhow::ensure!(length <= MAX_BODY_BYTES, "a request body is too long");
-    Ok(length)
-}
-
-/// A response's head, through the blank line that ends it, written `\r\n`
-/// or a bare `\n`, as a request's head may be (`read_head`).
-async fn read_response_head(from: &mut (impl AsyncBufRead + Unpin)) -> Result<Vec<u8>> {
-    let mut head = Vec::new();
-    loop {
-        let before = head.len();
-        if from.read_until(b'\n', &mut head).await? == 0 || head[before..] == *b"\r\n" || head[before..] == *b"\n" {
-            return Ok(head);
-        }
-        anyhow::ensure!(head.len() <= MAX_HEAD_BYTES, "a response head is too long");
-    }
-}
-
 fn host_header(host: &str, port: u16, tls: bool) -> String {
     let formatted = if host.contains(':') { format!("[{host}]") } else { host.to_string() };
     if (tls && port == 443) || (!tls && port == 80) {
@@ -111,10 +87,6 @@ fn host_header(host: &str, port: u16, tls: bool) -> String {
     } else {
         format!("{formatted}:{port}")
     }
-}
-
-fn rewrite_response_head(without_connection: &str) -> String {
-    format!("{}\r\nConnection: close\r\n\r\n", without_connection.trim_end_matches(['\r', '\n']))
 }
 
 async fn respond(to: &mut (impl AsyncWrite + Unpin), status: &str, extra: &str, body: &str) -> Result<()> {
@@ -172,8 +144,13 @@ pub(super) async fn serve_connection(proxy: Arc<Proxy>, computer: String, conn: 
         let tls = proxy.leaves.server_config_async(proxy.kernel.vault.clone(), computer.clone(), host.clone()).await?;
         let accepted = tokio::time::timeout(HEAD_WAIT_SECS, tokio_rustls::TlsAcceptor::from(tls).accept(stream)).await.context("a TLS handshake took too long")??;
         let mut inner = BufReader::new(accepted);
-        let Some(head) = read_head(&mut inner).await? else { return Ok(()) };
-        return request(&proxy, &computer, &mut inner, head, &host, port, true).await;
+        loop {
+            let Some(head) = read_head(&mut inner).await? else { return Ok(()) };
+            let keep_alive = request(&proxy, &computer, &mut inner, head, &host, port, true).await?;
+            if !keep_alive {
+                return Ok(());
+            }
+        }
     }
     let Ok(url) = url::Url::parse(&first.target) else {
         return respond(&mut stream, "400 Bad Request", "", "a forward proxy takes an absolute URL\n").await;
@@ -182,7 +159,8 @@ pub(super) async fn serve_connection(proxy: Arc<Proxy>, computer: String, conn: 
         return respond(&mut stream, "400 Bad Request", "", "only http here; https goes through CONNECT\n").await;
     };
     let port = url.port_or_known_default().unwrap_or(80);
-    request(&proxy, &computer, &mut stream, Head { target: url[url::Position::BeforePath..].to_string(), ..first }, &host, port, false).await
+    let _ = request(&proxy, &computer, &mut stream, Head { target: url[url::Position::BeforePath..].to_string(), ..first }, &host, port, false).await?;
+    Ok(())
 }
 
 fn audited_path(k: &crate::kernel::Kernel, computer: &str, target: &str) -> String {
@@ -194,8 +172,9 @@ fn audited_path(k: &crate::kernel::Kernel, computer: &str, target: &str) -> Stri
     }
 }
 
-async fn request<S: AsyncRead + AsyncWrite + Unpin>(proxy: &Proxy, computer: &str, stream: &mut BufReader<S>, head: Head, host: &str, port: u16, tls: bool) -> Result<()> {
-    // A form can put a secret in a URL. An identity's browser logs the path only.
+/// Handles one request inside a plain or `CONNECT` stream; returns whether the
+/// client tunnel should stay open for another HTTP/1.1 keep-alive request.
+async fn request<S: AsyncRead + AsyncWrite + Unpin>(proxy: &Arc<Proxy>, computer: &str, stream: &mut BufReader<S>, head: Head, host: &str, port: u16, tls: bool) -> Result<bool> {
     let audited = audited_path(&proxy.kernel, computer, &head.target);
     let row = |phase, address, detail| Row { computer, phase, host, port, method: &head.method, path: &audited, address, detail };
     let decided = proxy.kernel.read(|s| match s.computers.get(computer) {
@@ -209,38 +188,53 @@ async fn request<S: AsyncRead + AsyncWrite + Unpin>(proxy: &Proxy, computer: &st
     });
     let why = match decided {
         Ok(why) => why,
-        Err(reason) => return refuse(proxy, stream.get_mut(), row("refused", None, &reason), &reason).await,
+        Err(reason) => {
+            refuse(proxy, stream.get_mut(), row("refused", None, &reason), &reason).await?;
+            return Ok(false);
+        }
     };
     let (head, scrubber) = match surrogate::swapped(&proxy.kernel, computer, head, host).await {
         Ok(h) => h,
         Err((head, reason)) => {
             let row = Row { computer, phase: "refused", host, port, method: &head.method, path: &audited, address: None, detail: &reason };
-            return refuse(proxy, stream.get_mut(), row, &reason).await;
+            refuse(proxy, stream.get_mut(), row, &reason).await?;
+            return Ok(false);
         }
     };
     let row = |phase, address, detail| Row { computer, phase, host, port, method: &head.method, path: &audited, address, detail };
-    let address = match proxy.resolve(host, port).await {
+    let addresses = match proxy.resolve(host, port).await {
         Ok(a) => a,
-        Err(reason) => return refuse(proxy, stream.get_mut(), row("refused", None, &reason), &reason).await,
+        Err(reason) => {
+            refuse(proxy, stream.get_mut(), row("refused", None, &reason), &reason).await?;
+            return Ok(false);
+        }
     };
-    let shown = address.to_string();
+    let first_shown = addresses[0].to_string();
     // No row, no packet.
-    if let Err(e) = proxy.audit.write(row("intent", Some(&shown), &why)).await {
+    if let Err(e) = proxy.audit.write(row("intent", Some(&first_shown), &why)).await {
         tracing::error!("egress of computer {computer} not sent, its record failed: {e:#}");
-        return respond(stream.get_mut(), "502 Bad Gateway", "", "the request could not be recorded, so it was not sent\n").await;
+        respond(stream.get_mut(), "502 Bad Gateway", "", "the request could not be recorded, so it was not sent\n").await?;
+        return Ok(false);
     }
-    let result = forward(proxy, computer, stream, &head, Upstream { host, port, address, tls }, scrubber).await;
-    let detail = match &result {
-        Ok(status) => status.clone(),
-        Err(e) => format!("{e:#}"),
+    let client_keep_alive = tls && !header_has_token(&head.headers, "connection", "close");
+    let mut head_sent = false;
+    let result = forward(proxy, computer, stream, &head, Upstream { host, port, addresses: &addresses, tls }, scrubber, client_keep_alive, &mut head_sent).await;
+    let (keep_alive, connected_addr, detail) = match &result {
+        Ok(out) => (out.keep_alive, out.address.to_string(), out.status.clone()),
+        Err(e) => (false, first_shown, format!("{e:#}")),
     };
-    if let Err(e) = proxy.audit.write(row("result", Some(&shown), &detail)).await {
-        tracing::warn!("computer {computer}'s egress result was not recorded: {e:#}");
-    }
-    if result.is_err() {
+    let (p_bg, comp_bg, host_bg, method_bg, path_bg) = (Arc::clone(proxy), computer.to_string(), host.to_string(), head.method.clone(), audited);
+    tokio::spawn(async move {
+        let r = Row { computer: &comp_bg, phase: "result", host: &host_bg, port, method: &method_bg, path: &path_bg, address: Some(&connected_addr), detail: &detail };
+        if let Err(e) = p_bg.audit.write(r).await {
+            tracing::warn!("computer {comp_bg}'s egress result was not recorded: {e:#}");
+        }
+    });
+    if result.is_err() && !head_sent {
         respond(stream.get_mut(), "502 Bad Gateway", "", "the destination could not be reached\n").await?;
+        return Ok(false);
     }
-    Ok(())
+    Ok(keep_alive)
 }
 
 /// A refusal is sent at once, and carries the id of its row.
@@ -260,11 +254,57 @@ impl<T: AsyncRead + AsyncWrite + Unpin + Send> Stream for T {}
 struct Upstream<'a> {
     host: &'a str,
     port: u16,
-    address: SocketAddr,
+    addresses: &'a [SocketAddr],
     tls: bool,
 }
 
-/// Sends one request and streams back the answer. Says the status line.
+struct ForwardOut {
+    status: String,
+    address: SocketAddr,
+    keep_alive: bool,
+}
+
+fn record_learned_html(proxy: &Proxy, page: &str, full_url: &str, decoded: &[u8]) {
+    let base = url::Url::parse(full_url).ok();
+    let (hosts, assets) = policy::html_resources(&String::from_utf8_lossy(decoded), base.as_ref());
+    prune_if_needed(proxy, page);
+    let mut learned = proxy.learned.lock().unwrap_or_else(|e| e.into_inner());
+    if can_track_page(&learned, page, MAX_TRACKED_PAGES) {
+        let entry = learned.entry(page.to_string()).or_default();
+        for h in hosts {
+            if entry.len() >= policy::MAX_LEARNED_HOSTS_PER_PAGE {
+                break;
+            }
+            entry.insert(h);
+        }
+    }
+    drop(learned);
+    let mut page_assets = proxy.page_assets.lock().unwrap_or_else(|e| e.into_inner());
+    if can_track_page(&page_assets, page, MAX_TRACKED_PAGES) {
+        let entry = page_assets.entry(page.to_string()).or_default();
+        for url in assets {
+            if entry.len() >= MAX_PAGE_ASSETS_PER_PAGE {
+                break;
+            }
+            entry.insert(url);
+        }
+    }
+}
+
+fn record_learned_asset(proxy: &Proxy, pid: &str, decoded: &[u8]) {
+    prune_if_needed(proxy, pid);
+    let mut learned = proxy.learned.lock().unwrap_or_else(|e| e.into_inner());
+    if can_track_page(&learned, pid, MAX_TRACKED_PAGES) {
+        let entry = learned.entry(pid.to_string()).or_default();
+        let remaining = policy::MAX_LEARNED_HOSTS_PER_PAGE.saturating_sub(entry.len());
+        if remaining > 0 {
+            entry.extend(policy::hosts_from_asset_body(&String::from_utf8_lossy(decoded), remaining));
+        }
+    }
+}
+
+/// Sends one request and streams back the answer with deterministic HTTP/1.1 framing.
+#[allow(clippy::too_many_arguments)]
 async fn forward<S: AsyncRead + AsyncWrite + Unpin>(
     proxy: &Proxy,
     computer: &str,
@@ -272,10 +312,13 @@ async fn forward<S: AsyncRead + AsyncWrite + Unpin>(
     head: &Head,
     to: Upstream<'_>,
     mut scrubber: surrogate::Scrubber,
-) -> Result<String> {
-    let Upstream { host, port, address, tls } = to;
-    let length = validated_content_length(head)?;
-    let tcp = tokio::time::timeout(UPSTREAM_WAIT_SECS, TcpStream::connect(address)).await.context("connecting took too long")??;
+    client_keep_alive: bool,
+    head_sent: &mut bool,
+) -> Result<ForwardOut> {
+    let Upstream { host, port, addresses, tls } = to;
+    let body_framing = validate_request_body(&head.headers)?;
+    let ws_upgrade = is_websocket_upgrade(&head.headers) && !scrubber.active();
+    let (tcp, address) = connect_upstream(addresses, CONNECT_WAIT_SECS).await?;
     let mut upstream: Box<dyn Stream> = if tls {
         let name = rustls::pki_types::ServerName::try_from(host.to_string()).context("a bad host name")?;
         Box::new(
@@ -287,7 +330,7 @@ async fn forward<S: AsyncRead + AsyncWrite + Unpin>(
     } else {
         Box::new(tcp)
     };
-    let page = proxy.kernel.read(|s| s.computers.get(computer).and_then(|c| c.pages.iter().find(|p| p.host.eq_ignore_ascii_case(host)).map(|p| p.id.clone())));
+    let page = proxy.kernel.read(|s| s.computers.get(computer).and_then(|c| c.pages.iter().find(|p| policy::host_matches_page(&p.host, host)).map(|p| p.id.clone())));
     let full_url = {
         let scheme = if tls { "https" } else { "http" };
         if head.target.starts_with("http://") || head.target.starts_with("https://") {
@@ -304,11 +347,13 @@ async fn forward<S: AsyncRead + AsyncWrite + Unpin>(
         None
     };
     let host_value = host_header(host, port, tls);
-    let mut out = format!("{} {} HTTP/1.1\r\nHost: {host_value}\r\nConnection: close\r\n", head.method, head.target);
+    let conn_hdr = if ws_upgrade { "Upgrade" } else { "close" };
+    let mut out = format!("{} {} HTTP/1.1\r\nHost: {host_value}\r\nConnection: {conn_hdr}\r\n", head.method, head.target);
+    if ws_upgrade {
+        out.push_str("Upgrade: websocket\r\n");
+    }
     for (name, value) in &head.headers {
         let lower = name.to_ascii_lowercase();
-        // Plain text, so a page's markup or referenced script/style can be read
-        // for what it loads. A compressed answer could repeat a credential where it cannot be seen.
         if lower == "host"
             || lower == "content-length"
             || HOP_BY_HOP.contains(&lower.as_str())
@@ -318,57 +363,188 @@ async fn forward<S: AsyncRead + AsyncWrite + Unpin>(
         }
         out.push_str(&format!("{name}: {value}\r\n"));
     }
-    // The length as read, not as the computer wrote it.
-    if head.header("content-length").is_some() {
-        out.push_str(&format!("Content-Length: {length}\r\n"));
+    match body_framing {
+        RequestBody::Fixed(length) if head.header("content-length").is_some() => out.push_str(&format!("Content-Length: {length}\r\n")),
+        RequestBody::Chunked => out.push_str("Transfer-Encoding: chunked\r\n"),
+        RequestBody::Fixed(_) => {}
     }
     out.push_str("\r\n");
     upstream.write_all(out.as_bytes()).await?;
-    if length > 0 {
-        let mut body = (&mut *stream).take(length);
-        tokio::time::timeout(UPSTREAM_WAIT_SECS, tokio::io::copy(&mut body, &mut upstream)).await.context("sending the request body took too long")??;
+    match body_framing {
+        RequestBody::Fixed(length) if length > 0 => {
+            let mut body = (&mut *stream).take(length);
+            tokio::time::timeout(UPSTREAM_WAIT_SECS, tokio::io::copy(&mut body, &mut upstream)).await.context("sending the request body took too long")??;
+        }
+        RequestBody::Chunked => copy_chunked_request(stream, &mut upstream, UPSTREAM_WAIT_SECS).await?,
+        RequestBody::Fixed(_) => {}
     }
     upstream.flush().await?;
 
     let mut from_upstream = BufReader::new(upstream);
-    let response_head = tokio::time::timeout(HEAD_WAIT_SECS, read_response_head(&mut from_upstream)).await.context("the destination took too long to answer")??;
+    let response_head = read_final_response_head(&mut from_upstream, HEAD_WAIT_SECS, ws_upgrade).await?;
     let text = String::from_utf8_lossy(&response_head).into_owned();
     let status = text.lines().next().unwrap_or_default().to_string();
+    let code = status_code(&text);
+
+    if ws_upgrade && code == "101" {
+        *head_sent = true;
+        stream.get_mut().write_all(&response_head).await?;
+        stream.get_mut().flush().await?;
+        let _ = tokio::io::copy_bidirectional(stream, &mut from_upstream).await;
+        return Ok(ForwardOut { status, address, keep_alive: false });
+    }
+
     let ctype_line = text.lines().find(|l| l.to_ascii_lowercase().starts_with("content-type:")).map(|l| l.to_ascii_lowercase()).unwrap_or_default();
     let is_html = ctype_line.contains("html");
     let is_script_or_css = ctype_line.contains("javascript") || ctype_line.contains("ecmascript") || ctype_line.contains("text/css");
-    // Putting a surrogate back changes the length; the closing connection ends it.
-    let keep = |l: &&str| !l.to_ascii_lowercase().starts_with("connection:") && !(scrubber.active() && l.to_ascii_lowercase().starts_with("content-length:"));
+    let body_mode = response_body_mode(&head.method, code, &text);
+    let mut keep_alive = client_keep_alive && body_mode != BodyMode::UntilEof && !scrubber.active();
+    let conn_reply = if keep_alive { "keep-alive" } else { "close" };
+    // Putting a surrogate back changes length and chunk boundaries; Connection: close ends it.
+    let keep = |l: &&str| {
+        let lower = l.to_ascii_lowercase();
+        !lower.starts_with("connection:") && !(scrubber.active() && (lower.starts_with("content-length:") || lower.starts_with("transfer-encoding:")))
+    };
     let without_connection: String = scrubber.text(&text.split_inclusive('\n').filter(keep).collect::<String>());
-    stream.get_mut().write_all(rewrite_response_head(&without_connection).as_bytes()).await?;
+    let rewritten_head = rewrite_response_head(&without_connection, conn_reply);
 
-    let mut seen = Vec::new();
-    let code = status.split_whitespace().nth(1).unwrap_or_default();
-    let header = |name: &str| text.lines().find_map(|l| l.split_once(':').filter(|(n, _)| n.trim().eq_ignore_ascii_case(name)).map(|(_, v)| v.trim().to_string()));
     if matches!(code, "301" | "302" | "303" | "307" | "308") {
-        if let Some(location) = header("location") {
+        if let Some(location) = header_value(&text, "location") {
             download::redirected(computer, &full_url, &location);
         }
     }
-    let chunked = header("transfer-encoding").is_some_and(|v| v.to_ascii_lowercase().contains("chunked"));
+    let chunked = matches!(body_mode, BodyMode::Chunked);
     let mut download = (head.method == "GET" && code == "200").then(|| download::BodyHash::new(chunked));
-    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
-    loop {
-        let n = tokio::time::timeout(UPSTREAM_WAIT_SECS, from_upstream.read(&mut buffer)).await.context("the destination stopped answering")??;
-        if n == 0 {
-            break;
+    // Buffer HTML for an open page before flushing so Chromium's preload scanner
+    // does not race ahead of subresource host learning and trigger 403s.
+    let buffer_html_first = is_html && page.is_some() && !scrubber.active();
+    if !buffer_html_first {
+        *head_sent = true;
+        stream.get_mut().write_all(rewritten_head.as_bytes()).await?;
+    }
+    let mut seen = Vec::new();
+    let mut flushed_html = false;
+    let mut pending_out = Vec::new();
+    match body_mode {
+        BodyMode::None => {}
+        BodyMode::Fixed(length) => {
+            let mut left = length;
+            let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+            while left > 0 {
+                let want = (left as usize).min(buffer.len());
+                let n = tokio::time::timeout(UPSTREAM_WAIT_SECS, from_upstream.read(&mut buffer[..want])).await.context("the destination stopped answering")??;
+                if n == 0 {
+                    break;
+                }
+                left -= n as u64;
+                if let Some(hash) = &mut download {
+                    hash.push(&buffer[..n]);
+                }
+                if ((is_html && page.is_some()) || (is_script_or_css && asset_page.is_some())) && seen.len() < MAX_PAGE_BYTES {
+                    seen.extend_from_slice(&buffer[..n]);
+                }
+                if buffer_html_first && !flushed_html {
+                    pending_out.extend_from_slice(&buffer[..n]);
+                    if seen.len() >= MAX_PAGE_BYTES {
+                        if let Some(pid) = page.as_deref() {
+                            record_learned_html(proxy, pid, &full_url, &seen);
+                        }
+                        *head_sent = true;
+                        stream.get_mut().write_all(rewritten_head.as_bytes()).await?;
+                        stream.get_mut().write_all(&pending_out).await?;
+                        pending_out.clear();
+                        flushed_html = true;
+                    }
+                } else {
+                    let clean = scrubber.push(&buffer[..n]);
+                    stream.get_mut().write_all(&clean).await?;
+                }
+            }
+            if left > 0 {
+                keep_alive = false;
+            }
         }
-        if let Some(hash) = &mut download {
-            hash.push(&buffer[..n]);
+        BodyMode::Chunked => {
+            let mut state = ChunkState::default();
+            let mut part = Vec::new();
+            while let Some(is_payload) = read_chunk_part(&mut from_upstream, &mut state, UPSTREAM_WAIT_SECS, &mut part).await? {
+                if let Some(hash) = &mut download {
+                    hash.push(&part);
+                }
+                if is_payload && ((is_html && page.is_some()) || (is_script_or_css && asset_page.is_some())) && seen.len() < MAX_PAGE_BYTES {
+                    seen.extend_from_slice(&part);
+                }
+                if scrubber.active() {
+                    if is_payload {
+                        let clean = scrubber.push(&part);
+                        stream.get_mut().write_all(&clean).await?;
+                    }
+                } else if buffer_html_first && !flushed_html {
+                    pending_out.extend_from_slice(&part);
+                    if seen.len() >= MAX_PAGE_BYTES {
+                        if let Some(pid) = page.as_deref() {
+                            record_learned_html(proxy, pid, &full_url, &seen);
+                        }
+                        *head_sent = true;
+                        stream.get_mut().write_all(rewritten_head.as_bytes()).await?;
+                        stream.get_mut().write_all(&pending_out).await?;
+                        pending_out.clear();
+                        flushed_html = true;
+                    }
+                } else {
+                    stream.get_mut().write_all(&part).await?;
+                }
+            }
         }
-        if ((is_html && page.is_some()) || (is_script_or_css && asset_page.is_some())) && seen.len() < MAX_PAGE_BYTES {
-            seen.extend_from_slice(&buffer[..n]);
+        BodyMode::UntilEof => {
+            let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+            loop {
+                let n = tokio::time::timeout(UPSTREAM_WAIT_SECS, from_upstream.read(&mut buffer)).await.context("the destination stopped answering")??;
+                if n == 0 {
+                    break;
+                }
+                if let Some(hash) = &mut download {
+                    hash.push(&buffer[..n]);
+                }
+                if ((is_html && page.is_some()) || (is_script_or_css && asset_page.is_some())) && seen.len() < MAX_PAGE_BYTES {
+                    seen.extend_from_slice(&buffer[..n]);
+                }
+                if buffer_html_first && !flushed_html {
+                    pending_out.extend_from_slice(&buffer[..n]);
+                    if seen.len() >= MAX_PAGE_BYTES {
+                        if let Some(pid) = page.as_deref() {
+                            record_learned_html(proxy, pid, &full_url, &seen);
+                        }
+                        *head_sent = true;
+                        stream.get_mut().write_all(rewritten_head.as_bytes()).await?;
+                        stream.get_mut().write_all(&pending_out).await?;
+                        pending_out.clear();
+                        flushed_html = true;
+                    }
+                } else {
+                    let clean = scrubber.push(&buffer[..n]);
+                    stream.get_mut().write_all(&clean).await?;
+                }
+            }
         }
-        let clean = scrubber.push(&buffer[..n]);
-        stream.get_mut().write_all(&clean).await?;
+    }
+    if buffer_html_first && !flushed_html && !seen.is_empty() {
+        if let Some(pid) = page.as_deref() {
+            record_learned_html(proxy, pid, &full_url, &seen);
+        }
+        flushed_html = true;
+    }
+    if !*head_sent {
+        *head_sent = true;
+        stream.get_mut().write_all(rewritten_head.as_bytes()).await?;
+    }
+    if !pending_out.is_empty() {
+        stream.get_mut().write_all(&pending_out).await?;
     }
     let rest = scrubber.finish();
-    stream.get_mut().write_all(&rest).await?;
+    if !rest.is_empty() {
+        stream.get_mut().write_all(&rest).await?;
+    }
     stream.get_mut().flush().await?;
     if let Some(sha256) = download.and_then(download::BodyHash::finish) {
         let mut hosts = vec![host.to_string()];
@@ -377,47 +553,16 @@ async fn forward<S: AsyncRead + AsyncWrite + Unpin>(
             tracing::warn!("computer {computer}: a download was not recorded, so it cannot be installed: {e:#}");
         }
     }
-    if let Some(page) = page {
-        if is_html && !seen.is_empty() {
-            let base = url::Url::parse(&full_url).ok();
-            let (hosts, assets) = policy::html_resources(&String::from_utf8_lossy(&seen), base.as_ref());
-            prune_if_needed(proxy, &page);
-            let mut learned = proxy.learned.lock().unwrap_or_else(|e| e.into_inner());
-            if can_track_page(&learned, &page, MAX_TRACKED_PAGES) {
-                let entry = learned.entry(page.clone()).or_default();
-                for h in hosts {
-                    if entry.len() >= policy::MAX_LEARNED_HOSTS_PER_PAGE {
-                        break;
-                    }
-                    entry.insert(h);
-                }
-            }
-            drop(learned);
-            let mut page_assets = proxy.page_assets.lock().unwrap_or_else(|e| e.into_inner());
-            if can_track_page(&page_assets, &page, MAX_TRACKED_PAGES) {
-                let entry = page_assets.entry(page).or_default();
-                for url in assets {
-                    if entry.len() >= MAX_PAGE_ASSETS_PER_PAGE {
-                        break;
-                    }
-                    entry.insert(url);
-                }
-            }
+    if let Some(pid) = page.as_deref() {
+        if is_html && !flushed_html && !seen.is_empty() {
+            record_learned_html(proxy, pid, &full_url, &seen);
         }
-    } else if let Some(pid) = asset_page {
+    } else if let Some(pid) = asset_page.as_deref() {
         if is_script_or_css && !seen.is_empty() {
-            prune_if_needed(proxy, &pid);
-            let mut learned = proxy.learned.lock().unwrap_or_else(|e| e.into_inner());
-            if can_track_page(&learned, &pid, MAX_TRACKED_PAGES) {
-                let entry = learned.entry(pid).or_default();
-                let remaining = policy::MAX_LEARNED_HOSTS_PER_PAGE.saturating_sub(entry.len());
-                if remaining > 0 {
-                    entry.extend(policy::hosts_from_asset_body(&String::from_utf8_lossy(&seen), remaining));
-                }
-            }
+            record_learned_asset(proxy, pid, &seen);
         }
     }
-    Ok(status)
+    Ok(ForwardOut { status, address, keep_alive })
 }
 
 fn can_track_page<V>(map: &std::collections::HashMap<String, V>, page: &str, max_pages: usize) -> bool {
@@ -467,29 +612,28 @@ mod tests {
     }
 
     #[test]
-    fn duplicate_content_length_and_transfer_encoding_are_rejected() {
-        let dup = Head { method: "POST".into(), target: "/".into(), headers: vec![("Content-Length".into(), "4".into()), ("content-length".into(), "8".into())] };
-        assert!(validated_content_length(&dup).is_err());
+    fn duplicate_content_length_and_transfer_encoding_are_checked() {
+        let dup = vec![("Content-Length".into(), "4".into()), ("content-length".into(), "8".into())];
+        assert!(validate_request_body(&dup).is_err());
 
-        let te = Head { method: "POST".into(), target: "/".into(), headers: vec![("Transfer-Encoding".into(), "gzip".into())] };
-        assert!(validated_content_length(&te).is_err());
+        let te = vec![("Transfer-Encoding".into(), "gzip".into())];
+        assert!(validate_request_body(&te).is_err());
 
-        let ok = Head { method: "POST".into(), target: "/".into(), headers: vec![("Content-Length".into(), "12".into())] };
-        assert_eq!(validated_content_length(&ok).unwrap(), 12);
+        let chunked = vec![("Transfer-Encoding".into(), "chunked".into())];
+        assert_eq!(validate_request_body(&chunked).unwrap(), RequestBody::Chunked);
+
+        let ok = vec![("Content-Length".into(), "12".into())];
+        assert_eq!(validate_request_body(&ok).unwrap(), RequestBody::Fixed(12));
     }
 
-    /// A Content-Length is ASCII digits and nothing else: `u64::from_str`
-    /// alone takes a sign.
     #[test]
     fn a_content_length_is_digits_only() {
         for bad in ["+12", "-0", "", " 12", "1_2", "١٢"] {
-            let h = Head { method: "POST".into(), target: "/".into(), headers: vec![("Content-Length".into(), bad.into())] };
-            assert!(validated_content_length(&h).is_err(), "{bad:?} was taken as a length");
+            let h = vec![("Content-Length".into(), bad.into())];
+            assert!(validate_request_body(&h).is_err(), "{bad:?} was taken as a length");
         }
     }
 
-    /// A response head ends at its blank line, written either way, and the
-    /// body after it is left to be read.
     #[tokio::test]
     async fn a_response_head_ends_at_a_bare_blank_line_too() {
         for (raw, head) in [
@@ -497,7 +641,7 @@ mod tests {
             (&b"HTTP/1.1 200 OK\nContent-Type: text/plain\n\nbody"[..], &b"HTTP/1.1 200 OK\nContent-Type: text/plain\n\n"[..]),
         ] {
             let mut from = BufReader::new(raw);
-            assert_eq!(read_response_head(&mut from).await.unwrap(), head);
+            assert_eq!(super::super::framing::read_response_head(&mut from).await.unwrap(), head);
             let mut rest = String::new();
             from.read_to_string(&mut rest).await.unwrap();
             assert_eq!(rest, "body", "the head took the body");
@@ -506,9 +650,15 @@ mod tests {
 
     #[test]
     fn rewrite_response_head_handles_crlf_lf_and_utf8() {
-        assert_eq!(rewrite_response_head("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n"), "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n");
-        assert_eq!(rewrite_response_head("HTTP/1.1 200 OK\nContent-Type: text/plain\n\n"), "HTTP/1.1 200 OK\nContent-Type: text/plain\r\nConnection: close\r\n\r\n");
-        assert_eq!(rewrite_response_head("HTTP/1.1 200 OK\r\nX-Note: caf\u{00e9}"), "HTTP/1.1 200 OK\r\nX-Note: caf\u{00e9}\r\nConnection: close\r\n\r\n");
+        assert_eq!(
+            rewrite_response_head("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\n", "close"),
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n"
+        );
+        assert_eq!(
+            rewrite_response_head("HTTP/1.1 200 OK\nContent-Type: text/plain\n\n", "keep-alive"),
+            "HTTP/1.1 200 OK\nContent-Type: text/plain\r\nConnection: keep-alive\r\n\r\n"
+        );
+        assert_eq!(rewrite_response_head("HTTP/1.1 200 OK\r\nX-Note: caf\u{00e9}", "close"), "HTTP/1.1 200 OK\r\nX-Note: caf\u{00e9}\r\nConnection: close\r\n\r\n");
     }
 
     #[test]

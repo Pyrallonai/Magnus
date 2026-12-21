@@ -3,9 +3,15 @@
 //! Keeps turn/firing-scoped `query_gate` budgets and every `safety::BLOCKED` hash
 //! across server restarts without volatile `static Mutex` resets.
 
-use crate::compartment::query_gate::QueryBudget;
 use crate::events::{QueryGatePayload, SafetyBlockedPayload};
 use std::collections::{HashMap, VecDeque};
+
+/// Historical per-scope web query budget counters replayed from `Ev::QueryGateRecorded`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct QueryBudget {
+    pub bytes_used: usize,
+    pub denials: usize,
+}
 
 /// Maximum tracked scopes/entries retained in memory before oldest-first pruning.
 const MAX_PERSISTED_SECURITY_ENTRIES: usize = 4096;

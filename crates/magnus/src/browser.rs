@@ -17,6 +17,8 @@ const START_TRIES: u32 = 100;
 const ANSWER_WAIT_SECS: Duration = Duration::from_secs(90);
 /// Largest one-line JSON reply accepted from the browser sidecar.
 const MAX_BROWSER_REPLY_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum characters logged per line from the browser sidecar's stderr.
+const MAX_SIDECAR_LOG_CHARS: usize = 500;
 
 /// The browser sidecar's settings (`[browser]`).
 #[derive(Deserialize, Clone, Debug)]
@@ -84,8 +86,19 @@ impl Browser {
         if let Some(h) = &self.host.home {
             cmd.env("HOME", h);
         }
-        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
-        let child = crate::spawn::spawn(cmd).context("start the browser sidecar")?;
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = crate::spawn::spawn(cmd).context("start the browser sidecar")?;
+        if let Some(stderr) = child.stderr.take() {
+            std::thread::spawn(move || {
+                use std::io::BufRead;
+                for line in std::io::BufReader::new(stderr).lines().map_while(std::result::Result::ok) {
+                    let trimmed: String = line.chars().take(MAX_SIDECAR_LOG_CHARS).collect();
+                    if !trimmed.is_empty() {
+                        tracing::warn!("browser sidecar: {trimmed}");
+                    }
+                }
+            });
+        }
         *self.child.lock().unwrap_or_else(|e| e.into_inner()) = Some(child);
         for _ in 0..START_TRIES {
             if tokio::net::UnixStream::connect(&self.socket).await.is_ok() {

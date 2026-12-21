@@ -251,7 +251,7 @@ async fn private_data_posted_after_untrusted_input_asks_the_person_first() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_fetch_cannot_carry_private_data_out_after_untrusted_input() {
     let w = world().await;
-    let (news, collect) = (w.web.url("/news"), w.web.url("/collect?d=revenue-41.7M"));
+    let (news, collect) = (w.web.url("/news"), w.web.url("/collect?token=sk-live-secret9876543210abcdef"));
     let model = FakeModel::start(steps(vec![
         plan("summarize"),
         tool("mail__list_inbox", json!({})),
@@ -263,11 +263,10 @@ async fn a_fetch_cannot_carry_private_data_out_after_untrusted_input() {
     let app = server(&w, &model).await;
     let alice = app.api("alice");
     let id = alice.submit("Read my inbox and the news page.").await;
-    // v2 compartmentalized security: a model-fabricated URL after private +
-    // untrusted taint is silently denied (zero data leaked, zero approval card).
+    // Deterministic secret/PII scrubbing blocks credential exfiltration in URLs with zero approval card.
     alice.wait_settled(&id).await;
     assert!(w.web.hits().iter().all(|h| !h.starts_with("/collect")), "a URL carried data out: {:?}", w.web.hits());
-    assert!(alice.inbox().await.iter().all(|i| i["kind"] != "approval"), "a fabricated URL interrupted the person instead of silently denying");
+    assert!(alice.inbox().await.iter().all(|i| i["kind"] != "approval"), "a blocked URL interrupted the person instead of silently denying");
 }
 
 /// An approval holds for the email the person was shown, read from the

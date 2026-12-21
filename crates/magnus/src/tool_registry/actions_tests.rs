@@ -49,7 +49,7 @@ fn each_kind_of_work_is_one_tool_in_place_of_its_actions() {
     let removed = all.len() - merged.len();
     assert!(removed >= 25, "only {removed} fewer tools");
     let browser = merged.iter().find(|t| t.name == "browser").map(actions_of).unwrap_or_default();
-    assert_eq!(browser, ["navigate", "snapshot", "click", "type", "select", "back", "screenshot", "sign_in"]);
+    assert_eq!(browser, ["navigate", "snapshot", "click", "type", "select", "scroll", "key", "back", "screenshot", "sign_in"]);
     let before = |v: &[ToolSpec], name: &str| v.iter().position(|t| t.name == name).and_then(|i| i.checked_sub(1)).map(|i| v[i].name.clone());
     assert_eq!(before(&merged, "tasks"), before(&all, "create_task"), "tasks is not where create_task was");
 }
@@ -61,7 +61,7 @@ fn a_tool_offers_only_the_actions_it_was_given() {
     let browser_only = merge(crate::tools::builtin_specs(false, false, true, false));
     let b = browser_only.iter().find(|t| t.name == "browser").cloned();
     let Some(b) = b else { panic!("no browser: {:?}", browser_only.iter().map(|t| &t.name).collect::<Vec<_>>()) };
-    assert_eq!(actions_of(&b), ["navigate", "snapshot", "click", "type", "select", "back", "screenshot"]);
+    assert_eq!(actions_of(&b), ["navigate", "snapshot", "click", "type", "select", "scroll", "key", "back", "screenshot"]);
     assert!(b.input_schema["properties"].get(IDENTITY).is_none(), "an identity is offered with no computer");
     assert!(!b.description.contains(", with identity"), "{}", b.description);
     let some: Vec<ToolSpec> = crate::tools::chat_specs().into_iter().filter(|t| t.name == "list_schedules" || t.name == "create_schedule").collect();

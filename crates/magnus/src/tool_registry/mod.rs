@@ -237,6 +237,21 @@ pub(crate) fn navigates(name: &str) -> bool {
     decl(name).is_some_and(|d| d.web == WebRead::OpensUrl && d.class.is_some_and(|c| c.app == "browser"))
 }
 
+/// Whether this tool opens an arbitrary URL (`web_fetch`, `browser_navigate`, `browser_as_navigate`).
+pub(crate) fn opens_url(name: &str) -> bool {
+    decl(name).is_some_and(|d| d.web == WebRead::OpensUrl || (d.class.is_some_and(|c| c.app == "browser") && d.name.ends_with("_navigate")))
+}
+
+/// Whether this tool types free text into a public browser page.
+pub(crate) fn is_public_typed_text(name: &str) -> bool {
+    decl(name).is_some_and(|d| d.class.is_some_and(|c| c.app == "browser" && c.risk == Risk::ReversibleWrite && c.audience == Audience::Public) && d.name.ends_with("_type"))
+}
+
+/// Whether this tool acts on a signed-in browser identity (`browser_as_*`, `browser_sign_in`).
+pub(crate) fn is_identity_browser(name: &str) -> bool {
+    decl(name).is_some_and(|d| d.class.is_some_and(|c| c.app == "browser" && c.audience == Audience::Private))
+}
+
 /// `instructions/tools.json`. It is compiled in and parsed by a test; were it
 /// broken, the tools would go out without descriptions rather than the server stop.
 pub(crate) fn descriptions() -> Value {
