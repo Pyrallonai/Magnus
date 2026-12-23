@@ -131,3 +131,67 @@ fn a_resent_irreversible_send_is_read_back() {
         s.done().await;
     });
 }
+
+/// A connector without `filter_login_codes` (every catalog connector today,
+/// including Microsoft Outlook/OneDrive and Google Gmail/Drive) still lifts
+/// `data_b64` and `content_base64` files, preserves nested `file` metadata,
+/// and deduplicates identical copies from `text` and `structured`.
+#[test]
+fn connector_without_login_code_filter_still_lifts_attachments_and_onedrive_files() {
+    on_big_stacks(async {
+        let outlook_att = json!({
+            "message_id": "m1",
+            "name": "Draft1.docx",
+            "media_type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+            "size": 11,
+            "data_b64": BYTES,
+        });
+        let onedrive_file = json!({
+            "file": {
+                "name": "Draft2.docx",
+                "type": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                "size": 11,
+            },
+            "content_base64": BYTES,
+        });
+        let fake = Fake { tools: vec![tool("get_attachment"), tool("read_file")], ..Fake::new(Kind::Brokered) };
+        fake.answers.lock().unwrap().extend([
+            Ok(CallOutput { text: outlook_att.to_string(), structured: Some(outlook_att), is_error: false }),
+            Ok(CallOutput { text: onedrive_file.to_string(), structured: Some(onedrive_file), is_error: false }),
+        ]);
+        let (url, _fake) = fake.install();
+        let app = format!(
+            "[[connectors]]\nname = \"ms\"\nurl = \"{url}\"\naudience = \"private\"\nlabel = \"untrusted+private\"\nidempotency = \"none\"\n\
+             [connectors.tools.get_attachment]\nrisk = \"read\"\n[connectors.tools.read_file]\nrisk = \"read\"\n"
+        );
+        let s = server_with(&app, |_| Router::new()).await;
+        let r = run(&s).await;
+
+        let v1 = s.k.execute(action(&r, 1, "ms__get_attachment", json!({ "message_id": "m1", "filename": "Draft1.docx" }))).await.unwrap();
+        let Verdict::Done { text, is_error: false, data } = v1 else { panic!("get_attachment failed: {:?}", done_text(&v1)) };
+        assert!(!text.contains(BYTES), "data_b64 leaked into text: {text}");
+        assert!(text.contains("Draft1.docx") && text.contains("open_attachment"), "{text}");
+        let d1 = data.unwrap();
+        assert!(!d1.to_string().contains(BYTES), "data_b64 leaked into data: {d1}");
+        let lifted1 = d1["outside_attachments"].as_array().unwrap();
+        assert_eq!(lifted1.len(), 1, "expected deduplicated lift: {lifted1:?}");
+        assert_eq!(lifted1[0]["name"], "Draft1.docx");
+        assert_eq!(lifted1[0]["media_type"], "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+        assert_eq!(crate::attachment_hold::held(&r, lifted1[0]["sha256"].as_str().unwrap()).as_deref(), Some(BYTES));
+
+        let v2 = s.k.execute(action(&r, 2, "ms__read_file", json!({ "item_id": "i2" }))).await.unwrap();
+        let Verdict::Done { text, is_error: false, data } = v2 else { panic!("read_file failed: {:?}", done_text(&v2)) };
+        assert!(!text.contains(BYTES), "content_base64 leaked into text: {text}");
+        assert!(text.contains("Draft2.docx") && text.contains("open_attachment"), "{text}");
+        let d2 = data.unwrap();
+        assert!(!d2.to_string().contains(BYTES), "content_base64 leaked into data: {d2}");
+        let lifted2 = d2["outside_attachments"].as_array().unwrap();
+        assert_eq!(lifted2.len(), 1, "expected deduplicated lift: {lifted2:?}");
+        assert_eq!(lifted2[0]["name"], "Draft2.docx");
+        assert_eq!(lifted2[0]["media_type"], "application/vnd.openxmlformats-officedocument.wordprocessingml.document");
+        assert_eq!(crate::attachment_hold::held(&r, lifted2[0]["sha256"].as_str().unwrap()).as_deref(), Some(BYTES));
+
+        crate::attachment_hold::release(&r);
+        s.done().await;
+    });
+}

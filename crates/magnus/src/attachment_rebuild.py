@@ -26,6 +26,7 @@ not read anyway. `rebuild.py --kind` says which kind the attachment is, or
 null, so that `open_attachment` opens only what can be read.
 """
 
+import base64
 import json
 import os
 import re
@@ -34,6 +35,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import xml.etree.ElementTree as ET
 import zipfile
 
 SOURCE = "/workspace/inputs/attachment"
@@ -51,6 +53,14 @@ TOOL_TIMEOUT_SECONDS = 120
 # Re-encoding a video takes longer than any other rebuild.
 MEDIA_TIMEOUT_SECONDS = 480
 MAX_MEDIA_SECONDS = 3 * 60 * 60
+VIEW_SIDES_PX = (1024, 768, 512)
+VIEW_JPEG_QUALITY_PERCENT = 75
+MAX_VIEW_B64_BYTES = 190_000
+VIEW_MARK = "magnus-picture"
+MAX_EXTRACT_BYTES = 150_000
+MAX_ARCHIVE_LIST_ENTRIES = 200
+W_NS = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+A_NS = "http://schemas.openxmlformats.org/drawingml/2006/main"
 SEVEN_MIME = {"application/x-7z-compressed", "application/vnd.rar", "application/x-rar", "application/x-rar-compressed"}
 
 TRANSPARENT = {"image/png", "image/gif", "image/webp", "image/bmp", "image/tiff", "image/svg+xml", "image/x-icon", "image/vnd.microsoft.icon"}
@@ -347,11 +357,396 @@ def rebuild(path, rel_dir, name, origin, depth):
         skipped.append({"name": origin, "why": f"a kind of file Magnus cannot read ({m}), so it is not brought in"})
 
 
+def file_desc(path):
+    try:
+        out = subprocess.run(["file", "-b", path], capture_output=True, text=True, timeout=TOOL_TIMEOUT_SECONDS).stdout.strip()
+        return out or "unknown file type"
+    except Exception:
+        return "unknown file type"
+
+
+def clip_extract(text, total_bytes=None):
+    encoded = text.encode("utf-8", errors="replace")
+    actual_total = total_bytes if total_bytes is not None else len(encoded)
+    if len(encoded) <= MAX_EXTRACT_BYTES and actual_total <= MAX_EXTRACT_BYTES:
+        return text
+    if len(encoded) > MAX_EXTRACT_BYTES:
+        cut = encoded[:MAX_EXTRACT_BYTES].decode("utf-8", errors="ignore")
+    else:
+        cut = text
+    return f"{cut}\n[Truncated at {MAX_EXTRACT_BYTES} of {actual_total} bytes. Use import_attachment to place a clean copy under /workspace/from_outside.]"
+
+
+def extract_picture(path):
+    for side in VIEW_SIDES_PX:
+        try:
+            r = subprocess.run(
+                ["convert", f"{path}[0]", "-auto-orient", "-strip", "-resize", f"{side}x{side}>", "-quality", str(VIEW_JPEG_QUALITY_PERCENT), "jpg:-"],
+                capture_output=True,
+                timeout=TOOL_TIMEOUT_SECONDS,
+            )
+            if r.returncode != 0 or not r.stdout:
+                continue
+            b64 = base64.b64encode(r.stdout).decode("ascii")
+            if 0 < len(b64) < MAX_VIEW_B64_BYTES:
+                dims = "unknown"
+                try:
+                    ident = subprocess.run(["identify", "-format", "%wx%h\n", f"{path}[0]"], capture_output=True, text=True, timeout=TOOL_TIMEOUT_SECONDS)
+                    first = ident.stdout.splitlines()[0].strip() if ident.stdout.splitlines() else ""
+                    if first:
+                        dims = first
+                except Exception:
+                    pass
+                return f"{VIEW_MARK}\n{dims}\n{b64}\n"
+        except Exception:
+            continue
+    return file_desc(path)
+
+
+def _docx_inline(node):
+    skip = {f"{{{W_NS}}}del", f"{{{W_NS}}}moveFrom", f"{{{W_NS}}}rPr", f"{{{W_NS}}}pPr"}
+    parts = []
+    for child in node:
+        tag = child.tag
+        if tag in skip:
+            continue
+        if tag == f"{{{W_NS}}}t" and child.text:
+            parts.append(child.text)
+        elif tag == f"{{{W_NS}}}tab":
+            parts.append("\t")
+        elif tag in (f"{{{W_NS}}}br", f"{{{W_NS}}}cr"):
+            parts.append("\n")
+        else:
+            parts.append(_docx_inline(child))
+    return "".join(parts)
+
+
+def _docx_blocks(parent):
+    lines = []
+    for child in parent:
+        if child.tag == f"{{{W_NS}}}p":
+            txt = _docx_inline(child).strip()
+            if txt:
+                lines.append(txt)
+        elif child.tag == f"{{{W_NS}}}tbl":
+            for tr in child.findall(f"{{{W_NS}}}tr"):
+                cells = []
+                for tc in tr.findall(f"{{{W_NS}}}tc"):
+                    cell_text = " ".join(_docx_blocks(tc)).strip()
+                    cells.append(cell_text)
+                if any(cells):
+                    lines.append(" | ".join(cells))
+        elif child.tag == f"{{{W_NS}}}sdt":
+            content = child.find(f"{{{W_NS}}}sdtContent")
+            if content is not None:
+                lines.extend(_docx_blocks(content))
+    return lines
+
+
+def extract_docx(path):
+    try:
+        sections = []
+        with zipfile.ZipFile(path) as z:
+            names = set(z.namelist())
+            headers = sorted(n for n in names if re.fullmatch(r"word/header\d*\.xml", n))
+            footers = sorted(n for n in names if re.fullmatch(r"word/footer\d*\.xml", n))
+            for h in headers:
+                root = ET.fromstring(z.read(h))
+                lines = _docx_blocks(root)
+                if lines:
+                    sections.append("\n".join(lines))
+            if "word/document.xml" in names:
+                root = ET.fromstring(z.read("word/document.xml"))
+                body = root.find(f"{{{W_NS}}}body")
+                lines = _docx_blocks(body if body is not None else root)
+                if lines:
+                    sections.append("\n".join(lines))
+            for label, member, item_tag in (("Footnotes", "word/footnotes.xml", "footnote"), ("Endnotes", "word/endnotes.xml", "endnote")):
+                if member not in names:
+                    continue
+                root = ET.fromstring(z.read(member))
+                note_lines = []
+                for item in root.findall(f"{{{W_NS}}}{item_tag}"):
+                    if item.get(f"{{{W_NS}}}type") in ("separator", "continuationSeparator"):
+                        continue
+                    txt = "\n".join(_docx_blocks(item)).strip()
+                    if txt:
+                        note_lines.append(txt)
+                if note_lines:
+                    sections.append(f"[{label}]\n" + "\n".join(note_lines))
+            if "word/comments.xml" in names:
+                root = ET.fromstring(z.read("word/comments.xml"))
+                comment_lines = []
+                for c in root.findall(f"{{{W_NS}}}comment"):
+                    author = c.get(f"{{{W_NS}}}author") or "unknown"
+                    txt = " ".join(_docx_blocks(c)).strip()
+                    if txt:
+                        comment_lines.append(f"[Comment by {author}]: {txt}")
+                if comment_lines:
+                    sections.append("\n".join(comment_lines))
+            for f in footers:
+                root = ET.fromstring(z.read(f))
+                lines = _docx_blocks(root)
+                if lines:
+                    sections.append("\n".join(lines))
+        return "\n\n".join(sections).strip()
+    except Exception:
+        return None
+
+
+def extract_xlsx(path):
+    wb = None
+    try:
+        import openpyxl
+        wb = openpyxl.load_workbook(path, read_only=True, data_only=True)
+        out = []
+        size = 0
+        limit = MAX_EXTRACT_BYTES + 4096
+        for title in wb.sheetnames:
+            header = f"=== Sheet: {title} ==="
+            out.append(header)
+            size += len(header.encode("utf-8")) + 1
+            ws = wb[title]
+            for row in ws.iter_rows(values_only=True):
+                vals = ["" if v is None else str(v) for v in row]
+                while vals and vals[-1] == "":
+                    vals.pop()
+                if not vals:
+                    continue
+                line = "\t".join(vals)
+                out.append(line)
+                size += len(line.encode("utf-8")) + 1
+                if size > limit:
+                    return "\n".join(out)
+        return "\n".join(out).strip()
+    except Exception:
+        return None
+    finally:
+        if wb is not None:
+            try:
+                wb.close()
+            except Exception:
+                pass
+
+
+def _drawing_text(root):
+    lines = []
+    for p in root.iter(f"{{{A_NS}}}p"):
+        parts = []
+        for elem in p.iter():
+            if elem.tag == f"{{{A_NS}}}t" and elem.text:
+                parts.append(elem.text)
+            elif elem.tag == f"{{{A_NS}}}br":
+                parts.append("\n")
+            elif elem.tag == f"{{{A_NS}}}tab":
+                parts.append("\t")
+        txt = "".join(parts).strip()
+        if txt:
+            lines.append(txt)
+    return lines
+
+
+def extract_pptx(path):
+    try:
+        sections = []
+        with zipfile.ZipFile(path) as z:
+            names = set(z.namelist())
+            slides = []
+            for n in names:
+                m = re.fullmatch(r"ppt/slides/slide(\d+)\.xml", n)
+                if m:
+                    slides.append((int(m.group(1)), n))
+            slides.sort()
+            for num, slide_name in slides:
+                block = [f"=== Slide {num} ==="]
+                block.extend(_drawing_text(ET.fromstring(z.read(slide_name))))
+                notes_name = f"ppt/notesSlides/notesSlide{num}.xml"
+                if notes_name in names:
+                    notes = _drawing_text(ET.fromstring(z.read(notes_name)))
+                    if notes:
+                        block.append("[Notes] " + "\n".join(notes))
+                sections.append("\n".join(block))
+        return "\n\n".join(sections).strip()
+    except Exception:
+        return None
+
+
+def extract_office_via_soffice(path, ext, m):
+    work_dir = "/tmp/extract-work"
+    out_dir = "/tmp/extract-out"
+    try:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        shutil.rmtree(out_dir, ignore_errors=True)
+        os.makedirs(work_dir, exist_ok=True)
+        os.makedirs(out_dir, exist_ok=True)
+        src = os.path.join(work_dir, f"in.{ext or 'doc'}")
+        shutil.copyfile(path, src)
+        is_sheet = ext in ("xls", "ods", "ots") or "spreadsheet" in m or "ms-excel" in m
+        target = "xlsx" if is_sheet else "txt:Text"
+        ok = run(["soffice", "-env:UserInstallation=file:///tmp/lo-profile", "--headless", "--norestore", "--convert-to", target, "--outdir", out_dir, src])
+        if not ok:
+            return None
+        if is_sheet:
+            made = os.path.join(out_dir, "in.xlsx")
+            return extract_xlsx(made) if os.path.exists(made) else None
+        made = os.path.join(out_dir, "in.txt")
+        if not os.path.exists(made):
+            return None
+        return open(made, "r", encoding="utf-8", errors="replace").read().strip()
+    except Exception:
+        return None
+    finally:
+        shutil.rmtree(work_dir, ignore_errors=True)
+        shutil.rmtree(out_dir, ignore_errors=True)
+
+
+def extract_pdf(path):
+    try:
+        r = subprocess.run(["pdftotext", path, "-"], capture_output=True, text=True, errors="replace", timeout=TOOL_TIMEOUT_SECONDS)
+        if r.returncode == 0 and r.stdout.strip():
+            return clip_extract(r.stdout)
+    except Exception:
+        pass
+    try:
+        import pypdf
+        reader = pypdf.PdfReader(path)
+        pages = [(p.extract_text() or "").strip() for p in reader.pages]
+        joined = "\n\n".join(p for p in pages if p)
+        if joined:
+            return clip_extract(joined)
+    except Exception:
+        pass
+    pages_note = ""
+    try:
+        info = subprocess.run(["pdfinfo", path], capture_output=True, text=True, errors="replace", timeout=TOOL_TIMEOUT_SECONDS)
+        for line in info.stdout.splitlines():
+            if line.startswith("Pages:"):
+                pages_note = f" ({line.strip()})"
+                break
+    except Exception:
+        pass
+    return f"{file_desc(path)}{pages_note}\n(No extractable text layer found; this PDF may be scanned or image-only.)"
+
+
+def extract_text_file(path):
+    cap = MAX_EXTRACT_BYTES * 4 + 4
+    total_size = os.path.getsize(path)
+    with open(path, "rb") as f:
+        raw = f.read(cap)
+    if raw.startswith(b"\xff\xfe") or raw.startswith(b"\xfe\xff"):
+        s = raw.decode("utf-16", errors="replace")
+    else:
+        s = raw.decode("utf-8-sig", errors="replace")
+    s = CONTROL.sub("", s)
+    return clip_extract(s, total_size if total_size > len(raw) else None)
+
+
+def extract_archive(path, m):
+    entries = []
+    more = 0
+    try:
+        if m in SEVEN_MIME:
+            listing = subprocess.run(["7z", "l", "-slt", "-p-", path], capture_output=True, text=True, errors="replace", timeout=TOOL_TIMEOUT_SECONDS)
+            if listing.returncode != 0:
+                return f"{file_desc(path)}\n(Could not list archive contents.)"
+            body = listing.stdout.split("----------", 1)[-1]
+            for block in body.split("\n\n"):
+                f = dict(line.split(" = ", 1) for line in block.strip().splitlines() if " = " in line)
+                if "Path" not in f or f.get("Folder") == "+" or f.get("Attributes", "").startswith("D"):
+                    continue
+                if len(entries) < MAX_ARCHIVE_LIST_ENTRIES:
+                    entries.append(f"- {f['Path']} ({f.get('Size') or '?'} bytes)")
+                else:
+                    more += 1
+        elif m == "application/zip":
+            with zipfile.ZipFile(path) as z:
+                for i in z.infolist():
+                    if i.is_dir():
+                        continue
+                    if len(entries) < MAX_ARCHIVE_LIST_ENTRIES:
+                        entries.append(f"- {i.filename} ({i.file_size} bytes)")
+                    else:
+                        more += 1
+        else:
+            with tarfile.open(path) as t:
+                for i in t.getmembers():
+                    if i.isdir():
+                        continue
+                    if len(entries) < MAX_ARCHIVE_LIST_ENTRIES:
+                        entries.append(f"- {i.name} ({i.size} bytes)")
+                    else:
+                        more += 1
+    except Exception:
+        return f"{file_desc(path)}\n(Could not list archive contents.)"
+    lines = [f"Archive ({file_desc(path)}), {len(entries) + more} entries:"]
+    lines.extend(entries)
+    if more:
+        lines.append(f"... and {more} more entries.")
+    lines.append("Use import_attachment to unpack clean copies of readable members under /workspace/from_outside.")
+    return clip_extract("\n".join(lines))
+
+
+def extract_media(path):
+    lines = [file_desc(path)]
+    try:
+        r = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=format_name,duration,size:stream=codec_type,codec_name,width,height", "-of", "default=nw=1", path],
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=TOOL_TIMEOUT_SECONDS,
+        )
+        if r.returncode == 0 and r.stdout.strip():
+            lines.append(r.stdout.strip())
+    except Exception:
+        pass
+    return clip_extract("\n".join(lines))
+
+
+def extract_file(path, name):
+    clean_name = safe(name.replace("\\", "/").split("/")[-1])
+    _, ext = split_ext(clean_name)
+    m = mime(path)
+    kind = kind_of(m, ext)
+    try:
+        if kind == "picture":
+            return extract_picture(path)
+        if kind == "pdf":
+            return extract_pdf(path)
+        if kind == "document":
+            extracted = None
+            if ext in ("docx", "docm", "dotx", "dotm") or "wordprocessingml" in m:
+                extracted = extract_docx(path)
+            elif ext in ("xlsx", "xlsm", "xltx") or "spreadsheetml" in m:
+                extracted = extract_xlsx(path)
+            elif ext in ("pptx", "pptm", "ppsx") or "presentationml" in m:
+                extracted = extract_pptx(path)
+            if not extracted:
+                extracted = extract_office_via_soffice(path, ext, m)
+            if extracted is None:
+                return f"{file_desc(path)}\n(Could not extract text from this Office document.)"
+            if not extracted:
+                return f"{file_desc(path)}\n(No text content found in this document.)"
+            return clip_extract(extracted)
+        if kind == "text":
+            return extract_text_file(path)
+        if kind == "archive":
+            return extract_archive(path, m)
+        if kind == "media":
+            return extract_media(path)
+    except Exception:
+        pass
+    return file_desc(path)
+
+
 def main():
     name = open(NAME_FILE, encoding="utf-8", errors="replace").read().strip() or "attachment"
     if sys.argv[1:] == ["--kind"]:
         m = mime(SOURCE)
         json.dump({"kind": kind_of(m, split_ext(safe(name.replace("\\", "/").split("/")[-1]))[1]), "type": m}, sys.stdout)
+        return
+    if sys.argv[1:] == ["--extract"]:
+        sys.stdout.write(extract_file(SOURCE, name))
         return
     os.makedirs(OUT, exist_ok=True)
     os.makedirs(WORK, exist_ok=True)

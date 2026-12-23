@@ -145,3 +145,61 @@ fn a_turns_sub_agents_are_one_entry_of_its_conversation() {
     let job = sub_agents_entry(&s, &s.tasks["job"], &s.runs["rj"], &Words::default());
     assert!(job.is_some_and(|(_, _, e)| matches!(e.body, Body::SubAgents(ref a) if a.agents.len() == 1)));
 }
+
+#[test]
+fn answer_transcript_includes_grouped_tool_steps_for_said_and_copied_entries() {
+    let steps = vec![
+        json!({ "doing": "Search messages in Microsoft", "state": "done" }),
+        json!({ "doing": "Search messages in Microsoft", "state": "done" }),
+        json!({ "doing": "Read file in Microsoft", "state": "failed" }),
+        json!({ "doing": "", "state": "done" }),
+    ];
+    let mut a = said(Kind::Answer, "Could not read those drafts.");
+    if let Body::Said(c) = &mut a.body {
+        c.steps = Some(steps.clone());
+    }
+    let line = a.transcript_line().map(|l| l.1).unwrap_or_default();
+    assert_eq!(line, "Could not read those drafts.\n[Tools used in this turn (3): Search messages in Microsoft (done) x2; Read file in Microsoft (failed)]");
+
+    let copied = Entry::copied(json!({ "id": "a:t1", "kind": "answer", "text": "Could not read those drafts.", "steps": steps }));
+    assert_eq!(copied.transcript_line().map(|l| l.1), Some(line));
+
+    let none_steps = said(Kind::Answer, "Hello.");
+    assert_eq!(none_steps.transcript_line().map(|l| l.1), Some("Hello.".to_string()));
+    let mut empty_steps = said(Kind::Answer, "Hello.");
+    if let Body::Said(c) = &mut empty_steps.body {
+        c.steps = Some(vec![]);
+    }
+    assert_eq!(empty_steps.transcript_line().map(|l| l.1), Some("Hello.".to_string()));
+}
+
+#[test]
+fn answer_transcript_caps_distinct_step_groups() {
+    let steps: Vec<Value> = (0..26).map(|i| json!({ "doing": format!("Tool {i}"), "state": "done" })).collect();
+    let mut a = said(Kind::Answer, "Done.");
+    if let Body::Said(c) = &mut a.body {
+        c.steps = Some(steps);
+    }
+    let line = a.transcript_line().map(|l| l.1).unwrap_or_default();
+    assert!(line.contains("[Tools used in this turn (26): Tool 0 (done); "), "{line}");
+    assert!(line.contains("Tool 23 (done); +2 more tool calls]"), "{line}");
+    assert!(!line.contains("Tool 24 (done)"), "{line}");
+}
+
+#[test]
+fn message_transcript_includes_attached_file_names_when_present() {
+    let mut m = said(Kind::Message, "Review these.");
+    if let Body::Said(c) = &mut m.body {
+        c.files = Some(vec![EntryFile::named("Draft1.docx"), EntryFile::named("Draft2.docx")]);
+    }
+    assert_eq!(m.transcript_line(), Some(("person", "Review these.\n[Attached files: Draft1.docx, Draft2.docx]".to_string())));
+
+    let copied = Entry::copied(json!({ "id": "m:t1", "kind": "message", "text": "Review these.", "files": [{ "name": "Draft1.docx" }, { "name": "Draft2.docx" }] }));
+    assert_eq!(copied.transcript_line(), m.transcript_line());
+
+    let mut empty = said(Kind::Message, "No files.");
+    if let Body::Said(c) = &mut empty.body {
+        c.files = Some(vec![]);
+    }
+    assert_eq!(empty.transcript_line(), Some(("person", "No files.".to_string())));
+}

@@ -347,17 +347,16 @@ impl Entry {
 
     /// The entry as the model reads it in the conversation: who said what.
     pub fn transcript_line(&self) -> Option<(&'static str, String)> {
-        let shown = |text: &str, view: Option<&Value>| match view.filter(|v| v.is_array()) {
-            Some(v) => format!("{text}\n[Shown below the answer: {v}]"),
-            None => text.to_string(),
-        };
         match &self.body {
             Body::Said(c) => match self.kind {
-                Kind::Message => Some(("person", c.text.clone())),
+                Kind::Message => {
+                    let files: Vec<&str> = c.files.iter().flatten().map(|f| f.name.as_str()).collect();
+                    Some(("person", message_line(&c.text, &files)))
+                }
                 // Its instruction was the server's: only that Magnus opened it.
                 Kind::Opener => Some(("you", format!("(You opened this conversation yourself: {}.)", c.text))),
-                // What the answer showed below its text is part of what it said.
-                Kind::Answer => Some(("you", shown(&c.text, c.view.as_ref()))),
+                // What the answer showed below its text and the tools it ran are part of what it did.
+                Kind::Answer => Some(("you", answer_line(&c.text, c.view.as_ref(), c.steps.as_deref()))),
                 Kind::Tasks => {
                     let rows: Vec<String> = c.tasks.iter().flatten().map(|t| format!("{} ({})", t.title, t.text)).collect();
                     Some(("you", format!("Started tasks: {}", rows.join("; "))))
@@ -460,10 +459,16 @@ fn map_line(kind: Kind, m: &Map<String, Value>) -> Option<(&'static str, String)
     let e = |k: &str| m.get(k).unwrap_or(&null);
     let text = |k: &str| e(k).as_str().unwrap_or_default().to_string();
     Some(match kind {
-        Kind::Message => ("person", text("text")),
+        Kind::Message => {
+            let files: Vec<&str> = e("files").as_array().into_iter().flatten().filter_map(|f| f["name"].as_str()).collect();
+            ("person", message_line(&text("text"), &files))
+        }
         Kind::Opener => ("you", format!("(You opened this conversation yourself: {}.)", text("text"))),
-        Kind::Answer if e("view").is_array() => ("you", format!("{}\n[Shown below the answer: {}]", text("text"), e("view"))),
-        Kind::Answer => ("you", text("text")),
+        Kind::Answer => {
+            let view = m.get("view");
+            let steps = m.get("steps").and_then(Value::as_array).map(Vec::as_slice);
+            ("you", answer_line(&text("text"), view, steps))
+        }
         Kind::Tasks => (
             "you",
             format!(
@@ -518,6 +523,59 @@ fn map_line(kind: Kind, m: &Map<String, Value>) -> Option<(&'static str, String)
         }
         Kind::Turn | Kind::SubAgents | Kind::Other => return None,
     })
+}
+
+const MAX_TRANSCRIPT_STEP_GROUPS: usize = 24;
+
+fn steps_line(steps: &[Value]) -> Option<String> {
+    let mut groups: Vec<(String, String, usize)> = vec![];
+    let mut total = 0usize;
+    for s in steps {
+        let doing = s["doing"].as_str().map(str::trim).unwrap_or_default();
+        if doing.is_empty() {
+            continue;
+        }
+        let state = s["state"].as_str().unwrap_or("done");
+        total += 1;
+        if let Some(last) = groups.last_mut().filter(|(d, st, _)| d == doing && st == state) {
+            last.2 += 1;
+        } else {
+            groups.push((doing.to_string(), state.to_string(), 1));
+        }
+    }
+    if total == 0 {
+        return None;
+    }
+    let mut parts: Vec<String> = groups
+        .iter()
+        .take(MAX_TRANSCRIPT_STEP_GROUPS)
+        .map(|(doing, state, count)| if *count == 1 { format!("{doing} ({state})") } else { format!("{doing} ({state}) x{count}") })
+        .collect();
+    if groups.len() > MAX_TRANSCRIPT_STEP_GROUPS {
+        let rest: usize = groups.iter().skip(MAX_TRANSCRIPT_STEP_GROUPS).map(|(_, _, count)| *count).sum();
+        parts.push(format!("+{rest} more tool calls"));
+    }
+    Some(format!("[Tools used in this turn ({total}): {}]", parts.join("; ")))
+}
+
+fn answer_line(text: &str, view: Option<&Value>, steps: Option<&[Value]>) -> String {
+    let mut out = text.to_string();
+    if let Some(v) = view.filter(|v| v.is_array()) {
+        out.push_str(&format!("\n[Shown below the answer: {v}]"));
+    }
+    if let Some(used) = steps.and_then(steps_line) {
+        out.push('\n');
+        out.push_str(&used);
+    }
+    out
+}
+
+fn message_line(text: &str, files: &[&str]) -> String {
+    if files.is_empty() {
+        text.to_string()
+    } else {
+        format!("{text}\n[Attached files: {}]", files.join(", "))
+    }
 }
 
 /// A card's answer as the model reads it in the conversation.

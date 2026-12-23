@@ -56,8 +56,9 @@ impl Kernel {
         };
         let clean = |t: &str| secret.map_or_else(|| t.to_string(), |s| redact(t, s));
         let codes = f.connector.as_ref().is_some_and(|c| c.filters_login_codes(&a.tool));
+        let lift_files = f.connector.is_some();
         let strip = |t: String| if codes { crate::login_codes::strip(&t) } else { t };
-        let (text, data) = crate::attachment::lift(&a.run, codes, text, data, |t| strip(clean(&t)));
+        let (text, data) = crate::attachment::lift(&a.run, lift_files, text, data, |t| strip(clean(&t)));
         let text = match crate::read_back::applies(a, f, is_error) {
             true => format!("{text}\n\n{}", self.read_back(a, f, shown, data.as_ref()).await?),
             false => text,
