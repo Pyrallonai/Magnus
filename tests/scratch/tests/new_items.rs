@@ -124,6 +124,26 @@ async fn a_new_item_in_a_connected_app_wakes_a_review() {
     .await;
 }
 
+/// A new message is judged by its own words: an old newsletter still in the
+/// inbox used to make one new message from a person pass for noise.
+#[tokio::test(flavor = "multi_thread")]
+async fn old_noise_in_the_inbox_does_not_hide_a_new_message() {
+    let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let m = FakeModel::start(watching_script(prompts.clone())).await;
+    let (mail, app, bob) = watched_app(&m).await;
+    drain_reviews(&app, "bob").await;
+    let old = json!({ "from": "newsletter@shop.example", "subject": "Spring sale", "body": "Click to unsubscribe" });
+    mail.set_world("inbox", json!([old]));
+    read_inbox(&bob).await;
+    mail.set_world("inbox", json!([old, msg("Lunch")]));
+    read_inbox(&bob).await;
+    eventually("a review for the new message", Duration::from_secs(60), || {
+        let prompts = prompts.clone();
+        async move { seen(&prompts, "1 new in mail").then_some(()) }
+    })
+    .await;
+}
+
 /// The baseline is a window over reads, not an accumulation (#409,
 /// #414): an item absent for one read stays known, but one gone for
 /// two consecutive reads wakes again when it returns — even across

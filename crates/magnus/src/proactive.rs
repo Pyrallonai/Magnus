@@ -302,8 +302,8 @@ impl crate::kernel::Kernel {
     /// the last two answers, waking a review for new ones (#369). The
     /// first sighting seeds silently; every read after advances the
     /// window, news or not, so the window tracks reads, not wakes
-    /// (#414). A dropped wake advances nothing, so it retries on the
-    /// next read instead of losing the items. Two answers, not all
+    /// (#414). Items whose wake was dropped stay out of the window, so the
+    /// next read finds them new again instead of losing them. Two answers, not all
     /// history (#409): no cap to evict from, so an unchanged answer
     /// diffs empty however large it is, and memory stays two answers
     /// deep. Every answer also restarts the poll clock (#413): a fresh
@@ -364,41 +364,37 @@ impl crate::kernel::Kernel {
                     replies.push((work, fresh));
                 }
             }
-            if let Some((item, _)) = replies.first() {
-                if !self.start_review(person, crate::open_work::reason(item, crate::open_work::Why::Replied), None, Some((item.clone(), crate::open_work::Why::Replied))).await {
-                    // Not now (a review is going, or the budget): the next read tries again.
-                    continue;
+            // Each reply wakes the item it answers. One that cannot now (a
+            // review is going, or the budget) is held for the next read.
+            let mut held = std::collections::BTreeSet::new();
+            for (item, reply) in &replies {
+                let why = crate::open_work::Why::Replied;
+                if !self.start_review(person, crate::open_work::reason(item, why), None, Some((item.clone(), why))).await {
+                    held.insert(reply.clone());
                 }
             }
-            let fresh: Vec<&String> = fresh.into_iter().filter(|f| !replies.iter().any(|(_, r)| r == *f)).collect();
-            if fresh.is_empty() {
-                let _ = self
-                    .emit(
-                        &format!("person:{person}"),
-                        crate::events::Ev::WatchedSeen(crate::events::WatchedSeenPayload { person: person.into(), app: app.into(), tool: remote.into(), ids, full: true }),
-                    )
-                    .await;
+            // The rest are judged by their own words, not the whole answer's.
+            let rest: Vec<&(String, Value)> = news.iter().filter(|(id, _)| !replies.iter().any(|(_, r)| r == id)).collect();
+            if !rest.is_empty() {
+                let items = Value::Array(rest.iter().map(|(_, v)| v.clone()).collect());
+                let triage = self.triage_watched_diff_async(person, app, remote, rest.len(), &items).await;
+                let worth_it = triage.actionable && triage.urgency != crate::ambient_watch::Urgency::Ignore;
+                if worth_it && !self.review_wake_items(person, app, rest.len(), triage.urgency == crate::ambient_watch::Urgency::High).await {
+                    held.extend(rest.iter().map(|(id, _)| id.clone()));
+                }
+            }
+            // Nothing got through: the window stays, and the next read tries again.
+            if fresh.iter().all(|id| held.contains(*id)) {
                 continue;
             }
-            let n = fresh.len();
-            let triage = self.triage_watched_diff_async(person, app, remote, n, data).await;
-            if !triage.actionable || triage.urgency == crate::ambient_watch::Urgency::Ignore {
-                let _ = self
-                    .emit(
-                        &format!("person:{person}"),
-                        crate::events::Ev::WatchedSeen(crate::events::WatchedSeenPayload { person: person.into(), app: app.into(), tool: remote.into(), ids, full: true }),
-                    )
-                    .await;
-                continue;
-            }
-            if self.review_wake_items(person, app, n, triage.urgency == crate::ambient_watch::Urgency::High).await {
-                let _ = self
-                    .emit(
-                        &format!("person:{person}"),
-                        crate::events::Ev::WatchedSeen(crate::events::WatchedSeenPayload { person: person.into(), app: app.into(), tool: remote.into(), ids, full: true }),
-                    )
-                    .await;
-            }
+            // What is held is left out of the window, so it is new again next time.
+            let ids = ids.into_iter().filter(|id| !held.contains(id)).collect();
+            let _ = self
+                .emit(
+                    &format!("person:{person}"),
+                    crate::events::Ev::WatchedSeen(crate::events::WatchedSeenPayload { person: person.into(), app: app.into(), tool: remote.into(), ids, full: true }),
+                )
+                .await;
         }
     }
 

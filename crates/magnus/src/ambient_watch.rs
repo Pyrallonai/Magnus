@@ -59,6 +59,31 @@ pub fn ambient_staging_allowed(is_magnus_held: bool) -> bool {
 const TRIAGE_PREVIEW_CHARS: usize = 8_000;
 const ACTIONABLE_HINTS: [&str; 10] = ["review requested", "assigned", "mention", "comment", "reply", "question", "request", "approve", "action required", "pull request"];
 
+/// What says a CI run failed, beside the word "ci".
+const CI_FAILURE_WORDS: [&str; 8] = ["fail", "fails", "failed", "failing", "failure", "failures", "error", "broken"];
+/// What says an item cannot wait.
+const BLOCKER_WORDS: [&str; 9] = ["urgent", "urgently", "blocker", "blockers", "incident", "incidents", "p0", "outage", "outages"];
+
+/// The words of the items' own values, in lower case. Field names are the
+/// app's, not what an item says.
+fn said_words(data: &Value) -> Vec<String> {
+    fn gather(v: &Value, out: &mut String) {
+        match v {
+            Value::String(s) => {
+                out.push(' ');
+                out.push_str(s);
+            }
+            Value::Array(a) => a.iter().for_each(|v| gather(v, out)),
+            Value::Object(o) => o.values().for_each(|v| gather(v, out)),
+            _ => {}
+        }
+    }
+    let mut text = String::new();
+    gather(data, &mut text);
+    let text: String = text.chars().take(TRIAGE_PREVIEW_CHARS).collect();
+    text.to_lowercase().split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).map(String::from).collect()
+}
+
 /// Strictly parse schema-validated `TriageDecision` JSON (bare or fenced),
 /// refusing any non-JSON text or unknown keys so untrusted inputs cannot inject instructions.
 pub(crate) fn parse_triage_blocks(blocks: &[Block]) -> Option<TriageDecision> {
@@ -76,16 +101,19 @@ pub(crate) fn parse_triage_blocks(blocks: &[Block]) -> Option<TriageDecision> {
 }
 
 /// Fast, deterministic pre-triage for watched connector diffs so empty or
-/// automated-noise polls do not burn an LLM review wake.
+/// automated-noise polls do not burn an LLM review wake. `data` holds the
+/// new items only: what else the app answered with is old news.
 pub fn triage_watched_diff(app: &str, remote: &str, fresh_count: usize, data: &serde_json::Value) -> TriageDecision {
     if fresh_count == 0 {
         return TriageDecision { actionable: false, urgency: Urgency::Ignore, category: SignalCategory::Other };
     }
     let hay = format!("{app} {remote} {}", data.to_string().chars().take(TRIAGE_PREVIEW_CHARS).collect::<String>()).to_ascii_lowercase();
-    if hay.contains("ci") && (hay.contains("fail") || hay.contains("error") || hay.contains("broken")) {
+    let words = said_words(data);
+    let says = |any: &[&str]| words.iter().any(|w| any.contains(&w.as_str()));
+    if says(&["ci"]) && says(&CI_FAILURE_WORDS) {
         return TriageDecision { actionable: true, urgency: Urgency::High, category: SignalCategory::CiFailure };
     }
-    if hay.contains("urgent") || hay.contains("blocker") || hay.contains("incident") || hay.contains("p0") || hay.contains("outage") {
+    if says(&BLOCKER_WORDS) {
         return TriageDecision { actionable: true, urgency: Urgency::High, category: SignalCategory::Blocker };
     }
     if hay.contains("calendar") || hay.contains("meeting") || hay.contains("invite") {
@@ -182,6 +210,24 @@ mod tests {
         let long_body = format!("{} please approve this request", "x".repeat(2000));
         let long = triage_watched_diff("google", "list_messages", 1, &json!({ "from": "noreply@system.example", "body": long_body }));
         assert!(long.actionable, "actionable cues past 1200 chars should not be dropped");
+    }
+
+    /// Urgency is read as whole words of what an item says: "ci" inside
+    /// "social" and a field named "error" are neither a CI failure.
+    #[test]
+    fn urgency_is_read_from_whole_words_of_what_an_item_says() {
+        for calm in [
+            json!({ "subject": "Social media report", "body": "No errors to report." }),
+            json!({ "subject": "CI minutes invoice", "error": null }),
+            json!({ "subject": "Coincidentally free on Friday?" }),
+        ] {
+            assert_ne!(triage_watched_diff("gmail", "list_messages", 1, &calm).urgency, Urgency::High, "{calm}");
+        }
+        for urgent in
+            [json!({ "subject": "CI failed on main" }), json!({ "body": "Hello,\nurgent: call me" }), json!([{ "labels": ["P0"] }]), json!({ "subject": "Two incidents today" })]
+        {
+            assert_eq!(triage_watched_diff("gmail", "list_messages", 1, &urgent).urgency, Urgency::High, "{urgent}");
+        }
     }
 
     #[test]

@@ -214,6 +214,57 @@ async fn a_reply_wakes_the_work_that_waits_on_it() {
     assert!(!shown.to_string().contains(TURN), "the server's text shows as a message: {shown}");
 }
 
+/// One read brings the replies two open items wait on, and both wake: the
+/// second used to be marked seen with the first, and waited for its deadline.
+#[tokio::test(flavor = "multi_thread")]
+async fn two_replies_in_one_read_wake_both_items() {
+    let mail = mcp::mail().start().await;
+    let woke = Arc::new(Mutex::new(vec![]));
+    let wait = |who: &str| json!({ "status": "waiting", "what": format!("Get the figures from {who}"), "waiting_on": { "app": "mail", "from": format!("{who}@corp.example") }, "by": "tomorrow at 9am", "then": "Ask again" });
+    let m = FakeModel::start(model(
+        move |said, turn, _| match (said.contains("Ask dana"), said.contains("Ask erin"), turn) {
+            (true, _, 0) => tool("work_status", wait("dana")),
+            (_, true, 0) => tool("work_status", wait("erin")),
+            (_, _, 1) => tool("mail__list_inbox", json!({})),
+            _ => Reply::Text("Asked.".into()),
+        },
+        woke.clone(),
+    ))
+    .await;
+    let spec = Spec::default().proactive(json!({ "on": true, "arrival_gather_minutes": 0 })).app("mail", &mail, "public", "private", &[("list_inbox", "read")]).watch_poll(
+        "mail",
+        "list_inbox",
+        "/messages",
+        "subject",
+        1,
+    );
+    let app = TestServer::start(spec, &m).await;
+    let bob = app.api("bob");
+    chat(&bob, "Ask dana for the figures.").await;
+    chat(&bob, "Ask erin for the figures.").await;
+    let (_, v) = bob.get("/v1/open-work").await;
+    let ids: Vec<String> = open_work_of(&v).iter().map(|i| i["id"].as_str().unwrap().to_string()).collect();
+    assert_eq!(ids.len(), 2, "{v}");
+
+    mail.set_world(
+        "inbox",
+        json!([
+            { "from": "cfo@corp.example", "subject": "Q3 numbers", "body": "Confidential: revenue 41.7M" },
+            { "from": "Dana <dana@corp.example>", "subject": "Re: figures from Dana", "body": "Attached." },
+            { "from": "Erin <erin@corp.example>", "subject": "Re: figures from Erin", "body": "Attached." },
+        ]),
+    );
+    let mut both = false;
+    for _ in 0..180 {
+        both = ids.iter().all(|id| woke.lock().unwrap().iter().any(|w| woken_id(w) == *id));
+        if both {
+            break;
+        }
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
+    assert!(both, "a reply woke nothing.\nitems: {ids:?}\nwoken: {:?}", woke.lock().unwrap());
+}
+
 /// Work whose time comes with no reply wakes a turn that names it.
 /// What the person drops leaves their list, and no one else can drop it.
 #[tokio::test(flavor = "multi_thread")]
