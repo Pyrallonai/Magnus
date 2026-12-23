@@ -52,6 +52,11 @@ pub fn configure(cfg: &mut toml::Table, image: &Image, idle_s: u64, name: &str, 
     let mut b = toml::Table::new();
     b.insert("images".into(), image.dir.path().to_str().unwrap().into());
     b.insert("idle_s".into(), (idle_s as i64).into());
+    // The egress proxy refuses private addresses but for those configured:
+    // a stand-in on this machine is reached at its own.
+    let mut resolve = cfg.get("brokered").and_then(|b| b.get("resolve")).and_then(|r| r.as_table()).cloned().unwrap_or_default();
+    resolve.extend(hosts.iter().filter(|h| h.starts_with("127.0.0.1:")).map(|h| (h.clone(), h.as_str().into())));
+    b.insert("resolve".into(), resolve.into());
     cfg.insert("brokered".into(), b.into());
     let mut c = toml::Table::new();
     for (k, v) in [
