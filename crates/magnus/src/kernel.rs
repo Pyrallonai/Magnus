@@ -62,6 +62,8 @@ pub struct Kernel {
     pub(crate) refused_apps: Mutex<HashMap<String, String>>,
     /// Each person's state as their last review started (`review_news`).
     pub(crate) reviewed_state: Mutex<HashMap<String, u64>>,
+    /// The scheduled polls that answered (`watch_reads`).
+    pub(crate) answered_polls: crate::watch_reads::Answered,
     /// The next free quarantine handle number of each quarantined tree, by its top run (`quarantine_runtime::reserve_handles`).
     pub(crate) handle_reservations: Mutex<HashMap<String, usize>>,
     pub live_text: Arc<Live>,
@@ -156,6 +158,7 @@ impl Kernel {
             live_tools: tokio::sync::Mutex::new(HashMap::new()),
             refused_apps: Mutex::new(HashMap::new()),
             reviewed_state: Mutex::new(HashMap::new()),
+            answered_polls: Default::default(),
             handle_reservations: Mutex::new(HashMap::new()),
             live_text,
             spend_holds: Default::default(),

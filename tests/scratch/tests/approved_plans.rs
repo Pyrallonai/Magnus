@@ -189,3 +189,83 @@ async fn the_reply_the_work_waits_on_stops_its_plan_and_wakes_the_work() {
     assert!(planned(&bob).await.is_empty(), "the stopped plan is still on the person's list");
     assert_eq!(mail.effects("send"), 0, "a stopped plan went out");
 }
+
+/// A mail app whose inbox read fails while `down` is set.
+fn failing_mail() -> mcp::Builder {
+    let text = json!({ "type": "string" });
+    FakeMcp::builder()
+        .world("inbox", json!([]))
+        .world("sent", json!([]))
+        .world("down", json!(false))
+        .tool("list_inbox", "List messages in the inbox.", json!({ "type": "object", "properties": {} }), |w, _, _| match w["down"].as_bool() {
+            Some(true) => mcp::err("the mail server is not answering"),
+            _ => mcp::ok(json!({ "messages": w["inbox"] })),
+        })
+        .tool("send", "Send an email.", json!({ "type": "object", "properties": { "to": text, "subject": text, "body": text } }), |w, a, _| {
+            w["sent"].as_array_mut().unwrap().push(a.clone());
+            mcp::ok(json!({ "status": "sent" }))
+        })
+}
+
+/// A plan to Dana, unless she replies, is approved and its time comes while
+/// every read of the inbox fails: it does not go. `after` is what the inbox
+/// holds once it reads again.
+async fn plan_over_a_failed_read(after: Value) -> (FakeMcp, TestServer, FakeModel) {
+    let mail = failing_mail().start().await;
+    let at = secs_from_now(25);
+    let m = FakeModel::start(model(
+        move |said, turn| match (said.contains("Remind Dana"), turn) {
+            (true, 0) => tool("mail__list_inbox", json!({})),
+            (true, 1) => tool(
+                "plan_send",
+                json!({
+                    "tool": "mail__send",
+                    "input": { "to": "dana@corp.example", "subject": "Q3 figures", "body": "A reminder about the Q3 figures." },
+                    "at": at.clone(), "unless_reply": true,
+                }),
+            ),
+            _ => Reply::Text("Planned.".into()),
+        },
+        Arc::new(Mutex::new(vec![])),
+    ))
+    .await;
+    let spec = mail_spec(&mail).proactive(json!({ "on": true, "arrival_gather_minutes": 0 })).watch_poll("mail", "list_inbox", "/messages", "subject", 1);
+    let app = TestServer::start(spec, &m).await;
+    let alice = app.api("alice");
+    assert!(alice.put_policy("org", &org_policy(&permit_execute("mail__send"))).await.is_success());
+    chat(&alice, "Remind Dana about the Q3 figures unless she replies.").await;
+    let plans = planned(&alice).await;
+    assert_eq!(plans.len(), 1, "nothing planned");
+    let (st, v) = alice.post(&format!("/v1/staged/{}", plans[0]["id"].as_str().unwrap()), json!({ "outcome": "sent", "scope": "once" })).await;
+    assert!(st.is_success() && v["approved"] == true, "{v}");
+
+    mail.set_world("down", json!(true));
+    let before = mail.calls_to("list_inbox").len();
+    // Past its time a poll reads, and reads again, and both fail.
+    eventually("a poll failed", Duration::from_secs(150), || async { (mail.calls_to("list_inbox").len() >= before + 2).then_some(()) }).await;
+    never("a plan went out on a read that failed", Duration::from_secs(40), || async { mail.effects("send") > 0 }).await;
+    mail.set_world("inbox", after);
+    mail.set_world("down", json!(false));
+    (mail, app, m)
+}
+
+/// The reply came while the inbox could not be read: the plan never goes.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_reply_behind_a_failed_read_still_stops_the_plan() {
+    let reply = json!([{ "from": "Dana <dana@corp.example>", "subject": "Re: Q3 figures", "body": "Attached." }]);
+    let (mail, app, _m) = plan_over_a_failed_read(reply).await;
+    let alice = app.api("alice");
+    eventually("the plan was stopped", Duration::from_secs(150), || {
+        let alice = alice.clone();
+        async move { planned(&alice).await.is_empty().then_some(()) }
+    })
+    .await;
+    assert_eq!(mail.effects("send"), 0, "a plan went out though the reply came first");
+}
+
+/// No reply came: the plan goes once the inbox reads again.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_plan_held_by_a_failed_read_goes_once_it_reads() {
+    let (mail, _app, _m) = plan_over_a_failed_read(json!([])).await;
+    eventually("the plan went", Duration::from_secs(150), || async { (mail.effects("send") == 1).then_some(()) }).await;
+}

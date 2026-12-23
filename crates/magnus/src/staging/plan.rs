@@ -7,8 +7,10 @@
 //! still what was staged (`send::send_staged`, through the gate as a staged
 //! Send is). What stops a plan is a reply: the one its open work waits on,
 //! or one on its own thread or from one of its recipients. Such a plan goes
-//! only after a watched read has seen past its time: a reply that came
-//! first stops it there (`plans_replied`), and wakes the work.
+//! only after a poll of every read its reply could come in began past its
+//! time and answered: a reply that came first stops it there
+//! (`plans_replied`), and wakes the work. When no such poll answers in
+//! `PLAN_UNREAD_WAIT_MINUTES`, the person decides.
 
 use super::send::{Claim, Sent};
 use super::{Change, Resolution, StageMeta, StagedItem};
@@ -25,9 +27,9 @@ use std::sync::Arc;
 /// The furthest ahead a send may be planned, in days.
 const PLAN_AHEAD_MAX_DAYS: i64 = 60;
 
-/// How long after a watched read a plan it could stop waits before it
-/// goes, in seconds: the read's news is matched to plans in that time.
-const PLAN_REPLY_SETTLE_SECONDS: i64 = 20;
+/// How long past its time a plan a reply could stop waits for the reads
+/// that would show the reply, in minutes: several of the slowest polls.
+const PLAN_UNREAD_WAIT_MINUTES: i64 = 60;
 
 /// Where each recipient of a planned send came from, on its card.
 const PLANNED: &str = "a send Magnus planned for later";
@@ -81,6 +83,22 @@ pub fn plan_words(p: &Plan) -> String {
     } else {
         format!("at {at}")
     }
+}
+
+/// The product a tool of an app that holds several is of: `gmail` of
+/// `gmail_search_threads`.
+fn product(remote: &str) -> &str {
+    remote.split('_').next().unwrap_or_default()
+}
+
+/// Of an app's polled reads (each with whether it ever answered), those a
+/// reply to a send of `sent` could come in. The send's own product always
+/// is; another is once it has answered, so an app's part the person never
+/// had holds nothing back. All of them when that leaves none.
+fn reply_reads(polled: Vec<(String, bool)>, sent: Option<&str>) -> Vec<String> {
+    let wanted = |(tool, answered): &(String, bool)| *answered || sent.is_some_and(|s| product(s) == product(tool));
+    let any = polled.iter().any(wanted);
+    polled.into_iter().filter(|r| !any || wanted(r)).map(|(tool, _)| tool).collect()
 }
 
 impl Kernel {
@@ -176,17 +194,20 @@ impl Kernel {
         apps
     }
 
-    /// Whether a watched read of `app` saw past `t`, long enough ago for its news to be matched.
-    fn read_past(&self, person: &str, app: &str, t: DateTime<Utc>, now: DateTime<Utc>) -> bool {
-        let settle = Duration::seconds(PLAN_REPLY_SETTLE_SECONDS);
-        self.connectors()
-            .iter()
-            .filter(|c| crate::open_work::same_app(Some(&c.name), app))
-            .any(|c| c.watch.iter().any(|w| self.read(|s| s.watch.last_polled(person, &c.name, &w.tool)).is_some_and(|last| last >= t && last + settle <= now)))
+    /// Whether every read of `apps` a reply to `item` could come in was
+    /// polled from `t` on, and answered.
+    fn replies_read(&self, item: &StagedItem, apps: &[String], t: DateTime<Utc>) -> bool {
+        let sent = item.tool.split_once("__").map_or(item.tool.as_str(), |(_, r)| r);
+        self.connectors().iter().filter(|c| apps.iter().any(|a| crate::open_work::same_app(Some(&c.name), a))).all(|c| {
+            let polled = c.watch.iter().filter(|w| w.poll_minutes.is_some());
+            let polled = polled.map(|w| (w.tool.clone(), self.read(|s| s.watch.window(&item.person, &c.name, &w.tool).is_some()))).collect();
+            let own = crate::open_work::same_app(Some(&c.name), &item.app).then_some(sent);
+            reply_reads(polled, own).iter().all(|tool| self.answered_polls.past(&item.person, &c.name, tool, t))
+        })
     }
 
     /// Send the approved plans whose time has come. One a reply could stop
-    /// waits for a watched read past its time. One whose destination
+    /// waits for its reads (`replies_read`). One whose destination
     /// changed is staged again; one that cannot go goes back to the person
     /// as a plain staged send.
     pub async fn send_planned(self: &Arc<Self>, now: DateTime<Utc>) {
@@ -194,20 +215,21 @@ impl Kernel {
         for item in due {
             let Some(plan) = item.plan.clone() else { continue };
             let Some(by) = plan.approved_by.clone() else { continue };
-            let Some(_one) = Claim::take(&item.id) else { continue };
             if plan.unless_reply {
                 let apps = self.reply_apps(&item.person, &item.app, plan.work.as_deref());
-                if apps.is_empty() {
+                if apps.is_empty() || !self.replies_read(&item, &apps, plan.at) {
+                    let waited = now - plan.at.max(self.answered_polls.since);
                     // Nothing can see a reply any more: the person decides.
-                    if let Err(e) = self.emit("kernel", Ev::Staged(Change::Unplanned { id: item.id.clone() })).await {
-                        tracing::warn!("planned send {} left planned: {e:#}", item.id);
+                    if apps.is_empty() || waited >= Duration::minutes(PLAN_UNREAD_WAIT_MINUTES) {
+                        tracing::warn!("planned send {} did not go: no read could show whether a reply came first", item.id);
+                        if let Err(e) = self.emit("kernel", Ev::Staged(Change::Unplanned { id: item.id.clone() })).await {
+                            tracing::warn!("planned send {} left planned: {e:#}", item.id);
+                        }
                     }
                     continue;
                 }
-                if !apps.iter().all(|a| self.read_past(&item.person, a, plan.at, now)) {
-                    continue;
-                }
             }
+            let Some(_one) = Claim::take(&item.id) else { continue };
             let still = self.read(|s| s.staged.get(&item.id).cloned()).filter(|i| i.resolution.is_none() && i.plan.as_ref().is_some_and(|p| p.approved_by.is_some()));
             let Some(item) = still else { continue };
             let id = item.id.clone();
@@ -232,7 +254,8 @@ impl Kernel {
     /// The plans a watched read's new items in `app` stop: a reply its
     /// work waits on (`replied`, the work each new item answers), or one on
     /// its own thread or from one of its recipients. Returns the open work
-    /// each stopped plan carries on, with the new item's id.
+    /// each stopped plan carries on, with the new item's id. An error when
+    /// one could not be stopped: these items are to be matched again.
     pub(crate) async fn plans_replied(
         &self,
         person: &str,
@@ -240,8 +263,8 @@ impl Kernel {
         news: &[(String, Value)],
         replied: &[(String, String)],
         before: Option<DateTime<Utc>>,
-    ) -> Vec<(String, String)> {
-        let Some(before) = before else { return vec![] };
+    ) -> Result<Vec<(String, String)>> {
+        let Some(before) = before else { return Ok(vec![]) };
         let plans = self.read(|s| s.staged.stoppable(person, before));
         let mut woke = vec![];
         for item in plans {
@@ -261,21 +284,18 @@ impl Kernel {
             let Some(fresh) = by_work.or_else(own) else {
                 continue;
             };
-            let Some(_one) = Claim::take(&item.id) else { continue };
+            let Some(_one) = Claim::take(&item.id) else { anyhow::bail!("planned send {} is being decided", item.id) };
             let open = self.read(|s| s.staged.get(&item.id).is_some_and(|i| i.resolution.is_none()));
             if !open {
                 continue;
             }
             let stop = Change::Resolved { id: item.id.clone(), outcome: Resolution::Replied, by: "kernel".into(), grant_id: None };
-            if let Err(e) = self.emit("kernel", Ev::Staged(stop)).await {
-                tracing::warn!("planned send {} not stopped: {e:#}", item.id);
-                continue;
-            }
+            self.emit("kernel", Ev::Staged(stop)).await?;
             if let Some(w) = &plan.work {
                 woke.push((w.clone(), fresh.clone()));
             }
         }
-        woke
+        Ok(woke)
     }
 
     /// Discard the open plans of work that closed: what they carried on is over.
@@ -362,6 +382,16 @@ mod tests {
         l.apply(&Change::Unplanned { id: "st1".into() });
         assert!(l.get("st1").unwrap().plan.is_none());
         assert_eq!(l.open_for("sam").len(), 1, "it stays for the person to send");
+    }
+
+    #[test]
+    fn a_reply_is_looked_for_where_it_could_come() {
+        let google = |chat| vec![("gmail_search_threads".to_string(), true), ("chat_search_conversations".to_string(), chat)];
+        assert_eq!(reply_reads(google(false), Some("gmail_send")), vec!["gmail_search_threads"], "chat the person never had holds nothing back");
+        assert_eq!(reply_reads(google(true), Some("gmail_send")).len(), 2);
+        let unread = vec![("gmail_search_threads".to_string(), false), ("chat_search_conversations".to_string(), true)];
+        assert_eq!(reply_reads(unread, Some("gmail_send")).len(), 2, "the send's own mail is read, answered before or not");
+        assert_eq!(reply_reads(vec![("search_messages".to_string(), false)], Some("post_message")), vec!["search_messages"]);
     }
 
     #[test]

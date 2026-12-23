@@ -66,8 +66,8 @@ impl Kernel {
     /// read before this read: what is new now arrived after it, so an item
     /// set after it is not answered by what is new (that is Magnus's own
     /// message, sent as it set the item); the next read's news is.
-    pub(crate) async fn open_work_replies(&self, person: &str, app: &str, news: &[(String, Value)], before: Option<DateTime<Utc>>) -> Vec<(String, String)> {
-        let Some(before) = before else { return vec![] };
+    pub(crate) async fn open_work_replies(&self, person: &str, app: &str, news: &[(String, Value)], before: Option<DateTime<Utc>>) -> anyhow::Result<Vec<(String, String)>> {
+        let Some(before) = before else { return Ok(vec![]) };
         let waiting: Vec<Item> = self.read(|s| {
             s.open_work
                 .open_of(person)
@@ -76,15 +76,9 @@ impl Kernel {
                 .collect()
         });
         if waiting.is_empty() {
-            return vec![];
+            return Ok(vec![]);
         }
-        let words = match self.open_work_words(person, &waiting).await {
-            Ok(w) => w,
-            Err(e) => {
-                tracing::warn!("open work's senders for {person}: {e:#}");
-                Default::default()
-            }
-        };
+        let words = self.open_work_words(person, &waiting).await?;
         let mut out = vec![];
         for (id, new) in news {
             for i in &waiting {
@@ -94,7 +88,7 @@ impl Kernel {
                 }
             }
         }
-        out
+        Ok(out)
     }
 
     /// What a review woken for an item reads first, or a turn in its

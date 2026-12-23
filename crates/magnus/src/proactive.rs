@@ -310,7 +310,11 @@ impl crate::kernel::Kernel {
     /// read postpones the next poll, whoever made it.
     /// `watches` are those of the app the call went through, the
     /// catalog's included: a catalog app's come with its manifest.
-    pub(crate) async fn note_watched(self: &Arc<Self>, person: &str, app: &str, remote: &str, watches: &[crate::config::Watch], data: &Value) {
+    /// Returns whether what is new was matched to the plans and work a
+    /// reply could answer: not for an answer without its items, nor the
+    /// first one, which has nothing to tell new from old by.
+    pub(crate) async fn note_watched(self: &Arc<Self>, person: &str, app: &str, remote: &str, watches: &[crate::config::Watch], data: &Value) -> bool {
+        let mut matched = false;
         for w in watches.iter().filter(|w| w.tool == remote) {
             let Some(mut ids) = crate::watch_reads::ids(data, &w.items, &w.id) else {
                 tracing::warn!("{app}__{remote} answered with no items at {:?}: its watch does not match the answer", w.items);
@@ -349,6 +353,7 @@ impl crate::kernel::Kernel {
                         crate::events::Ev::WatchedSeen(crate::events::WatchedSeenPayload { person: person.into(), app: app.into(), tool: remote.into(), ids, full: true }),
                     )
                     .await;
+                matched = true;
                 continue;
             }
             // A reply open work waits on wakes that item (open_work.rs);
@@ -356,8 +361,19 @@ impl crate::kernel::Kernel {
             // A reply first stops the plans it answers (staging/plan.rs) and
             // wakes the work they carry on.
             let news = crate::open_work::news(w, data, &fresh);
-            let mut replies = Box::pin(self.open_work_replies(person, app, &news, before)).await;
-            let stopped = Box::pin(self.plans_replied(person, app, &news, &replies, before)).await;
+            let found = match Box::pin(self.open_work_replies(person, app, &news, before)).await {
+                Ok(replies) => Box::pin(self.plans_replied(person, app, &news, &replies, before)).await.map(|stopped| (replies, stopped)),
+                Err(e) => Err(e),
+            };
+            // Not matched: the window stays, and the next read tries again.
+            let (mut replies, stopped) = match found {
+                Ok(f) => f,
+                Err(e) => {
+                    tracing::warn!("new items of {app}__{remote} for {person} not matched to what waits on them, reading again: {e:#}");
+                    continue;
+                }
+            };
+            matched = true;
             for (work, fresh) in stopped {
                 let open = self.read(|s| s.open_work.get(&work).is_some_and(|i| i.status.open() && !i.woken.contains(&crate::open_work::Why::Replied)));
                 if open && !replies.iter().any(|(r, _)| r == &work) {
@@ -396,6 +412,7 @@ impl crate::kernel::Kernel {
                 )
                 .await;
         }
+        matched
     }
 
     /// Start the review run itself: the review instruction over the
