@@ -252,27 +252,57 @@ impl Kernel {
     /// them together: no reader sees some of them without the rest, and no
     /// crash leaves some of them out. Each document version is numbered and
     /// a secret typed into chat masked under the write lock (`number`).
-    pub async fn emit_all(&self, mut evs: Vec<(&str, Ev)>) -> Result<Vec<Event>> {
+    pub async fn emit_all(&self, evs: Vec<(&str, Ev)>) -> Result<Vec<Event>> {
+        let owned: Vec<(String, Ev)> = evs.into_iter().map(|(a, e)| (a.to_string(), e)).collect();
+        match self.try_emit_all::<(), std::convert::Infallible>(|_| CheckedPlan::Emit(owned, ())).await? {
+            crate::commit::WriteOutcome::Committed { events, .. } => Ok(events),
+            crate::commit::WriteOutcome::Replayed(()) => Ok(Vec::new()),
+            crate::commit::WriteOutcome::Conflict(never) => match never {},
+        }
+    }
+
+    /// Evaluate `decide` against the current projected state under the single
+    /// writer lock. On `CheckedPlan::Emit`, numbers documents, resolves content
+    /// owners, appends atomically, projects into `State`, and runs the standard
+    /// post-commit hooks (capture accounting, per-person sequence tracking, SSE
+    /// invalidations, and knowledge indexing). `Replay` and `Conflict` perform
+    /// no log write and trigger no post-commit hooks.
+    pub async fn try_emit_all<R, E>(&self, decide: impl FnOnce(&State) -> CheckedPlan<R, E>) -> Result<crate::commit::WriteOutcome<R, E>> {
         let mut owners_out: Vec<Option<String>> = Vec::new();
-        let es = self
+        let outcome = self
             .writer
-            .write(|s| {
-                self.number(s, evs.iter_mut().map(|(_, e)| e));
-                // A run started in this batch is the person's of its TaskCreated.
-                let mut runs = HashMap::new();
-                let owners: Vec<Option<String>> = evs
-                    .iter()
-                    .map(|(_, ev)| {
-                        if let Ev::TaskCreated { run, person, .. } = ev {
-                            runs.insert(run.clone(), person.clone());
-                        }
-                        s.content_owner(ev, &runs)
-                    })
-                    .collect();
-                owners_out = owners.clone();
-                crate::commit::Batch { evs: evs.into_iter().map(|(a, e)| (a.to_string(), e)).collect(), owners }
+            .try_write(|s| match decide(s) {
+                CheckedPlan::Emit(mut evs, receipt) => {
+                    self.number(s, evs.iter_mut().map(|(_, e)| e));
+                    // A run started in this batch is the person's of its TaskCreated.
+                    let mut runs = HashMap::new();
+                    let owners: Vec<Option<String>> = evs
+                        .iter()
+                        .map(|(_, ev)| {
+                            if let Ev::TaskCreated { run, person, .. } = ev {
+                                runs.insert(run.clone(), person.clone());
+                            }
+                            s.content_owner(ev, &runs)
+                        })
+                        .collect();
+                    owners_out = owners.clone();
+                    crate::commit::WritePlan::Append(crate::commit::Batch { evs, owners }, receipt)
+                }
+                CheckedPlan::Replay(receipt) => crate::commit::WritePlan::Replay(receipt),
+                CheckedPlan::Conflict(conflict) => crate::commit::WritePlan::Conflict(conflict),
             })
             .await?;
+        if let crate::commit::WriteOutcome::Committed { events, receipt } = outcome {
+            self.after_commit(&events, owners_out).await;
+            return Ok(crate::commit::WriteOutcome::Committed { events, receipt });
+        }
+        Ok(outcome)
+    }
+
+    async fn after_commit(&self, es: &[Event], owners_out: Vec<Option<String>>) {
+        if es.is_empty() {
+            return;
+        }
         self.capture.lock().unwrap_or_else(|e| e.into_inner()).appends += es.len() as u64;
         {
             let mut pseq = self.person_seq.lock().unwrap_or_else(|e| e.into_inner());
@@ -291,8 +321,7 @@ impl Kernel {
             }
         }
         // The knowledge index follows what this write changed.
-        self.follow_index(&es).await;
-        Ok(es)
+        self.follow_index(es).await;
     }
 
     /// Debug builds only, for the sweep interleaving tests: while `<state_dir>/<gate>` exists, the sweep waits here after writing `what`

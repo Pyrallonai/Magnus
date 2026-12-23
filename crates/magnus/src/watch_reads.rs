@@ -84,16 +84,9 @@ pub fn args(w: &Watch, now: DateTime<Utc>) -> Value {
 /// matched to the plans and work waiting on a reply, so a plan a reply
 /// could stop goes on what was really read (`staging/plan.rs`). Kept in
 /// memory: after a restart the next poll says it again.
+#[derive(Default)]
 pub(crate) struct Answered {
-    /// Nothing before this is known.
-    pub(crate) since: DateTime<Utc>,
     began: std::sync::Mutex<std::collections::HashMap<(String, String, String), DateTime<Utc>>>,
-}
-
-impl Default for Answered {
-    fn default() -> Self {
-        Answered { since: Utc::now(), began: Default::default() }
-    }
 }
 
 impl Answered {
@@ -107,6 +100,7 @@ impl Answered {
     }
 
     /// Whether a poll that began at `t` or later answered.
+    #[cfg(test)]
     pub(crate) fn past(&self, person: &str, app: &str, tool: &str, t: DateTime<Utc>) -> bool {
         self.began.lock().is_ok_and(|m| m.get(&(person.into(), app.into(), tool.into())).is_some_and(|b| *b >= t))
     }

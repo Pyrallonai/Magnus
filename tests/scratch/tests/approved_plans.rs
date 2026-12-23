@@ -178,6 +178,9 @@ async fn the_reply_the_work_waits_on_stops_its_plan_and_wakes_the_work() {
     let (st, v) = bob.post(&format!("/v1/staged/{}", plans[0]["id"].as_str().unwrap()), json!({ "outcome": "sent" })).await;
     assert!(st.is_success() && v["approved"] == true, "{v}");
 
+    // Wait for the kernel's initial scheduled poll to seed the baseline
+    // (interactive reads no longer mutate watch state).
+    eventually("initial scheduled poll seeded", Duration::from_secs(60), || async { (mail.calls_to("list_inbox").len() >= 2).then_some(()) }).await;
     mail.set_world("inbox", json!([{ "from": "Dana <dana@corp.example>", "subject": "Re: Q3 figures", "body": "Attached." }]));
     let first = eventually("the reply woke the work", Duration::from_secs(150), || {
         let woke = woke.clone();
@@ -233,6 +236,8 @@ async fn plan_over_a_failed_read(after: Value) -> (FakeMcp, TestServer, FakeMode
     let app = TestServer::start(spec, &m).await;
     let alice = app.api("alice");
     assert!(alice.put_policy("org", &org_policy(&permit_execute("mail__send"))).await.is_success());
+    // Wait for the initial scheduled poll to seed before taking the inbox down.
+    eventually("initial scheduled poll seeded", Duration::from_secs(60), || async { (!mail.calls_to("list_inbox").is_empty()).then_some(()) }).await;
     chat(&alice, "Remind Dana about the Q3 figures unless she replies.").await;
     let plans = planned(&alice).await;
     assert_eq!(plans.len(), 1, "nothing planned");
@@ -263,9 +268,16 @@ async fn a_reply_behind_a_failed_read_still_stops_the_plan() {
     assert_eq!(mail.effects("send"), 0, "a plan went out though the reply came first");
 }
 
-/// No reply came: the plan goes once the inbox reads again.
+/// Order 0a: an uncertified legacy watch feed cannot prove negative absence, so
+/// even after inbox reads recover with no reply, the conditional plan stays
+/// held and does not dispatch automatically.
 #[tokio::test(flavor = "multi_thread")]
-async fn a_plan_held_by_a_failed_read_goes_once_it_reads() {
-    let (mail, _app, _m) = plan_over_a_failed_read(json!([])).await;
-    eventually("the plan went", Duration::from_secs(150), || async { (mail.effects("send") == 1).then_some(()) }).await;
+async fn a_plan_without_certified_negative_proof_stays_held_after_reads_recover() {
+    let (mail, app, _m) = plan_over_a_failed_read(json!([])).await;
+    let after_recovery = mail.calls_to("list_inbox").len();
+    eventually("a recovery poll succeeded", Duration::from_secs(150), || async { (mail.calls_to("list_inbox").len() > after_recovery).then_some(()) }).await;
+    never("an unsupported conditional plan dispatched without a certified proof", Duration::from_secs(20), || async { mail.effects("send") > 0 }).await;
+    let alice = app.api("alice");
+    let open = planned(&alice).await;
+    assert_eq!(open.len(), 1, "conditional plan should remain visibly planned and open: {open:?}");
 }

@@ -22,7 +22,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub use plan::{plan_words, Plan};
+pub use plan::{plan_words, Plan, PlanHold};
 pub use routes::{list_route, resolve_route, ResolveBody};
 
 mod plan;
@@ -148,8 +148,20 @@ pub enum Change {
         hash: Option<String>,
     },
     /// A plan that could not go at its time: back to the person as a plain staged send.
+    /// Kept for unconditional plans and historical replay; conditional plans
+    /// transition to `Held` instead.
     Unplanned {
         id: String,
+    },
+    /// A conditional plan whose automatic release was suspended (missing
+    /// eligible source or verification deadline elapsed without a valid proof).
+    /// Keeps the plan intact and visible, never converting it into plain
+    /// unconditional send authority.
+    Held {
+        id: String,
+        reason: String,
+        held_at: DateTime<Utc>,
+        deadline_at: DateTime<Utc>,
     },
 }
 
@@ -207,6 +219,15 @@ impl Ledger {
             Change::Unplanned { id } => {
                 if let Some(item) = self.items.get_mut(id) {
                     item.plan = None;
+                }
+            }
+            Change::Held { id, reason, held_at, deadline_at } => {
+                if let Some(item) = self.items.get_mut(id) {
+                    if item.resolution.is_none() {
+                        if let Some(plan) = item.plan.as_mut() {
+                            plan.hold = Some(PlanHold { reason: reason.clone(), held_at: *held_at, deadline_at: *deadline_at });
+                        }
+                    }
                 }
             }
         }

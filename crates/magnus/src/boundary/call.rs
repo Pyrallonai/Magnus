@@ -139,20 +139,10 @@ impl Kernel {
             }
             let out = t.call(account, bearer, &f.remote, &outbound_args, &fence, k).await;
             return match out {
-                Ok(o) => {
-                    // A watched read answered: diff for new items that
-                    // wake a review. Only watched tools pay for the
-                    // answer's clone (#369). The app's own watches, the
-                    // catalog's included.
-                    // Only through the account the app's watches read
-                    // (`watch_account`): another account's items are not its news.
-                    let watched = account.person().filter(|p| self.watch_account(c, p).as_ref() == Some(account));
-                    if let Some(person) = watched.filter(|_| !o.is_error && c.watch.iter().any(|w| w.tool == f.remote)) {
-                        let data = o.structured.clone().or_else(|| serde_json::from_str(&o.text).ok()).unwrap_or(Value::Null);
-                        self.note_watched(person, &f.app, &f.remote, &c.watch, &data).await;
-                    }
-                    Ok(self.with_app_view(a, &t, bearer, &f.remote, o).await)
-                }
+                // Interactive and model tool reads return only their scoped
+                // result/receipt; they never mutate watch baselines, poll
+                // clocks, or conditional state (observation contract §2.0).
+                Ok(o) => Ok(self.with_app_view(a, &t, bearer, &f.remote, o).await),
                 Err(crate::apps::CallError::NotSent(m)) if self.still_running(a, &f.app).is_err() => Err(CallFailure::Stopped(m)),
                 Err(crate::apps::CallError::NotSent(m)) => Err(CallFailure::NotDone(m)),
                 Err(crate::apps::CallError::Unknown(m)) => Err(CallFailure::Unknown(m)),

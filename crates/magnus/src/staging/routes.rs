@@ -45,6 +45,21 @@ fn addr_list(v: Option<&Value>) -> Vec<String> {
     }
 }
 
+/// Outcome of resolving a staged item, distinguishing accepted receipts from
+/// state/validation conflicts (`409 Conflict` at the HTTP boundary).
+pub(crate) enum ResolveOutcome {
+    Ok(Value),
+    Conflict(Value),
+}
+
+impl ResolveOutcome {
+    fn into_value(self) -> Value {
+        match self {
+            ResolveOutcome::Ok(v) | ResolveOutcome::Conflict(v) => v,
+        }
+    }
+}
+
 impl Kernel {
     /// Resolve a staged item (sent, discarded, edited, or reconciled after
     /// external Gmail/Outlook draft send/delete). Sent performs the staged
@@ -55,12 +70,32 @@ impl Kernel {
 
     /// Resolve a staged item, optionally applying user-edited fields before sending through the gate.
     pub async fn resolve_staged_with_edit(self: &Arc<Self>, id: &str, outcome: Resolution, by: &str, scope: Option<GrantScope>, edited_input: Option<Value>) -> Result<Value> {
+        Ok(self.resolve_staged_checked(id, outcome, by, scope, edited_input).await?.into_value())
+    }
+
+    /// Checked variant of `resolve_staged_with_edit` that distinguishes
+    /// conflicting/ambiguous resubmissions (`ResolveOutcome::Conflict`) from
+    /// accepted receipts (`ResolveOutcome::Ok`).
+    pub(crate) async fn resolve_staged_checked(
+        self: &Arc<Self>,
+        id: &str,
+        outcome: Resolution,
+        by: &str,
+        scope: Option<GrantScope>,
+        edited_input: Option<Value>,
+    ) -> Result<ResolveOutcome> {
         let Some(_one) = send::Claim::take(id) else {
-            return Ok(json!({ "id": id, "outcome": Value::Null, "sent": false, "executed": false, "why": "it is being resolved already" }));
+            return Ok(ResolveOutcome::Conflict(json!({ "id": id, "outcome": Value::Null, "sent": false, "executed": false, "why": "it is being resolved already" })));
         };
         let mut item = self.read(|s| s.staged.get(id).cloned()).ok_or_else(|| anyhow::anyhow!("unknown staged item {id}"))?;
         if let Some(done) = item.resolution {
-            return Ok(json!({ "id": id, "outcome": done, "sent": false, "executed": false, "why": "it was resolved already" }));
+            return Ok(ResolveOutcome::Conflict(json!({ "id": id, "outcome": done, "sent": false, "executed": false, "why": "it was resolved already" })));
+        }
+        // Resolve the planned branch before any native draft edit or
+        // immediate-send fallback (§1.3): an already-approved plan must never
+        // mutate a draft or fall through into `send_staged`.
+        if let Some(plan) = item.plan.clone() {
+            return Box::pin(self.resolve_planned_item(item, plan, outcome, by, scope, edited_input)).await;
         }
         let should_send = matches!(outcome, Resolution::Sent | Resolution::Edited);
         if let Some(Value::Object(patch)) = edited_input.filter(|v| v.as_object().is_some_and(|o| !o.is_empty())) {
@@ -89,7 +124,7 @@ impl Kernel {
                     "body": after_map.get("body").and_then(Value::as_str).unwrap_or_default(),
                 });
                 if let Err(why) = self.update_staged_draft(&mut item, &update_args, by).await? {
-                    return Ok(json!({ "id": id, "outcome": Value::Null, "sent": false, "executed": false, "why": why }));
+                    return Ok(ResolveOutcome::Ok(json!({ "id": id, "outcome": Value::Null, "sent": false, "executed": false, "why": why })));
                 }
             } else {
                 if let Some(base) = item.input.as_object_mut() {
@@ -118,20 +153,16 @@ impl Kernel {
             }
         }
         let mut grant_id = None;
-        // A plan's Send is its approval: it goes at its time (`plan.rs`).
-        if should_send && item.plan.as_ref().is_some_and(|p| p.approved_by.is_none()) {
-            return Box::pin(self.approve_plan(&item, by, outcome == Resolution::Edited)).await;
-        }
         if should_send {
             match self.send_staged(&item, by).await? {
                 Sent::Done => {}
                 Sent::Changed(again) => {
                     self.emit("kernel", Ev::Staged(Change::Resolved { id: id.to_string(), outcome: Resolution::Edited, by: by.to_string(), grant_id: None })).await?;
-                    return Ok(
+                    return Ok(ResolveOutcome::Ok(
                         json!({ "id": id, "outcome": Resolution::Edited, "sent": false, "executed": false, "staged_again": again, "why": "where it goes changed since it was staged" }),
-                    );
+                    ));
                 }
-                Sent::NotDone(why) => return Ok(json!({ "id": id, "outcome": Value::Null, "sent": false, "executed": false, "why": why })),
+                Sent::NotDone(why) => return Ok(ResolveOutcome::Ok(json!({ "id": id, "outcome": Value::Null, "sent": false, "executed": false, "why": why }))),
             }
             if let Some(sc) = scope.filter(|s| *s != GrantScope::Once) {
                 let target_dests: Vec<String> = item
@@ -169,7 +200,178 @@ impl Kernel {
             }
         }
         self.emit("kernel", Ev::Staged(Change::Resolved { id: id.to_string(), outcome, by: by.to_string(), grant_id: grant_id.clone() })).await?;
-        Ok(json!({ "id": id, "outcome": outcome, "grant_id": grant_id, "sent": should_send, "executed": should_send }))
+        Ok(ResolveOutcome::Ok(json!({ "id": id, "outcome": outcome, "grant_id": grant_id, "sent": should_send, "executed": should_send })))
+    }
+
+    /// Guarded resolution path for planned staged items (`item.plan.is_some()`).
+    /// Runs before any native draft edit or immediate-send fallback:
+    /// - Initial unedited `Sent` approves the plan once.
+    /// - Repeated identical `Sent` replays the approval receipt without sending.
+    /// - Conflicting or ambiguous edits (including edits on an already-approved
+    ///   plan) return `ResolveOutcome::Conflict` before any draft mutation.
+    /// - A genuine edit on an unapproved plan invalidates the old revision and
+    ///   restages a fresh unapproved planned item atomically.
+    async fn resolve_planned_item(
+        self: &Arc<Self>,
+        item: StagedItem,
+        plan: super::Plan,
+        outcome: Resolution,
+        by: &str,
+        scope: Option<GrantScope>,
+        edited_input: Option<Value>,
+    ) -> Result<ResolveOutcome> {
+        let id = item.id.clone();
+        let conflict =
+            |why: &str| ResolveOutcome::Conflict(json!({ "id": id, "outcome": Value::Null, "approved": plan.approved_by.is_some(), "sent": false, "executed": false, "why": why }));
+        let patch = match edited_input {
+            Some(Value::Object(map)) if !map.is_empty() => Some(map),
+            Some(Value::Object(_)) | Some(Value::Null) | None => None,
+            Some(_) => return Ok(conflict("edited_input must be an object")),
+        };
+        match outcome {
+            Resolution::Discarded | Resolution::SentExternally | Resolution::DeletedExternally | Resolution::Replied => {
+                if patch.is_some() {
+                    return Ok(conflict("cannot submit edits with that resolution"));
+                }
+                let id_owned = id.clone();
+                let by_owned = by.to_string();
+                let receipt = json!({ "id": id, "outcome": outcome, "grant_id": Value::Null, "sent": false, "executed": false });
+                let written = self
+                    .try_emit_all(|s| {
+                        let Some(cur) = s.staged.get(&id_owned) else {
+                            return crate::kernel::CheckedPlan::Conflict("unknown staged item".to_string());
+                        };
+                        if cur.resolution.is_some() {
+                            return crate::kernel::CheckedPlan::Conflict("staged item already resolved".to_string());
+                        }
+                        crate::kernel::CheckedPlan::Emit(
+                            vec![("kernel".into(), Ev::Staged(Change::Resolved { id: id_owned.clone(), outcome, by: by_owned.clone(), grant_id: None }))],
+                            receipt.clone(),
+                        )
+                    })
+                    .await?;
+                Ok(match written {
+                    crate::commit::WriteOutcome::Committed { receipt, .. } | crate::commit::WriteOutcome::Replayed(receipt) => ResolveOutcome::Ok(receipt),
+                    crate::commit::WriteOutcome::Conflict(why) => conflict(&why),
+                })
+            }
+            Resolution::Sent if patch.is_none() => {
+                if by != format!("person:{}", item.person) {
+                    return Ok(conflict("only the person a staged item is for approves it"));
+                }
+                if scope.is_some_and(|s| s != GrantScope::Once) {
+                    return Ok(conflict("planned approval does not issue a standing grant"));
+                }
+                match self.approve_plan_checked(&id, by).await? {
+                    crate::commit::WriteOutcome::Committed { receipt, .. } | crate::commit::WriteOutcome::Replayed(receipt) => Ok(ResolveOutcome::Ok(receipt)),
+                    crate::commit::WriteOutcome::Conflict(why) => Ok(conflict(&why)),
+                }
+            }
+            Resolution::Edited | Resolution::Sent => {
+                if by != format!("person:{}", item.person) {
+                    return Ok(conflict("only the person a staged item is for edits it"));
+                }
+                if scope.is_some_and(|s| s != GrantScope::Once) {
+                    return Ok(conflict("planned edit does not issue a standing grant"));
+                }
+                let Some(patch) = patch else {
+                    return Ok(conflict("edited_input is required to edit a planned send"));
+                };
+                if plan.approved_by.is_some() {
+                    return Ok(conflict("approved plan cannot be edited in place; cancel and restage instead"));
+                }
+                let before_map = effective_fields(&item);
+                let mut after_map = before_map.clone();
+                for (k, v) in &patch {
+                    after_map.insert(k.clone(), v.clone());
+                }
+                let before_val = Value::Object(before_map);
+                let after_val = Value::Object(after_map.clone());
+                self.observe_edit(&item.person, &item.run, &item.id, &item.sentence, &before_val, &after_val).await;
+
+                let mut next = item.clone();
+                next.resolution = None;
+                next.grant_id = None;
+                next.plan = Some(super::Plan { approved_by: None, hold: None, ..plan.clone() });
+
+                let update_tool = format!("{}__update_draft", next.app);
+                let native_draft = match &next.kind {
+                    StageKind::NativeDraft { draft_id: Some(d) } if crate::boundary::facts(self, &update_tool).is_some() => Some(d.clone()),
+                    _ => None,
+                };
+                if let Some(draft_id) = native_draft {
+                    let update_args = json!({
+                        "draft_id": draft_id,
+                        "to": addr_list(after_map.get("to")),
+                        "cc": addr_list(after_map.get("cc")),
+                        "bcc": addr_list(after_map.get("bcc")),
+                        "subject": after_map.get("subject").and_then(Value::as_str).unwrap_or_default(),
+                        "body": after_map.get("body").and_then(Value::as_str).unwrap_or_default(),
+                    });
+                    if let Err(why) = self.update_staged_draft(&mut next, &update_args, by).await? {
+                        return Ok(ResolveOutcome::Conflict(json!({ "id": id, "outcome": Value::Null, "approved": false, "sent": false, "executed": false, "why": why })));
+                    }
+                    next.id = new_id("staged");
+                    next.created_at = chrono::Utc::now();
+                } else {
+                    next.id = new_id("staged");
+                    next.created_at = chrono::Utc::now();
+                    if let Some(base) = next.input.as_object_mut() {
+                        for (k, v) in patch {
+                            base.insert(k, v);
+                        }
+                    } else {
+                        next.input = Value::Object(patch);
+                    }
+                    for addr in crate::tools::addresses_in(&next.input.to_string()) {
+                        if !next.provenance.iter().any(|p| p.destination.eq_ignore_ascii_case(&addr)) {
+                            next.provenance.push(DestinationProvenance { destination: addr, source: "Edited by you before sending".into() });
+                        }
+                    }
+                    let a = Action {
+                        run: next.run.clone(),
+                        call_id: next.id.clone(),
+                        step_id: next.id.clone(),
+                        tool: next.tool.clone(),
+                        input: next.input.clone(),
+                        issuer: crate::boundary::Issuer::Model,
+                    };
+                    next.hash = Some(crate::boundary::shown_hash(&a, None));
+                }
+
+                let next_id = next.id.clone();
+                let id_owned = id.clone();
+                let by_owned = by.to_string();
+                let receipt = json!({
+                    "id": id,
+                    "outcome": Resolution::Edited,
+                    "approved": false,
+                    "sent": false,
+                    "executed": false,
+                    "staged_again": next_id,
+                    "why": "edited plan requires approval of the new revision",
+                });
+                let written = self
+                    .try_emit_all(|s| {
+                        let still_unapproved = s.staged.get(&id_owned).is_some_and(|cur| cur.resolution.is_none() && cur.plan.as_ref().is_some_and(|p| p.approved_by.is_none()));
+                        if !still_unapproved {
+                            return crate::kernel::CheckedPlan::Conflict("planned send changed before edit could be restaged".to_string());
+                        }
+                        crate::kernel::CheckedPlan::Emit(
+                            vec![
+                                ("kernel".into(), Ev::Staged(Change::Resolved { id: id_owned.clone(), outcome: Resolution::Edited, by: by_owned.clone(), grant_id: None })),
+                                ("kernel".into(), Ev::Staged(Change::Created(Box::new(next.clone())))),
+                            ],
+                            receipt.clone(),
+                        )
+                    })
+                    .await?;
+                Ok(match written {
+                    crate::commit::WriteOutcome::Committed { receipt, .. } | crate::commit::WriteOutcome::Replayed(receipt) => ResolveOutcome::Ok(receipt),
+                    crate::commit::WriteOutcome::Conflict(why) => conflict(&why),
+                })
+            }
+        }
     }
 }
 
@@ -240,8 +442,9 @@ pub async fn resolve_route(
         Some((_, true)) => return (StatusCode::CONFLICT, axum::Json(json!({ "error": "staged item already resolved" }))).into_response(),
         Some((_, false)) => {}
     }
-    match k.resolve_staged_with_edit(&id, body.outcome, &format!("person:{}", p.id), body.scope, body.edited_input).await {
-        Ok(v) => axum::Json(v).into_response(),
+    match k.resolve_staged_checked(&id, body.outcome, &format!("person:{}", p.id), body.scope, body.edited_input).await {
+        Ok(ResolveOutcome::Ok(v)) => axum::Json(v).into_response(),
+        Ok(ResolveOutcome::Conflict(v)) => (StatusCode::CONFLICT, axum::Json(v)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({ "error": e.to_string() }))).into_response(),
     }
 }

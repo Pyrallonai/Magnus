@@ -19,6 +19,17 @@ pub fn new_id(prefix: &str) -> String {
     format!("{prefix}_{}", uuid::Uuid::new_v4().simple())
 }
 
+/// Decision returned by a checked kernel write closure under the writer lock
+/// (`Kernel::try_emit_all`).
+pub enum CheckedPlan<R, E> {
+    /// Emit these `(actor, event)` pairs atomically and return `R`.
+    Emit(Vec<(String, Ev)>, R),
+    /// Idempotent replay: emit nothing and return the prior receipt `R`.
+    Replay(R),
+    /// Preconditions failed under the writer lock: emit nothing and return `E`.
+    Conflict(E),
+}
+
 /// New work refused because the kill switch is on.
 #[derive(Debug)]
 pub struct KillSwitchOn;

@@ -169,6 +169,8 @@ async fn a_reply_wakes_the_work_that_waits_on_it() {
     let sys = last.body["system"].to_string();
     assert!(sys.contains("# Open work") && sys.contains(&id) && sys.contains("then-jaz-3"), "the open work is not in the context: {sys}");
 
+    // Ensure the kernel's initial scheduled poll seeded the baseline before Dana replies.
+    eventually("initial scheduled poll seeded", Duration::from_secs(60), || async { (mail.calls_to("list_inbox").len() >= 2).then_some(()) }).await;
     // Dana replies.
     mail.set_world(
         "inbox",
@@ -246,6 +248,8 @@ async fn two_replies_in_one_read_wake_both_items() {
     let ids: Vec<String> = open_work_of(&v).iter().map(|i| i["id"].as_str().unwrap().to_string()).collect();
     assert_eq!(ids.len(), 2, "{v}");
 
+    // Ensure the kernel's initial scheduled poll seeded the baseline before both replies arrive.
+    eventually("initial scheduled poll seeded", Duration::from_secs(60), || async { (mail.calls_to("list_inbox").len() >= 3).then_some(()) }).await;
     mail.set_world(
         "inbox",
         json!([

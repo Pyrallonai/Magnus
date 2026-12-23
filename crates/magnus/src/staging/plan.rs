@@ -34,6 +34,21 @@ const PLAN_UNREAD_WAIT_MINUTES: i64 = 60;
 /// Where each recipient of a planned send came from, on its card.
 const PLANNED: &str = "a send Magnus planned for later";
 
+/// Persistent hold recorded on a conditional plan when automatic release is
+/// suspended (missing eligible source or verification deadline elapsed without
+/// a certified negative coverage proof). Never converts the condition into
+/// plain unconditional send authority.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlanHold {
+    /// Machine-readable reason (`missing_source`, `unsupported_predicate`).
+    pub reason: String,
+    /// When automatic release was suspended.
+    pub held_at: DateTime<Utc>,
+    /// Initial unattended-wait deadline (`plan.at + 60m`) persisted so
+    /// restarts cannot extend it.
+    pub deadline_at: DateTime<Utc>,
+}
+
 /// When a staged send goes, and what stops it.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Plan {
@@ -51,15 +66,19 @@ pub struct Plan {
     /// Who approved it (`person:{id}`): nothing goes until they have.
     #[serde(default)]
     pub approved_by: Option<String>,
+    /// Set once unattended automatic release is suspended on a conditional plan.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hold: Option<PlanHold>,
 }
 
 impl super::Ledger {
-    /// Approved plans whose time has come, not yet resolved.
+    /// Approved plans whose time has come, not yet resolved and not held.
     pub(crate) fn plans_due(&self, now: DateTime<Utc>) -> Vec<StagedItem> {
-        self.items.values().filter(|i| i.resolution.is_none() && i.plan.as_ref().is_some_and(|p| p.approved_by.is_some() && p.at <= now)).cloned().collect()
+        self.items.values().filter(|i| i.resolution.is_none() && i.plan.as_ref().is_some_and(|p| p.approved_by.is_some() && p.hold.is_none() && p.at <= now)).cloned().collect()
     }
 
     /// The person's open plans a reply stops, staged at or before `before`.
+    /// Held conditional plans remain stoppable by a late qualifying reply.
     fn stoppable(&self, person: &str, before: DateTime<Utc>) -> Vec<StagedItem> {
         self.items.values().filter(|i| i.person == person && i.resolution.is_none() && i.created_at <= before && i.plan.as_ref().is_some_and(|p| p.unless_reply)).cloned().collect()
     }
@@ -85,20 +104,10 @@ pub fn plan_words(p: &Plan) -> String {
     }
 }
 
-/// The product a tool of an app that holds several is of: `gmail` of
-/// `gmail_search_threads`.
-fn product(remote: &str) -> &str {
-    remote.split('_').next().unwrap_or_default()
-}
-
-/// Of an app's polled reads (each with whether it ever answered), those a
-/// reply to a send of `sent` could come in. The send's own product always
-/// is; another is once it has answered, so an app's part the person never
-/// had holds nothing back. All of them when that leaves none.
-fn reply_reads(polled: Vec<(String, bool)>, sent: Option<&str>) -> Vec<String> {
-    let wanted = |(tool, answered): &(String, bool)| *answered || sent.is_some_and(|s| product(s) == product(tool));
-    let any = polled.iter().any(wanted);
-    polled.into_iter().filter(|r| !any || wanted(r)).map(|(tool, _)| tool).collect()
+/// Initial unattended-wait deadline for a conditional plan: fixed from `at` so
+/// process restarts cannot extend it.
+pub(crate) fn conditional_deadline(at: DateTime<Utc>) -> DateTime<Utc> {
+    at + Duration::minutes(PLAN_UNREAD_WAIT_MINUTES)
 }
 
 impl Kernel {
@@ -153,7 +162,7 @@ impl Kernel {
         if unless_reply && !waits && dests.is_empty() && thread.is_none() {
             return no("nothing says whose reply stops it: give the thread, or record the work it carries on as waiting on that reply".into());
         }
-        let plan = Plan { at, unless_reply, thread, work, approved_by: None };
+        let plan = Plan { at, unless_reply, thread, work, approved_by: None, hold: None };
         let words = plan_words(&plan);
         let id = self.stage_item(&send, &run, &f, shown.as_ref(), StageMeta { kind, dests: &dests, reason: PLANNED, plan: Some(plan) }).await?;
         Ok((
@@ -194,22 +203,12 @@ impl Kernel {
         apps
     }
 
-    /// Whether every read of `apps` a reply to `item` could come in was
-    /// polled from `t` on, and answered.
-    fn replies_read(&self, item: &StagedItem, apps: &[String], t: DateTime<Utc>) -> bool {
-        let sent = item.tool.split_once("__").map_or(item.tool.as_str(), |(_, r)| r);
-        self.connectors().iter().filter(|c| apps.iter().any(|a| crate::open_work::same_app(Some(&c.name), a))).all(|c| {
-            let polled = c.watch.iter().filter(|w| w.poll_minutes.is_some());
-            let polled = polled.map(|w| (w.tool.clone(), self.read(|s| s.watch.window(&item.person, &c.name, &w.tool).is_some()))).collect();
-            let own = crate::open_work::same_app(Some(&c.name), &item.app).then_some(sent);
-            reply_reads(polled, own).iter().all(|tool| self.answered_polls.past(&item.person, &c.name, tool, t))
-        })
-    }
-
-    /// Send the approved plans whose time has come. One a reply could stop
-    /// waits for its reads (`replies_read`). One whose destination
-    /// changed is staged again; one that cannot go goes back to the person
-    /// as a plain staged send.
+    /// Send the approved plans whose time has come. Unconditional plans go on
+    /// their existing path. Conditional (`unless_reply`) plans require a
+    /// certified negative coverage proof (Order 0b/0c); until a feed supplies
+    /// one, unsupported conditional sends are never released automatically and
+    /// persist a visible `Held` state at the original deadline (`plan.at + 60m`)
+    /// or immediately when no eligible source exists.
     pub async fn send_planned(self: &Arc<Self>, now: DateTime<Utc>) {
         let due = self.read(|s| s.staged.plans_due(now));
         for item in due {
@@ -217,20 +216,41 @@ impl Kernel {
             let Some(by) = plan.approved_by.clone() else { continue };
             if plan.unless_reply {
                 let apps = self.reply_apps(&item.person, &item.app, plan.work.as_deref());
-                if apps.is_empty() || !self.replies_read(&item, &apps, plan.at) {
-                    let waited = now - plan.at.max(self.answered_polls.since);
-                    // Nothing can see a reply any more: the person decides.
-                    if apps.is_empty() || waited >= Duration::minutes(PLAN_UNREAD_WAIT_MINUTES) {
-                        tracing::warn!("planned send {} did not go: no read could show whether a reply came first", item.id);
-                        if let Err(e) = self.emit("kernel", Ev::Staged(Change::Unplanned { id: item.id.clone() })).await {
-                            tracing::warn!("planned send {} left planned: {e:#}", item.id);
-                        }
+                let deadline_at = conditional_deadline(plan.at);
+                let hold_reason = if apps.is_empty() {
+                    Some("missing_source")
+                } else if now >= deadline_at {
+                    Some("unsupported_predicate")
+                } else {
+                    None
+                };
+                if let Some(reason) = hold_reason {
+                    let id = item.id.clone();
+                    let reason_owned = reason.to_string();
+                    tracing::warn!("planned conditional send {id} held ({reason}): no certified negative coverage proof");
+                    let res = self
+                        .try_emit_all::<(), ()>(|s| {
+                            let eligible =
+                                s.staged.get(&id).is_some_and(|i| i.resolution.is_none() && i.plan.as_ref().is_some_and(|p| p.approved_by.is_some() && p.hold.is_none()));
+                            if !eligible {
+                                return crate::kernel::CheckedPlan::Replay(());
+                            }
+                            crate::kernel::CheckedPlan::Emit(
+                                vec![("kernel".into(), Ev::Staged(Change::Held { id: id.clone(), reason: reason_owned.clone(), held_at: now, deadline_at }))],
+                                (),
+                            )
+                        })
+                        .await;
+                    if let Err(e) = res {
+                        tracing::warn!("planned conditional send {} hold not recorded: {e:#}", item.id);
                     }
-                    continue;
                 }
+                continue;
             }
             let Some(_one) = Claim::take(&item.id) else { continue };
-            let still = self.read(|s| s.staged.get(&item.id).cloned()).filter(|i| i.resolution.is_none() && i.plan.as_ref().is_some_and(|p| p.approved_by.is_some()));
+            let still = self
+                .read(|s| s.staged.get(&item.id).cloned())
+                .filter(|i| i.resolution.is_none() && i.plan.as_ref().is_some_and(|p| p.approved_by.is_some() && p.hold.is_none() && !p.unless_reply));
             let Some(item) = still else { continue };
             let id = item.id.clone();
             let change = match Box::pin(self.send_staged(&item, &by)).await {
@@ -310,13 +330,42 @@ impl Kernel {
         }
     }
 
-    /// The person approves a plan as it stands (`input`, `hash`): it goes at its time.
-    pub(crate) async fn approve_plan(&self, item: &StagedItem, by: &str, edited: bool) -> Result<Value> {
-        let Some(plan) = &item.plan else { anyhow::bail!("{} is no plan", item.id) };
-        let approve = Change::Approved { id: item.id.clone(), by: by.to_string(), input: edited.then(|| item.input.clone()), hash: edited.then(|| item.hash.clone()).flatten() };
-        self.emit(by, Ev::Staged(approve)).await?;
-        Ok(json!({ "id": item.id, "outcome": Value::Null, "approved": true, "at": plan.at, "sent": false, "executed": false }))
+    /// The person approves an unedited plan under the checked writer: it goes
+    /// at its time. A repeated identical approval replays the original receipt
+    /// without appending another event or sending.
+    pub(crate) async fn approve_plan_checked(&self, id: &str, by: &str) -> Result<crate::commit::WriteOutcome<Value, String>> {
+        let id_owned = id.to_string();
+        let by_owned = by.to_string();
+        self.try_emit_all(|s| {
+            let Some(item) = s.staged.get(&id_owned) else {
+                return crate::kernel::CheckedPlan::Conflict(format!("unknown staged item {id_owned}"));
+            };
+            if item.resolution.is_some() {
+                return crate::kernel::CheckedPlan::Conflict("staged item already resolved".into());
+            }
+            let Some(plan) = &item.plan else {
+                return crate::kernel::CheckedPlan::Conflict(format!("{id_owned} is not a planned send"));
+            };
+            let receipt = plan_approval_receipt(&item.id, plan);
+            if let Some(existing) = &plan.approved_by {
+                if existing == &by_owned {
+                    return crate::kernel::CheckedPlan::Replay(receipt);
+                }
+                return crate::kernel::CheckedPlan::Conflict("planned send already approved".into());
+            }
+            let approve = Change::Approved { id: item.id.clone(), by: by_owned.clone(), input: None, hash: None };
+            crate::kernel::CheckedPlan::Emit(vec![(by_owned.clone(), Ev::Staged(approve))], receipt)
+        })
+        .await
     }
+}
+
+pub(crate) fn plan_approval_receipt(id: &str, plan: &Plan) -> Value {
+    let mut receipt = json!({ "id": id, "outcome": Value::Null, "approved": true, "at": plan.at, "sent": false, "executed": false });
+    if let Some(hold) = &plan.hold {
+        receipt["hold"] = json!(hold);
+    }
+    receipt
 }
 
 #[cfg(test)]
@@ -348,7 +397,7 @@ mod tests {
     }
 
     fn plan(at: DateTime<Utc>) -> Plan {
-        Plan { at, unless_reply: true, thread: Some("18c2".into()), work: Some("work_1".into()), approved_by: None }
+        Plan { at, unless_reply: true, thread: Some("18c2".into()), work: Some("work_1".into()), approved_by: None, hold: None }
     }
 
     #[test]
@@ -371,27 +420,31 @@ mod tests {
     }
 
     #[test]
-    fn an_edited_approval_keeps_what_was_approved_and_unplanned_is_a_plain_send() {
+    fn held_conditional_plan_suspends_release_without_becoming_plain_send_and_keeps_historical_unplanned_replay() {
         let mut l = Ledger::default();
-        l.apply(&Change::Created(Box::new(item("st1", Some(plan(Utc::now()))))));
-        l.apply(&Change::Approved { id: "st1".into(), by: "person:sam".into(), input: Some(json!({ "to": "emely@example.com" })), hash: Some("h2".into()) });
-        let i = l.get("st1").unwrap();
+        let at = Utc::now() - Duration::hours(2);
+        let deadline = conditional_deadline(at);
+        let now = Utc::now();
+        l.apply(&Change::Created(Box::new(item("st_cond", Some(plan(at))))));
+        l.apply(&Change::Approved { id: "st_cond".into(), by: "person:sam".into(), input: None, hash: None });
+        assert_eq!(l.plans_due(now).len(), 1);
+        l.apply(&Change::Held { id: "st_cond".into(), reason: "unsupported_predicate".into(), held_at: now, deadline_at: deadline });
+        let held = l.get("st_cond").unwrap();
+        let p = held.plan.as_ref().expect("conditional hold must keep the plan intact");
+        assert_eq!(p.hold.as_ref().map(|h| h.reason.as_str()), Some("unsupported_predicate"));
+        assert_eq!(p.hold.as_ref().map(|h| h.deadline_at), Some(deadline));
+        assert!(l.plans_due(now).is_empty(), "held conditional plan must not re-enter automatic release");
+        assert_eq!(l.stoppable("sam", now).len(), 1, "held conditional plan must remain cancellable by a late reply");
+
+        // Historical Change::Unplanned events still decode and replay cleanly.
+        l.apply(&Change::Created(Box::new(item("st_legacy", Some(plan(at))))));
+        l.apply(&Change::Approved { id: "st_legacy".into(), by: "person:sam".into(), input: Some(json!({ "to": "emely@example.com" })), hash: Some("h2".into()) });
+        let i = l.get("st_legacy").unwrap();
         assert_eq!(i.input["to"], "emely@example.com");
         assert_eq!(i.hash.as_deref(), Some("h2"));
-        assert_eq!(i.plan.as_ref().and_then(|p| p.approved_by.as_deref()), Some("person:sam"));
-        l.apply(&Change::Unplanned { id: "st1".into() });
-        assert!(l.get("st1").unwrap().plan.is_none());
-        assert_eq!(l.open_for("sam").len(), 1, "it stays for the person to send");
-    }
-
-    #[test]
-    fn a_reply_is_looked_for_where_it_could_come() {
-        let google = |chat| vec![("gmail_search_threads".to_string(), true), ("chat_search_conversations".to_string(), chat)];
-        assert_eq!(reply_reads(google(false), Some("gmail_send")), vec!["gmail_search_threads"], "chat the person never had holds nothing back");
-        assert_eq!(reply_reads(google(true), Some("gmail_send")).len(), 2);
-        let unread = vec![("gmail_search_threads".to_string(), false), ("chat_search_conversations".to_string(), true)];
-        assert_eq!(reply_reads(unread, Some("gmail_send")).len(), 2, "the send's own mail is read, answered before or not");
-        assert_eq!(reply_reads(vec![("search_messages".to_string(), false)], Some("post_message")), vec!["search_messages"]);
+        l.apply(&Change::Unplanned { id: "st_legacy".into() });
+        assert!(l.get("st_legacy").unwrap().plan.is_none());
+        assert_eq!(l.open_for("sam").len(), 2);
     }
 
     #[test]

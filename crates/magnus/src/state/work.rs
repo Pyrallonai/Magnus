@@ -672,6 +672,7 @@ impl State {
                 crate::staging::Change::Approved { id, by, .. } => {
                     return self.staged.get(id).map(|s| s.person.clone()).or_else(|| Some(by.strip_prefix("person:").unwrap_or(by).to_string()));
                 }
+                crate::staging::Change::Held { id, .. } => return self.staged.get(id).map(|s| s.person.clone()),
                 _ => return None,
             },
             Ev::Spend(c) => match c {

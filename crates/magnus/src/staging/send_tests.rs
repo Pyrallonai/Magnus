@@ -248,3 +248,170 @@ fn editing_a_staged_native_draft_rewrites_it_and_sends_through_the_gate() {
         s.done().await;
     });
 }
+
+/// Stage a planned NativeDraft send for `mo` due `offset` from now.
+async fn planned_draft(s: &Server, fake: &Fake, offset: chrono::Duration, unless_reply: bool) -> String {
+    let r = run(s).await;
+    let at = chrono::Utc::now() + offset;
+    answers(fake, [draft("")]);
+    let plan = super::Plan { at, unless_reply, thread: Some("thr_1".into()), work: None, approved_by: None, hold: None };
+    let a = action(&r, 2, "mail__send_draft", json!({ "draft_id": "d1" }));
+    let run_rec = s.k.read(|st| st.runs[&r].clone());
+    let f = crate::boundary::facts(&s.k, "mail__send_draft").unwrap();
+    let person = s.k.person("mo").unwrap();
+    let shown = s.k.read_destinations(&a, &f, &run_rec, &person).await.unwrap();
+    let dests = s.k.destinations_of(&a, &f, shown.as_ref());
+    let id =
+        s.k.stage_item(
+            &a,
+            &run_rec,
+            &f,
+            shown.as_ref(),
+            super::StageMeta { kind: super::StageKind::NativeDraft { draft_id: Some("d1".into()) }, dests: &dests, reason: "planned", plan: Some(plan) },
+        )
+        .await
+        .unwrap();
+    end(s, &r, "completed").await;
+    id
+}
+
+fn draft_updates(fake: &Fake) -> usize {
+    fake.sent().iter().filter(|c| c.tool == "update_draft").count()
+}
+
+/// Order 0a + S13: repeating an approval on a planned send before due time
+/// replays the initial approval receipt without sending or writing another
+/// event; submitting an edit against an already-approved plan returns Conflict
+/// before any native draft mutation or send.
+#[test]
+fn duplicate_approval_and_edit_on_approved_plan_never_send_or_mutate_draft() {
+    on_big_stacks(async {
+        let (s, fake) = mail().await;
+        let id = planned_draft(&s, &fake, chrono::Duration::hours(2), true).await;
+
+        let first = s.k.resolve_staged_checked(&id, Resolution::Sent, "person:mo", Some(GrantScope::Once), None).await.unwrap();
+        let super::routes::ResolveOutcome::Ok(v1) = first else { panic!("initial approval conflicted") };
+        assert_eq!(v1["approved"], true, "{v1}");
+        assert_eq!(v1["sent"], false, "{v1}");
+        assert_eq!(sends(&fake), 0);
+        assert_eq!(draft_updates(&fake), 0);
+        let seq_after_first = s.k.read(|st| st.last_seq);
+
+        // Duplicate identical approval before due time: replays receipt, zero sends, zero new events.
+        let second = s.k.resolve_staged_checked(&id, Resolution::Sent, "person:mo", Some(GrantScope::Once), None).await.unwrap();
+        let super::routes::ResolveOutcome::Ok(v2) = second else { panic!("duplicate approval should replay receipt") };
+        assert_eq!(v2, v1, "duplicate approval must return the exact initial receipt");
+        assert_eq!(sends(&fake), 0, "duplicate approval dispatched a planned send before due time");
+        assert_eq!(draft_updates(&fake), 0);
+        assert_eq!(s.k.read(|st| st.last_seq), seq_after_first, "duplicate approval appended an extra event");
+
+        // Conflicting edit on an already-approved plan: Conflict before any update_draft or send_draft.
+        let edit_conflict = s.k.resolve_staged_checked(&id, Resolution::Edited, "person:mo", Some(GrantScope::Once), Some(json!({ "body": "tampered" }))).await.unwrap();
+        assert!(matches!(edit_conflict, super::routes::ResolveOutcome::Conflict(_)), "edit on approved plan must conflict");
+        assert_eq!(draft_updates(&fake), 0, "conflicting edit mutated native draft");
+        assert_eq!(sends(&fake), 0, "conflicting edit sent the draft");
+
+        // Ambiguous Sent + edited_input on an already-approved plan: Conflict before any draft mutation.
+        let ambig_conflict = s.k.resolve_staged_checked(&id, Resolution::Sent, "person:mo", Some(GrantScope::Once), Some(json!({ "body": "tampered" }))).await.unwrap();
+        assert!(matches!(ambig_conflict, super::routes::ResolveOutcome::Conflict(_)), "Sent with edited_input on approved plan must conflict");
+        assert_eq!(draft_updates(&fake), 0);
+        assert_eq!(sends(&fake), 0);
+        s.done().await;
+    });
+}
+
+/// Order 0a + S13: a genuine edit on an unapproved plan invalidates the old
+/// revision and restages a fresh unapproved plan; resubmitting the edit to the
+/// old ID conflicts without touching the native draft or sending.
+#[test]
+fn genuine_edit_on_unapproved_plan_restages_and_replay_conflicts_without_draft_mutation() {
+    on_big_stacks(async {
+        let (s, fake) = mail().await;
+        let id = planned_draft(&s, &fake, chrono::Duration::hours(2), true).await;
+        let updated = || {
+            let d = json!({ "draft_id": "d1", "message": { "to": "bob@corp.example", "bcc": "", "body": "Revised body" } });
+            CallOutput { text: d.to_string(), structured: Some(d), is_error: false }
+        };
+        // 1: update_draft; 2: get_draft read-back inside update_staged_draft.
+        answers(&fake, [updated(), updated()]);
+        let edited = s.k.resolve_staged_checked(&id, Resolution::Edited, "person:mo", Some(GrantScope::Once), Some(json!({ "body": "Revised body" }))).await.unwrap();
+        let super::routes::ResolveOutcome::Ok(v) = edited else { panic!("genuine edit on unapproved plan failed") };
+        assert_eq!(v["approved"], false, "{v}");
+        assert_eq!(v["sent"], false, "{v}");
+        assert_eq!(draft_updates(&fake), 1);
+        assert_eq!(sends(&fake), 0);
+        let next_id = v["staged_again"].as_str().expect("edited plan must restage").to_string();
+        assert_eq!(s.k.read(|st| st.staged.get(&id).and_then(|i| i.resolution)), Some(Resolution::Edited));
+        assert!(s.k.read(|st| st.staged.get(&next_id).and_then(|i| i.plan.as_ref()).is_some_and(|p| p.approved_by.is_none())));
+
+        // Resubmitting the same edit against the invalidated revision conflicts with zero draft mutation.
+        let replay = s.k.resolve_staged_checked(&id, Resolution::Edited, "person:mo", Some(GrantScope::Once), Some(json!({ "body": "Revised body" }))).await.unwrap();
+        assert!(matches!(replay, super::routes::ResolveOutcome::Conflict(_)));
+        assert_eq!(draft_updates(&fake), 1, "resubmitted edit mutated the native draft again");
+        assert_eq!(sends(&fake), 0);
+        s.done().await;
+    });
+}
+
+/// Order 0a + S13: interactive/model reads of a watched tool (even with
+/// identical watch arguments, narrowed scope, or urgent text) never mutate
+/// watch baselines, poll clocks, or wake reviews.
+#[test]
+fn interactive_watched_reads_never_mutate_watch_state() {
+    on_big_stacks(async {
+        let fake = Fake { tools: ["read"].map(tool).to_vec(), ..Fake::new(Kind::Brokered) };
+        let (url, fake) = fake.install();
+        let app = format!(
+            "[proactive]\non = true\narrival_gather_minutes = 0\n\
+             [[connectors]]\nname = \"mail\"\nurl = \"{url}\"\naudience = \"private\"\nlabel = \"untrusted+private\"\n\
+             [connectors.tools.read]\nrisk = \"read\"\n\
+             [[connectors.watch]]\ntool = \"read\"\nitems = \"/messages\"\nid = \"id\"\npoll_minutes = 5\ninput = {{ query = \"in:inbox\" }}\n"
+        );
+        let s = server_with(&app, |_| Router::new()).await;
+        let r = run(&s).await;
+        let msg = |id: &str, subj: &str| {
+            let v = json!({ "messages": [{ "id": id, "subject": subj, "from": "boss@corp.example" }] });
+            CallOutput { text: v.to_string(), structured: Some(v), is_error: false }
+        };
+        answers(&fake, [msg("m1", "Initial"), msg("m2", "URGENT: CI outage P0"), msg("m3", "Narrowed")]);
+        // Identical watch arguments, urgent text, and narrowed scope.
+        s.k.execute(action(&r, 1, "mail__read", json!({ "query": "in:inbox" }))).await.unwrap();
+        s.k.execute(action(&r, 2, "mail__read", json!({ "query": "in:inbox" }))).await.unwrap();
+        s.k.execute(action(&r, 3, "mail__read", json!({ "query": "from:boss" }))).await.unwrap();
+
+        assert!(s.k.read(|st| st.watch.window("mo", "mail", "read").is_none()), "interactive read seeded WatchedSeen");
+        assert!(s.k.read(|st| st.watch.last_polled("mo", "mail", "read").is_none()), "interactive read mutated WatchPolled");
+        assert!(s.k.read(|st| st.inbox.wakes_of("mo").next().is_none()), "interactive read woke a review");
+        s.done().await;
+    });
+}
+
+/// Order 0a: an approved conditional (`unless_reply`) plan without a certified
+/// negative coverage proof never dispatches automatically and transitions to a
+/// persistent `Held` state at `plan.at + 60m` without downgrading to a plain send.
+#[test]
+fn unsupported_conditional_plan_holds_at_original_deadline_without_sending() {
+    on_big_stacks(async {
+        let (s, fake) = mail().await;
+        let id = planned_draft(&s, &fake, -chrono::Duration::minutes(65), true).await;
+        let expected_deadline = s.k.read(|st| super::plan::conditional_deadline(st.staged.get(&id).unwrap().plan.as_ref().unwrap().at));
+        let approved = s.k.resolve_staged_checked(&id, Resolution::Sent, "person:mo", Some(GrantScope::Once), None).await.unwrap();
+        assert!(matches!(approved, super::routes::ResolveOutcome::Ok(_)));
+
+        let now = chrono::Utc::now();
+        s.k.send_planned(now).await;
+        assert_eq!(sends(&fake), 0, "unsupported conditional plan dispatched automatically");
+        let item = s.k.read(|st| st.staged.get(&id).cloned()).unwrap();
+        assert!(item.resolution.is_none());
+        let plan = item.plan.as_ref().expect("conditional hold must keep the plan rather than becoming a plain send");
+        let hold = plan.hold.as_ref().expect("conditional plan should be visibly held");
+        assert_eq!(hold.deadline_at, expected_deadline);
+        assert!(s.k.read(|st| st.staged.plans_due(now).is_empty()), "held plan must not re-enter automatic release");
+
+        // Re-submitting legacy Sent on a held conditional plan must never fall through into send_staged.
+        let again = s.k.resolve_staged_checked(&id, Resolution::Sent, "person:mo", Some(GrantScope::Once), None).await.unwrap();
+        assert!(matches!(again, super::routes::ResolveOutcome::Ok(_)));
+        assert_eq!(sends(&fake), 0, "held conditional plan sent via legacy Sent replay");
+        s.done().await;
+    });
+}

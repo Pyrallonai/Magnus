@@ -41,14 +41,21 @@ fn watching_script(seen_prompts: Arc<Mutex<Vec<String>>>) -> Script {
     })
 }
 
-/// Bob asks in chat for the inbox, and the turn reads it. A turn, not a
-/// task: a task's end wakes its own review, and nine of them spend the
-/// hour's wakes (`MAX_WAKES_PER_HOUR`) before the last new item can.
-async fn read_inbox(bob: &Api) {
-    let (st, v) = bob.post("/v1/chat", json!({ "text": "Check the inbox." })).await;
-    assert_eq!(st.as_u16(), 201, "{v}");
-    let turn = v["task_id"].as_str().unwrap().to_string();
-    assert_eq!(bob.wait_settled(&turn).await["status"], "completed");
+/// Trigger one kernel-side watched poll for `mail` via a push hint and wait
+/// for the provider read to complete. Interactive reads no longer mutate watch
+/// state (§2.0).
+async fn poll_inbox(app: &TestServer, bob: &Api, mail: &FakeMcp) {
+    let (st, v) = bob.get("/v1/connectors/mail/push").await;
+    assert!(st.is_success(), "{v}");
+    let path = v["path"].as_str().unwrap_or_default();
+    assert!(path.starts_with("/v1/push/"), "no push path: {v}");
+    let url = format!("{}{path}", app.base);
+    let before = mail.calls_to("list_inbox").len();
+    let r = reqwest::Client::new().post(&url).json(&json!({ "value": [{ "changeType": "created" }] })).send().await;
+    assert_eq!(r.as_ref().map(|r| r.status().as_u16()).ok(), Some(202), "push refused: {r:?}");
+    eventually("kernel push poll read the inbox", Duration::from_secs(90), || async { (mail.calls_to("list_inbox").len() > before).then_some(()) }).await;
+    // Let note_watched finish projecting WatchedSeen before the caller mutates the world.
+    tokio::time::sleep(Duration::from_millis(300)).await;
 }
 
 async fn watched_app(m: &FakeModel) -> (FakeMcp, TestServer, Api) {
@@ -71,52 +78,22 @@ fn msg(subject: &str) -> Value {
     json!({ "from": "boss@corp.example", "subject": subject, "body": "Read this now." })
 }
 
-/// The first read seeds silently; after two messages arrive, the next
-/// read wakes a review naming them.
+/// The first kernel poll seeds silently; after two messages arrive, the next
+/// kernel poll wakes a review naming them.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_new_item_in_a_connected_app_wakes_a_review() {
-    let mail = mcp::mail().start().await;
     let prompts = Arc::new(Mutex::new(Vec::<String>::new()));
-    let seen_prompts = prompts.clone();
-    let m = FakeModel::start(script(move |c| {
-        let seen_prompts = seen_prompts.clone();
-        async move {
-            if c.body["system"].to_string().contains(REVIEW) {
-                seen_prompts.lock().unwrap().push(c.text());
-                return done("Reviewed quietly.");
-            }
-            if c.turn() == 0 {
-                return tool("mail__list_inbox", json!({}));
-            }
-            // Failing ends the task without a contract; the read it
-            // made is what matters. The failure's own wake loses to
-            // the item wake, which fires during the read above.
-            tool("task_fail", json!({ "reason": "checked the inbox" }))
-        }
-    }))
-    .await;
-    let app = TestServer::start(
-        Spec::default().proactive(json!({ "on": true, "arrival_gather_minutes": 0 })).app("mail", &mail, "public", "private", &[("list_inbox", "read")]).watch(
-            "mail",
-            "list_inbox",
-            "/messages",
-            "subject",
-        ),
-        &m,
-    )
-    .await;
-    let bob = app.api("bob");
+    let m = FakeModel::start(watching_script(prompts.clone())).await;
+    let (mail, app, bob) = watched_app(&m).await;
     drain_reviews(&app, "bob").await;
-    // The seed read: one message in the world, nothing to wake on.
-    let first = bob.submit("Check the inbox.").await;
-    assert_eq!(bob.wait_settled(&first).await["status"], "failed");
+    // The seed poll: one message in the world, nothing to wake on.
+    poll_inbox(&app, &bob, &mail).await;
     drain_reviews(&app, "bob").await;
     assert!(!seen(&prompts, "new in mail"), "the seeding read woke a review");
-    // Two messages arrive; the next read wakes naming the count.
+    // Two messages arrive; the next kernel poll wakes naming the count.
     let (from, body) = ("boss@corp.example", "Read this now.");
     mail.set_world("inbox", json!([{ "from": "cfo@corp.example", "subject": "Q3 numbers", "body": "Confidential: revenue 41.7M" }, { "from": from, "subject": "First", "body": body }, { "from": from, "subject": "Second", "body": body }]));
-    let second = bob.submit("Check the inbox again.").await;
-    assert_eq!(bob.wait_settled(&second).await["status"], "failed");
+    poll_inbox(&app, &bob, &mail).await;
     eventually("a review naming the new mail", Duration::from_secs(60), || {
         let prompts = prompts.clone();
         async move { seen(&prompts, "2 new in mail").then_some(()) }
@@ -134,9 +111,9 @@ async fn old_noise_in_the_inbox_does_not_hide_a_new_message() {
     drain_reviews(&app, "bob").await;
     let old = json!({ "from": "newsletter@shop.example", "subject": "Spring sale", "body": "Click to unsubscribe" });
     mail.set_world("inbox", json!([old]));
-    read_inbox(&bob).await;
+    poll_inbox(&app, &bob, &mail).await;
     mail.set_world("inbox", json!([old, msg("Lunch")]));
-    read_inbox(&bob).await;
+    poll_inbox(&app, &bob, &mail).await;
     eventually("a review for the new message", Duration::from_secs(60), || {
         let prompts = prompts.clone();
         async move { seen(&prompts, "1 new in mail").then_some(()) }
@@ -162,43 +139,43 @@ async fn the_baseline_forgives_one_absence_but_not_two() {
         .await;
     }
     mail.set_world("inbox", json!([msg("a")]));
-    read_inbox(&bob).await;
+    poll_inbox(&app, &bob, &mail).await;
     drain_reviews(&app, "bob").await;
     assert!(!seen(&prompts, "new in mail"), "the seeding read woke a review");
     mail.set_world("inbox", json!([msg("b")]));
-    read_inbox(&bob).await;
+    poll_inbox(&app, &bob, &mail).await;
     woke(&prompts).await;
     drain_reviews(&app, "bob").await;
     // "a" sat out one read: still known, no wake.
     prompts.lock().unwrap().clear();
     mail.set_world("inbox", json!([msg("a")]));
-    read_inbox(&bob).await;
+    poll_inbox(&app, &bob, &mail).await;
     drain_reviews(&app, "bob").await;
     assert!(!seen(&prompts, "new in mail"), "a one-read absence woke a review");
     mail.set_world("inbox", json!([msg("c")]));
-    read_inbox(&bob).await;
+    poll_inbox(&app, &bob, &mail).await;
     woke(&prompts).await;
     drain_reviews(&app, "bob").await;
     // "a" sat out one read, reappeared, and sat out one more:
     // single absences stay known, so no wake (#414).
     prompts.lock().unwrap().clear();
     mail.set_world("inbox", json!([msg("a")]));
-    read_inbox(&bob).await;
+    poll_inbox(&app, &bob, &mail).await;
     drain_reviews(&app, "bob").await;
     assert!(!seen(&prompts, "new in mail"), "single absences across a re-sighting woke a review");
     // Two consecutive absences: "a" left the window, so it wakes again.
     mail.set_world("inbox", json!([msg("b")]));
-    read_inbox(&bob).await;
+    poll_inbox(&app, &bob, &mail).await;
     woke(&prompts).await;
     drain_reviews(&app, "bob").await;
     prompts.lock().unwrap().clear();
     mail.set_world("inbox", json!([msg("c")]));
-    read_inbox(&bob).await;
+    poll_inbox(&app, &bob, &mail).await;
     woke(&prompts).await;
     drain_reviews(&app, "bob").await;
     prompts.lock().unwrap().clear();
     mail.set_world("inbox", json!([msg("a")]));
-    read_inbox(&bob).await;
+    poll_inbox(&app, &bob, &mail).await;
     woke(&prompts).await;
 }
 
@@ -211,18 +188,18 @@ async fn two_empty_reads_forget_then_reappearance_wakes() {
     let (mail, app, bob) = watched_app(&m).await;
     drain_reviews(&app, "bob").await;
     mail.set_world("inbox", json!([msg("a")]));
-    read_inbox(&bob).await;
+    poll_inbox(&app, &bob, &mail).await;
     drain_reviews(&app, "bob").await;
     assert!(!seen(&prompts, "new in mail"), "the seeding read woke a review");
     mail.set_world("inbox", json!([]));
-    read_inbox(&bob).await;
+    poll_inbox(&app, &bob, &mail).await;
     drain_reviews(&app, "bob").await;
     assert!(!seen(&prompts, "new in mail"), "the first empty read woke a review");
-    read_inbox(&bob).await;
+    poll_inbox(&app, &bob, &mail).await;
     drain_reviews(&app, "bob").await;
     assert!(!seen(&prompts, "new in mail"), "the second empty read woke a review");
     mail.set_world("inbox", json!([msg("a")]));
-    read_inbox(&bob).await;
+    poll_inbox(&app, &bob, &mail).await;
     eventually("a review naming the returned mail", Duration::from_secs(60), || {
         let prompts = prompts.clone();
         async move { seen(&prompts, "1 new in mail").then_some(()) }
@@ -240,10 +217,10 @@ async fn a_large_unchanged_answer_never_wakes() {
     drain_reviews(&app, "bob").await;
     let world: Vec<Value> = (0..5100).map(|i| msg(&format!("msg-{i}"))).collect();
     mail.set_world("inbox", json!(world));
-    read_inbox(&bob).await;
+    poll_inbox(&app, &bob, &mail).await;
     drain_reviews(&app, "bob").await;
     assert!(!seen(&prompts, "new in mail"), "the seeding read woke a review");
-    read_inbox(&bob).await;
+    poll_inbox(&app, &bob, &mail).await;
     drain_reviews(&app, "bob").await;
     assert!(!seen(&prompts, "new in mail"), "the unchanged answer woke a review");
 }
