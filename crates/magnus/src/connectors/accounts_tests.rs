@@ -194,9 +194,8 @@ fn polled(s: &Server, app: &str, tool: &str) -> bool {
 }
 
 /// An app no one signs in to (here one that takes no credential) is read
-/// through the person's primary, as its calls are: its watch is polled,
-/// and a call's answer is its news. Before, a poll found no account and
-/// failed, and a call's answer was never noted.
+/// through the person's primary: kernel polls (`poll_read`) note its watch,
+/// while interactive model calls stay isolated from watch state (§2.0).
 #[tokio::test(flavor = "multi_thread")]
 async fn an_app_no_one_signs_in_to_has_its_watched_reads_read() {
     let fake = Fake {
@@ -220,7 +219,7 @@ async fn an_app_no_one_signs_in_to_has_its_watched_reads_read() {
     run(&s2, "person:mo", "r1").await;
     let a = Action { run: "r1".into(), call_id: "c1".into(), step_id: "c1".into(), tool: "board__list_items".into(), input: json!({}), issuer: Issuer::Model };
     assert!(matches!(s2.k.execute(a).await.unwrap(), Verdict::Done { is_error: false, .. }));
-    assert!(polled(&s2, "board", "list_items"), "a call's answer to a watched read was not noted");
+    assert!(!polled(&s2, "board", "list_items"), "an interactive call must not mutate watch state");
     s.done().await;
     s2.done().await;
 }
