@@ -29,6 +29,7 @@ fn req(mode: &str, checkpoint: Option<&str>) -> ObserveV1 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn msg_json(id: &str, thread: &str, hid: &str, from: &str, snippet: &str, labels: &[&str], internal_ms: i64, date_hdr: &str) -> Value {
     json!({
         "id": id,

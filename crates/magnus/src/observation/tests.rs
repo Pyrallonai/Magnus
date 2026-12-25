@@ -109,7 +109,7 @@ fn watch_fault_rejects_duplicate_source_id_and_unknown_protocol_version() {
     let class = |t: &str| (t == "list_a" || t == "list_b").then(|| "read".into());
     let valid_obs = gmail_desc(json!({ "scope": "inbox" }));
     let w1 = Watch { tool: "list_a".into(), items: "/threads".into(), id: "thread_id".into(), poll_minutes: Some(5), input: None, observation: Some(valid_obs.clone()) };
-    assert_eq!(crate::watch_reads::fault("google", &[w1.clone()], class), None);
+    assert_eq!(crate::watch_reads::fault("google", std::slice::from_ref(&w1), class), None);
 
     // Duplicate source_id across two watches on the same connector.
     let w2 = Watch { tool: "list_b".into(), items: "/threads".into(), id: "thread_id".into(), poll_minutes: Some(5), input: None, observation: Some(valid_obs.clone()) };
