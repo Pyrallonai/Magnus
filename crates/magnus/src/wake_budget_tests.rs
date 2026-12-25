@@ -135,3 +135,64 @@ async fn new_items_gather_into_one_review_unless_bypassed() {
     assert!(!k.read(|s| crate::wake_budget::gathering(s, "ana", Utc::now(), gather)), "one person's review held another's mail");
     s.done().await;
 }
+
+/// Optional daily token and USD ceilings on `ProactiveCapacity` are enforced
+/// per class and in aggregate, and active foreground or pending owed work
+/// defers non-owed (`Ambient` / `Initiative`) background starts.
+#[test]
+fn proactive_capacity_enforces_token_usd_caps_and_foreground_protection() {
+    use serde_json::json;
+    let mut s = State::default();
+    let now = Utc::now();
+    let cfg = json!({
+        "adapter": "anthropic",
+        "model": "m",
+        "max_retries": 0,
+        "max_tokens": 1024,
+        "budget": { "max_usd": 5.0, "max_actions": 10, "max_model_calls": 10 },
+        "verifier": false,
+        "instructions": "test",
+        "harness": "test"
+    });
+    let ev_vals = vec![
+        json!({ "kind": "task_created", "task": "ta1", "run": "ra1", "person": "mo", "text": "ambient", "config": cfg }),
+        json!({ "kind": "review_woken", "run": "ra1", "task": "ta1", "person": "mo", "reason": "1 new in gmail" }),
+        json!({
+            "kind": "model_reply",
+            "run": "ra1",
+            "step": 0,
+            "blocks": [],
+            "served_model": "m",
+            "stop": "end_turn",
+            "usage": { "input_tokens": 500, "output_tokens": 200, "cache_read_tokens": 0, "cache_write_tokens": 0, "cost_usd": 0.25 }
+        }),
+        json!({ "kind": "completed", "run": "ra1", "summary": "ok" }),
+    ];
+    for (i, v) in ev_vals.into_iter().enumerate() {
+        let ev: Ev = serde_json::from_value(v).unwrap();
+        s.apply(&crate::log::Event { seq: i as i64 + 1, at: now - Duration::minutes(5), actor: "kernel".into(), ev });
+    }
+
+    let mut cap = ProactiveCapacity { ambient_day_max_input_tokens: Some(500), ..ProactiveCapacity::default() };
+    assert!(refused_for_class(&s, "mo", WakeClass::Ambient, &cap, now).is_some(), "ambient input token cap must refuse");
+    assert!(refused_for_class(&s, "mo", WakeClass::Owed, &cap, now).is_none(), "owed class must not be blocked by ambient token cap");
+
+    cap.ambient_day_max_input_tokens = None;
+    cap.ambient_day_max_output_tokens = Some(200);
+    assert!(refused_for_class(&s, "mo", WakeClass::Ambient, &cap, now).is_some(), "ambient output token cap must refuse");
+
+    cap.ambient_day_max_output_tokens = None;
+    cap.total_day_max_usd = Some(0.25);
+    assert!(refused_for_class(&s, "mo", WakeClass::Owed, &cap, now).is_some(), "total background USD cap must refuse all classes");
+
+    // Foreground active run defers Ambient and Initiative without blocking Owed.
+    cap.total_day_max_usd = None;
+    let fg_ev: Ev = serde_json::from_value(json!({
+        "kind": "task_created", "task": "fg1", "run": "rfg1", "person": "mo", "text": "chat", "config": cfg
+    }))
+    .unwrap();
+    s.apply(&crate::log::Event { seq: 10, at: now - Duration::seconds(5), actor: "person:mo".into(), ev: fg_ev });
+    assert!(refused_for_class(&s, "mo", WakeClass::Ambient, &cap, now).is_some(), "foreground run must defer ambient");
+    assert!(refused_for_class(&s, "mo", WakeClass::Initiative, &cap, now).is_some(), "foreground run must defer initiative");
+    assert!(refused_for_class(&s, "mo", WakeClass::Owed, &cap, now).is_none(), "owed work remains eligible");
+}

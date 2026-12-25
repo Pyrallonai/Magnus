@@ -73,6 +73,8 @@ pub struct Inbox {
     interrupts: HashMap<String, (String, u32)>,
     /// Review runs still going, run to person: one per person at a time.
     review_runs: HashMap<String, String>,
+    /// Reason each review run woke, keyed by run_id -> (person, reason).
+    review_reasons: HashMap<String, (String, String)>,
     /// Wake marks: one a day for a coming-up schedule, a stale approval and
     /// an ended task; one for each due time of a commitment.
     wake_marks: HashMap<String, String>,
@@ -110,6 +112,7 @@ impl crate::forget::Forget for Inbox {
         self.reviews_overnight.remove(p);
         self.interrupts.remove(p);
         self.review_runs.retain(|_, x| x != p);
+        self.review_reasons.retain(|r, (x, _)| x != p && !who.runs.contains(r));
         self.wake_marks.retain(|k, _| k.split_once(':').is_some_and(|(x, _)| x != p));
         self.wakes.remove(p);
         self.classified_wakes.remove(p);
@@ -191,6 +194,7 @@ impl Inbox {
             Ev::ReviewWoken { run, person, reason, .. } => {
                 self.reviews_last.insert(person.clone(), e.at);
                 self.review_runs.insert(run.clone(), person.clone());
+                self.review_reasons.insert(run.clone(), (person.clone(), reason.clone()));
                 let wakes = self.wakes.entry(person.clone()).or_default();
                 wakes.push_back(e.at);
                 while wakes.front().is_some_and(|t| *t < e.at - chrono::Duration::seconds(crate::wake_budget::DAY_SECS)) {
@@ -358,6 +362,11 @@ impl Inbox {
 
     pub fn review_runs(&self) -> &HashMap<String, String> {
         &self.review_runs
+    }
+
+    /// The reason string that woke review `run`, when known.
+    pub fn review_reason_of(&self, run: &str) -> Option<&str> {
+        self.review_reasons.get(run).map(|(_, r)| r.as_str())
     }
 
     pub fn wake_marks(&self) -> &HashMap<String, String> {

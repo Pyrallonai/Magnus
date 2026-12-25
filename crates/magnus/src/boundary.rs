@@ -385,9 +385,8 @@ impl Kernel {
         // A kernel DispatchBinding authorizes this single operation via its
         // active reservation without inserting a general Ev::Approval.
         if let Some(b) = binding {
-            let active = self.read(|s| s.staged.has_active_reservation(&b.staged_id, &b.reservation_id, &b.operation_id, b.generation));
-            if !active {
-                return self.deny(a, "reservation", "staged dispatch reservation is no longer active", false, None).await;
+            if let Err(why) = self.read(|s| crate::staging::verify_dispatch_fence(s, b)) {
+                return self.deny(a, "reservation", why, false, None).await;
             }
         } else if let Gate::Stop(v) = Box::pin(self.settle(a, &run, &f, shown.as_ref(), asked)).await? {
             return Ok(v);
@@ -464,8 +463,8 @@ impl Kernel {
                 let committed_at = chrono::Utc::now();
                 let res = self
                     .try_emit_all::<(), &'static str>(|s| {
-                        if !s.staged.has_active_reservation(&b.staged_id, &b.reservation_id, &b.operation_id, b.generation) {
-                            return crate::kernel::CheckedPlan::Conflict("staged dispatch reservation was invalidated before intent commit");
+                        if let Err(why) = crate::staging::verify_dispatch_fence(s, b) {
+                            return crate::kernel::CheckedPlan::Conflict(why);
                         }
                         let attempt = Ev::Staged(crate::staging::Change::DispatchAttempted {
                             id: b.staged_id.clone(),

@@ -20,6 +20,7 @@ pub(crate) use records::validate_plan;
 pub(crate) mod reviewer;
 pub(crate) mod router;
 pub(crate) mod scheduler;
+mod tool_refresh;
 mod transcript;
 use transcript::transcript;
 
@@ -31,7 +32,6 @@ use crate::state::Run;
 use crate::tools::{self, Risk};
 use magnus_adapter_proto::{Block, Message, Role, ToolSpec};
 use serde_json::{json, Value};
-use std::time::Instant;
 
 /// Minimal developer-authored identity paired with the single immutable
 /// authority declaration (`context::render::STATIC_SYSTEM_PREFIX`, Revision 2 §2).
@@ -102,22 +102,16 @@ fn version_of(name: &str, text: &str) -> String {
     format!("{name}@{}", &hex::encode(sha2::Sha256::digest(text.as_bytes()))[..12])
 }
 
-/// The harness section of a run's system context (#270): what wakes it,
-/// what it keeps, what bounds it, and only the capabilities offered —
-/// `search`, `sandbox` and `browser` as this server offers them.
-/// `watched` names the person's connected apps whose new items wake you,
-/// each with how often it is checked: what you are told is what the poller
-/// does, so asked whether you get their email, you answer from fact.
-fn harness_text(who: &str, search: bool, sandbox: bool, browser: bool, watched: &[(String, u64)]) -> String {
-    let mut s = format!(
-        "\n\n# Your harness\n\nYou run on this server for {who}. You wake when they message you, submit a task, or when one of their schedules comes due; once, when they first start using Magnus, you open the conversation yourself.\n\nYou keep: what you remember across conversations (shown below; memory_search finds the rest, memory_forget takes back one that is wrong), their relationship notes, their open disagreements with you, your suggestion ledger, their open commitments, and your playbook lessons.\n\nYou are bound by the organisation's Cedar policies; some actions wait for the person's approval; and when the kill switch is on, nothing new starts until the owner releases it.\n"
+/// Static server-level harness capabilities included in the cacheable system
+/// prompt (#270): what wakes it, what it keeps, what bounds it, and which
+/// server capabilities (`search`, `sandbox`, `browser`) exist. Per-person
+/// mutable state (watched apps, scheduling hours) is placed in a typed data
+/// block inside messages so connects, halts, and preference edits never churn
+/// the provider prompt-cache prefix (Revision 2 §1, §5).
+fn harness_static_text(search: bool, sandbox: bool, browser: bool) -> String {
+    let mut s = String::from(
+        "\n\n# Your harness\n\nYou wake when the person messages you, submits a task, when a schedule or registered wait comes due, or when an observed change arrives in their connected apps; once, when they first start using Magnus, you open the conversation yourself.\n\nYou keep: what you remember across conversations (shown below; memory_search finds the rest, memory_forget takes back one that is wrong), their explicit relationship notes, your suggestion ledger, their open commitments, and your playbook lessons.\n\nYou are bound by the organisation's Cedar policies; some actions wait for the person's approval; and when the kill switch is on, nothing new starts until the owner releases it.\n",
     );
-    if watched.is_empty() {
-        s.push_str("\nNone of their connected apps is watched, so nothing new in them wakes you; you see their contents only when you read them.\n");
-    } else {
-        let list = watched.iter().map(|(app, m)| format!("{app} (checked every {m} minutes)")).collect::<Vec<_>>().join(", ");
-        s.push_str(&format!("\nYou also wake on your own when something new arrives in their connected apps: {list}, and at once where the service pushes a notification. Each arrival starts a review run of its own. So you do get notified of their new email and other items in these apps.\n"));
-    }
     if search {
         s.push_str("\nYou can search the web with web_search, and web_fetch reads a page, in this run itself. research_web runs multi-page research and interactive browsing in an isolated OpenWeb worker with no private data, so it reaches the open web even while this run holds private data.\n");
     } else {
@@ -128,6 +122,20 @@ fn harness_text(who: &str, search: bool, sandbox: bool, browser: bool, watched: 
     }
     if browser {
         s.push_str("\nYou can drive a web browser with the browser tools, called with use_tool once find_tools finds them, as a search for \"browser\" does; research_web browses the public web without this run's private data.\n");
+    }
+    s
+}
+
+/// Mutable per-person harness state (who this run serves, currently watched
+/// connected apps, and scheduling hours) rendered into a typed scoped data
+/// block inside messages rather than concatenated onto the static system prefix.
+fn harness_state_text(who: &str, watched: &[(String, u64)]) -> String {
+    let mut s = format!("You run on this server for {who}.");
+    if watched.is_empty() {
+        s.push_str("\nNone of their connected apps is watched, so nothing new in them wakes you; you see their contents only when you read them.");
+    } else {
+        let list = watched.iter().map(|(app, m)| format!("{app} (checked every {m} minutes)")).collect::<Vec<_>>().join(", ");
+        s.push_str(&format!("\nWatched connected apps that wake you on new arrivals: {list}, and immediately where the service pushes a notification. So you do get notified of their new email and other items in these apps."));
     }
     s
 }
@@ -276,6 +284,11 @@ impl Kernel {
             let attr = crate::context::SourceAttribution::principal(&run.person, "person_context");
             first.push(Block::Text { text: crate::context::render::render_data_block(&attr, "person_context", person.trim()) });
         }
+        let harness_state = self.harness_state_context(run);
+        if !harness_state.trim().is_empty() {
+            let attr = crate::context::SourceAttribution::principal(&run.person, "harness_state");
+            first.push(Block::Text { text: crate::context::render::render_data_block(&attr, "harness_state", harness_state.trim()) });
+        }
         first.push(Block::Text { text: said.clone() });
         // The time is the run's own: in the system context it would make
         // every turn's system context differ, and no turn could read the
@@ -417,15 +430,18 @@ impl Kernel {
         }
         prune_old_images(&mut msgs, MAX_IMAGES_IN_CONTEXT, IMAGE_PRUNE_BATCH_COUNT);
         let system = self.run_kind(&run.id).prompt().text();
-        let harness = self.harness_context(run);
+        let harness = self.harness_static_context();
         Ok((format!("{system}{harness}"), msgs, relationship, personal))
     }
 
-    /// What a run's system context says about its own harness (#270): what
-    /// wakes it, what it keeps, what bounds it, and only the capabilities
-    /// this server actually offers it — generated from what is
-    /// offered, so its opinions about itself rest on facts, not guesses.
-    fn harness_context(&self, run: &Run) -> String {
+    /// Server-static harness capabilities appended to the cacheable system prefix (#270).
+    fn harness_static_context(&self) -> String {
+        harness_static_text(self.web.can_search(), self.sandboxes.available(), self.browser.available() || self.cfg.computer.is_some())
+    }
+
+    /// Mutable per-person harness state placed inside messages so connector
+    /// connects/halts and preference updates never churn the static system prefix.
+    fn harness_state_context(&self, run: &Run) -> String {
         let who = self.person(&run.person).map(|p| if p.name.is_empty() { p.id.clone() } else { p.name.clone() }).unwrap_or_else(|| run.person.clone());
         // A run is told only of what `poll_due` polls for its person.
         let held = |app: Option<&str>| self.hold(&crate::halts::Subject::person_app(&run.person, app), crate::halts::Phase::Call).is_some();
@@ -440,7 +456,7 @@ impl Kernel {
             vec![]
         };
         watched.sort();
-        let mut text = harness_text(&who, self.web.can_search(), self.sandboxes.available(), self.browser.available() || self.cfg.computer.is_some(), &watched);
+        let mut text = harness_state_text(&who, &watched);
         // How they work, beside their zone, once they set it: what a calendar
         // or scheduling action honours.
         let set = self.read(|s| s.identity.preferences_of(&run.person).cloned());
@@ -522,7 +538,7 @@ impl Kernel {
                 Some((c, owner, account))
             })
             .collect();
-        let fetched = futures::future::join_all(eligible.iter().map(|(c, _, account)| self.live_app_tools(c, account))).await;
+        let fetched = futures::future::join_all(eligible.iter().map(|(c, owner, account)| self.app_tools_for_turn(c, owner, account))).await;
         for ((c, owner, account), live) in eligible.into_iter().zip(fetched) {
             // An app refusing Magnus its tools offers none, not even those
             // pinned before: the index says it refuses (app_tools.rs).
@@ -565,41 +581,6 @@ impl Kernel {
         }
         specs
     }
-
-    /// An app's tools as it lists them now, through this account's sign-in
-    /// (for an app people sign in to).
-    async fn live_app_tools(&self, c: &crate::config::Connector, account: &crate::connectors::AccountRef) -> Option<Vec<crate::apps::AppTool>> {
-        let key = account.name(&c.name);
-        {
-            let cache = self.live_tools.lock().await;
-            if let Some((at, tools)) = cache.get(&key) {
-                if at.elapsed() < agent_loop::LIVE_TOOLS_FRESH {
-                    return Some(tools.clone());
-                }
-            }
-        }
-        // An app that takes a credential lists nothing without it; one that
-        // takes none is listed as it is.
-        let secret = self.connector_secret(c, account).await.ok().flatten();
-        if c.credential.is_some() && secret.is_none() {
-            return None;
-        }
-        match self.app_tools(c, secret.as_ref().map(|s| s.expose())).await {
-            Ok(t) => {
-                self.refused_apps.lock().unwrap_or_else(|e| e.into_inner()).remove(&key);
-                self.live_tools.lock().await.insert(key, (Instant::now(), t.clone()));
-                Some(t)
-            }
-            Err(e) => {
-                tracing::warn!("list tools of {}: {e:#}", c.name);
-                // Only an app that answered refuses; a failed connection is no refusal.
-                if let Some(r) = crate::apps::refusal(&format!("{e:#}")) {
-                    self.refused_apps.lock().unwrap_or_else(|e| e.into_inner()).insert(key, r);
-                }
-                None
-            }
-        }
-    }
 }
 
 /// A schema without its description texts, for tools whose third-party text
@@ -616,7 +597,7 @@ fn strip_descriptions(v: &Value) -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{clip, harness_text, scope_line, CHAT_INSTRUCTIONS, INSTRUCTIONS, MAX_RESULT_IN_CONTEXT, REVIEW_INSTRUCTIONS};
+    use super::{clip, harness_state_text, harness_static_text, scope_line, CHAT_INSTRUCTIONS, INSTRUCTIONS, MAX_RESULT_IN_CONTEXT, REVIEW_INSTRUCTIONS};
 
     /// All origins share the single minimal identity and immutable authority
     /// boundary with zero prescribed reasoning, persona scripts, or decision menus.
@@ -660,25 +641,29 @@ mod tests {
         assert_eq!(clip("short"), "short");
     }
 
-    /// The harness section names only what is offered (#270): no web
-    /// search, no sandbox, no browser without them.
+    /// The static harness section names only offered server capabilities (#270)
+    /// without per-person mutable state; mutable watched apps live in `harness_state_text`.
     #[test]
     fn harness_names_only_what_is_offered() {
-        let bare = harness_text("bob", false, false, false, &[]);
-        assert!(bare.contains("You run on this server for bob"), "{bare}");
-        assert!(bare.contains("nothing new in them wakes you"), "{bare}");
+        let bare = harness_static_text(false, false, false);
         assert!(bare.contains("You cannot search the web"), "{bare}");
         assert!(!bare.contains("You can search the web"), "{bare}");
         assert!(!bare.contains("fresh VM"), "{bare}");
         assert!(!bare.contains("browser tools"), "{bare}");
         assert!(bare.contains("kill switch"), "{bare}");
-        let full = harness_text("bob", true, true, true, &[("Gmail".into(), 5)]);
-        assert!(full.contains("Gmail (checked every 5 minutes)"), "the harness does not say their email wakes it: {full}");
-        assert!(full.contains("you do get notified of their new email"), "{full}");
+        assert!(!bare.contains("open disagreements"), "{bare}");
+        let full = harness_static_text(true, true, true);
         assert!(full.contains("You can search the web with web_search"), "{full}");
         assert!(full.contains("fresh VM"), "{full}");
         assert!(full.contains("browser tools"), "{full}");
         assert!(!full.contains("You cannot search the web"), "{full}");
+
+        let state_none = harness_state_text("bob", &[]);
+        assert!(state_none.contains("You run on this server for bob"), "{state_none}");
+        assert!(state_none.contains("nothing new in them wakes you"), "{state_none}");
+        let state_watched = harness_state_text("bob", &[("Gmail".into(), 5)]);
+        assert!(state_watched.contains("Gmail (checked every 5 minutes)"), "the harness state does not say their email wakes it: {state_watched}");
+        assert!(state_watched.contains("you do get notified of their new email"), "{state_watched}");
     }
 
     /// A schedule's run is told the person set its schedule up; a one-off

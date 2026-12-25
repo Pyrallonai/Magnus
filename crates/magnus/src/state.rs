@@ -436,7 +436,7 @@ impl State {
             Ev::WelcomeOpened(_) | Ev::FactNoticed(_) | Ev::ScheduleNoticed(_) | Ev::NoticedKept(_) | Ev::NoticedWrong(_) => self.onboarding.apply(e),
             Ev::Workflow(c) => self.workflows.apply(c, e.at),
             Ev::ConnectionChanged(p) => self.connections.apply(p, e.at),
-            Ev::FeedAdvanced(p) => self.observation.apply(p, e.at),
+            Ev::FeedAdvanced(p) => self.observation.apply(p, e.at, e.seq),
             Ev::Attention(c) => self.attention.apply(c, e.at),
         }
         crate::outcomes::observe(self, e);

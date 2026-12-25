@@ -196,3 +196,32 @@ fn attention_content_fields_strip_and_replay_cleanly() {
     assert_eq!(content.unwrap().body["selector"]["from"], "jaz@example.com");
     assert!(serde_json::from_value::<Ev>(record).is_ok(), "stripped WaitChanged must replay");
 }
+
+#[test]
+fn format_delivery_refs_emits_exact_source_ids_revisions_and_omitted_count() {
+    let now = Utc::now();
+    let items: Vec<DeliveryItem> = (0..30)
+        .map(|i| DeliveryItem {
+            link_id: format!("dlink_{i}"),
+            batch_id: "dbatch_1".into(),
+            owner: "mo".into(),
+            audience: "private".into(),
+            binding_id: "legacy:mo:gmail:list_messages".into(),
+            cause: "ambient".into(),
+            source_id: format!("msg_{i}"),
+            source_revision: format!("rev_{i}"),
+            target_id: "ambient".into(),
+            wait_generation: 0,
+            eligible_at: now,
+            state: DeliveryState::Pending,
+            claim_id: None,
+            claim_generation: 0,
+            claim_expires_at: None,
+            run_id: None,
+            attempt: 0,
+        })
+        .collect();
+    let formatted = super::runtime::format_delivery_refs(&items);
+    assert!(formatted.contains("source=msg_0 rev=rev_0 feed=legacy:mo:gmail:list_messages"), "{formatted}");
+    assert!(formatted.contains("5 additional references omitted"), "{formatted}");
+}

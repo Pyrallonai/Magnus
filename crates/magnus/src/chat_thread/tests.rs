@@ -203,3 +203,26 @@ fn message_transcript_includes_attached_file_names_when_present() {
     }
     assert_eq!(empty.transcript_line(), Some(("person", "No files.".to_string())));
 }
+
+#[test]
+fn incomplete_turn_and_recorded_tool_names_survive_in_transcript_continuity() {
+    let turn = Entry {
+        id: "t:r1".into(),
+        kind: Kind::Turn,
+        task_id: Some("t1".into()),
+        at: Some(DateTime::parse_from_rfc3339("2026-12-25T09:00:00Z").unwrap().to_utc()),
+        may: Default::default(),
+        reaction: None,
+        body: Body::Turn(Turn {
+            status: "suspended",
+            waiting_on: Some("approval".into()),
+            waiting_item: Some("item_1".into()),
+            text: Some("Drafted the quarterly memo.".into()),
+            steps: vec![json!({ "tool": "gmail__list_messages", "call_id": "c1", "seq": 42, "doing": "List messages in Gmail", "state": "done" })],
+        }),
+    };
+    let line = turn.transcript_line().expect("non-completed turn must not disappear from transcript");
+    assert_eq!(line.0, "you");
+    assert!(line.1.contains("Previous turn status: suspended, waiting on approval"), "{}", line.1);
+    assert!(line.1.contains("gmail__list_messages (done)"), "must prefer recorded tool name over display phrase: {}", line.1);
+}

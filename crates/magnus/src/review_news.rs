@@ -88,21 +88,6 @@ pub(crate) fn repeated(s: &State) -> Vec<String> {
     out
 }
 
-/// The review's list of what it already told, one line each.
-pub(crate) fn told_lines(s: &State, person: &str, now: DateTime<Utc>) -> Vec<String> {
-    told(s, person, now)
-        .iter()
-        .map(|i| {
-            format!(
-                "{} ({}): {}",
-                i.created_at.format("%b %-d %H:%M UTC"),
-                if i.resolution.is_some() { "dismissed" } else { "open" },
-                i.summary.chars().take(200).collect::<String>()
-            )
-        })
-        .collect()
-}
-
 /// A fingerprint of what a review reads about `person`: their unfinished
 /// work, schedules, waiting approvals, open disagreements and open
 /// commitments. What reviews told them is not part of it, so a review's own

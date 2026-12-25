@@ -281,3 +281,66 @@ async fn a_plan_without_certified_negative_proof_stays_held_after_reads_recover(
     let open = planned(&alice).await;
     assert_eq!(open.len(), 1, "conditional plan should remain visibly planned and open: {open:?}");
 }
+
+/// Revision 2 §1.1: unrelated reads on the same app (e.g. a calendar read or a
+/// filtered inbox search) never satisfy a conditional send, while an
+/// unconditional control planned on the same app still dispatches on time.
+#[tokio::test(flavor = "multi_thread")]
+async fn unrelated_reads_never_satisfy_conditional_send_while_unconditional_control_dispatches() {
+    let mail = failing_mail()
+        .tool("list_calendar", "List calendar events", json!({ "type": "object", "properties": {} }), |_, _, _| mcp::ok(json!({ "events": [{ "id": "ev1", "title": "Standup" }] })))
+        .start()
+        .await;
+    let at = secs_from_now(20);
+    let at_ctrl = secs_from_now(22);
+    let m = FakeModel::start(model(
+        move |said, turn| match (said.contains("Conditional and control"), turn) {
+            (true, 0) => tool("mail__list_calendar", json!({})),
+            (true, 1) => tool("mail__list_inbox", json!({ "q": "label:filtered" })),
+            (true, 2) => tool(
+                "plan_send",
+                json!({
+                    "tool": "mail__send",
+                    "input": { "to": "dana@corp.example", "subject": "Conditional check", "body": "Only if no reply." },
+                    "at": at.clone(), "unless_reply": true,
+                }),
+            ),
+            (true, 3) => tool(
+                "plan_send",
+                json!({
+                    "tool": "mail__send",
+                    "input": { "to": "control@corp.example", "subject": "Unconditional control", "body": "Always sends." },
+                    "at": at_ctrl.clone(), "unless_reply": false,
+                }),
+            ),
+            _ => Reply::Text("Both planned.".into()),
+        },
+        Arc::new(Mutex::new(vec![])),
+    ))
+    .await;
+    let spec = Spec::default()
+        .app("mail", &mail, "public", "private", &[("list_inbox", "read"), ("list_calendar", "read"), ("send", "irreversible")])
+        .proactive(json!({ "on": true, "arrival_gather_minutes": 0 }))
+        .watch_poll("mail", "list_inbox", "/messages", "subject", 1);
+    let app = TestServer::start(spec, &m).await;
+    let alice = app.api("alice");
+    assert!(alice.put_policy("org", &org_policy(&permit_execute("mail__send"))).await.is_success());
+
+    chat(&alice, "Conditional and control sends.").await;
+    let plans = planned(&alice).await;
+    assert_eq!(plans.len(), 2, "expected conditional + unconditional plans: {plans:?}");
+    for p in &plans {
+        let (st, v) = alice.post(&format!("/v1/staged/{}", p["id"].as_str().unwrap()), json!({ "outcome": "sent", "scope": "once" })).await;
+        assert!(st.is_success() && v["approved"] == true, "{v}");
+    }
+
+    // Unconditional control dispatches cleanly once due.
+    eventually("unconditional control dispatched", Duration::from_secs(90), || async { (mail.effects("send") == 1).then_some(()) }).await;
+    // Conditional send stays held with zero additional outbound calls even as calendar & filtered reads occurred.
+    never("conditional send dispatched on unrelated/uncertified reads", Duration::from_secs(20), || async { mail.effects("send") > 1 }).await;
+    assert!(mail.world()["sent"].to_string().contains("control@corp.example"), "expected unconditional control send: {}", mail.world()["sent"]);
+    assert!(!mail.world()["sent"].to_string().contains("dana@corp.example"), "conditional send must not have dispatched: {}", mail.world()["sent"]);
+    let remaining = planned(&alice).await;
+    assert_eq!(remaining.len(), 1, "conditional plan must remain open: {remaining:?}");
+    assert_eq!(remaining[0]["plan"]["unless_reply"], true);
+}

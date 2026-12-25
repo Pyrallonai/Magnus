@@ -8,11 +8,13 @@
 
 mod dispatch;
 pub(crate) mod ingest;
+pub(crate) mod runtime;
 mod state;
 #[cfg(test)]
 mod tests;
 
 pub use dispatch::{DueEntry, DueIndex, DueKind};
+pub(crate) use runtime::DeliveryClaim;
 pub use state::{DeliveryItem, DeliveryState, InitiativeState, Ledger, WaitRecord};
 
 use chrono::{DateTime, Utc};

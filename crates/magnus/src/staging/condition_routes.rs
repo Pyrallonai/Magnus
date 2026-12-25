@@ -1,7 +1,7 @@
 //! Conditional staged card view (`GET /v1/staged`) and checked command API
 //! (`POST /v1/staged/{id}/condition`, Revision 2 §1.3).
 
-use super::condition::{command_digest, ConditionCommandBody, ConditionOp, CutoffRule, ReplyConditionV1};
+use super::condition::{command_digest, ConditionCommandBody, ConditionOp};
 use super::plan::conditional_deadline;
 use super::send::{Claim, Sent};
 use super::{Change, Resolution, StagedItem};
@@ -14,7 +14,6 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
-use sha2::{Digest, Sha256};
 use std::sync::Arc;
 
 /// Safe, non-secret `condition` projection returned on `GET /v1/staged` for
@@ -34,7 +33,7 @@ pub(crate) fn condition_view(s: &State, item: &StagedItem) -> Option<Value> {
     } else {
         "awaiting_approval"
     };
-    let deadline_at = plan.hold.as_ref().map(|h| h.deadline_at).unwrap_or_else(|| conditional_deadline(plan.at));
+    let deadline_at = item.condition_deadline.or_else(|| plan.hold.as_ref().map(|h| h.deadline_at)).unwrap_or_else(|| conditional_deadline(plan.at));
     let mut allowed: Vec<&'static str> = Vec::new();
     if !dispatch_unresolved {
         if plan.approved_by.is_none() {
@@ -66,6 +65,7 @@ pub(crate) fn condition_view(s: &State, item: &StagedItem) -> Option<Value> {
         "expires_at": deadline_at,
         "hold_reason": plan.hold.as_ref().map(|h| h.reason.as_str()),
         "last_observation": last_observation,
+        "bound_source_count": item.condition.as_ref().map_or(0, |c| c.bound_sources.len()),
         "dispatch_unresolved": dispatch_unresolved,
         "allowed_actions": allowed,
     }))
@@ -76,37 +76,6 @@ pub(crate) fn condition_view(s: &State, item: &StagedItem) -> Option<Value> {
 pub(crate) fn is_dispatch_unresolved(s: &State, item: &StagedItem) -> bool {
     let Some(ref attempt) = item.dispatch_attempt else { return false };
     s.runs.get(&item.run).and_then(|r| r.intents.get(&attempt.intent_key)).is_none_or(|i| i.result.is_none())
-}
-
-fn digest_hex(raw: &str) -> String {
-    format!("sha256:{}", hex::encode(Sha256::digest(raw.as_bytes())))
-}
-
-/// Build a [`ReplyConditionV1`] snapshot for `item` at `approval_revision`.
-pub(crate) fn build_reply_condition(s: &State, item: &StagedItem, approval_revision: u64) -> Option<ReplyConditionV1> {
-    let plan = item.plan.as_ref()?;
-    if !plan.unless_reply {
-        return None;
-    }
-    let dests: Vec<String> = item.provenance.iter().map(|p| p.destination.clone()).collect();
-    let dest_digest = digest_hex(&dests.join(","));
-    let payload_digest = item.hash.clone().unwrap_or_else(|| digest_hex(&item.input.to_string()));
-    let tz = s.identity.zone(&item.person).name("UTC");
-    Some(ReplyConditionV1 {
-        staged_id: item.id.clone(),
-        approval_revision,
-        owner: item.person.clone(),
-        bound_sources: Vec::new(),
-        start_at: item.created_at,
-        cutoff: CutoffRule::FixedAt { at: plan.at },
-        time_zone: tz,
-        thread: plan.thread.clone(),
-        participants: dests,
-        expected_direction: "inbound".into(),
-        linked_wait_generations: Vec::new(),
-        payload_digest,
-        destination_digest: dest_digest,
-    })
 }
 
 /// Result of handling `POST /v1/staged/{id}/condition`.
@@ -139,6 +108,7 @@ impl Kernel {
         let by_s = by.clone();
         let op = body.operation;
         let expected_rev = body.expected_revision;
+        let k_ref = self.clone();
 
         enum AfterCommit {
             Done(Value),
@@ -177,7 +147,7 @@ impl Kernel {
                         }
                         let next_rev = item.revision.saturating_add(1);
                         let mut evs = vec![(by_s.clone(), Ev::Staged(Change::Approved { id: id_s.clone(), by: by_s.clone(), input: None, hash: item.hash.clone() }))];
-                        if let Some(cond) = build_reply_condition(s, item, next_rev) {
+                        if let Some(cond) = k_ref.build_reply_condition_bound(s, item, next_rev) {
                             evs.push((
                                 "kernel".into(),
                                 Ev::Staged(Change::ConditionBound { id: id_s.clone(), revision: next_rev, condition: Box::new(cond), deadline_at: conditional_deadline(plan.at) }),
@@ -207,18 +177,22 @@ impl Kernel {
                         let anchor = now.max(plan.at);
                         let deadline_at = conditional_deadline(anchor);
                         let receipt = json!({ "id": id_s, "operation": "renew_verification", "revision": next_rev, "deadline_at": deadline_at, "held": false });
-                        let evs = vec![
-                            (by_s.clone(), Ev::Staged(Change::ConditionRenewed { id: id_s.clone(), revision: next_rev, by: by_s.clone(), deadline_at, renewed_at: now })),
-                            (
-                                by_s.clone(),
-                                Ev::Staged(Change::ConditionCommandRecorded {
-                                    id: id_s.clone(),
-                                    command_id: cmd_s.clone(),
-                                    request_digest: digest_s.clone(),
-                                    receipt: receipt.clone(),
-                                }),
-                            ),
-                        ];
+                        let mut evs =
+                            vec![(by_s.clone(), Ev::Staged(Change::ConditionRenewed { id: id_s.clone(), revision: next_rev, by: by_s.clone(), deadline_at, renewed_at: now }))];
+                        if item.condition.is_none() {
+                            if let Some(cond) = k_ref.build_reply_condition_bound(s, item, next_rev) {
+                                evs.push(("kernel".into(), Ev::Staged(Change::ConditionBound { id: id_s.clone(), revision: next_rev, condition: Box::new(cond), deadline_at })));
+                            }
+                        }
+                        evs.push((
+                            by_s.clone(),
+                            Ev::Staged(Change::ConditionCommandRecorded {
+                                id: id_s.clone(),
+                                command_id: cmd_s.clone(),
+                                request_digest: digest_s.clone(),
+                                receipt: receipt.clone(),
+                            }),
+                        ));
                         CheckedPlan::Emit(evs, AfterCommit::Done(receipt))
                     }
                     ConditionOp::AuthorizeUnconditional => {

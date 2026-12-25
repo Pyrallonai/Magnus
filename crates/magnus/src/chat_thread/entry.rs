@@ -375,7 +375,25 @@ impl Entry {
                 };
                 Some(("task result", format!("{} ({}): {body}", r.title, r.status)))
             }
-            Body::Turn(_) | Body::SubAgents(_) => None,
+            Body::Turn(t) => {
+                let mut parts = Vec::new();
+                if let Some(txt) = t.text.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    parts.push(txt.to_string());
+                }
+                if let Some(used) = steps_line(&t.steps) {
+                    parts.push(used);
+                }
+                if parts.is_empty() && t.status == "running" && t.waiting_on.is_none() {
+                    return None;
+                }
+                let waiting = t.waiting_on.as_deref().map(|w| format!(", waiting on {w}")).unwrap_or_default();
+                if parts.is_empty() {
+                    Some(("you", format!("[Previous turn status: {}{waiting}]", t.status)))
+                } else {
+                    Some(("you", format!("[Previous turn status: {}{waiting}]\n{}", t.status, parts.join("\n"))))
+                }
+            }
+            Body::SubAgents(_) => None,
             Body::Card(m) => map_line(self.kind, m),
             Body::Copied(v) => map_line(self.kind, v.as_object()?),
         }
@@ -531,16 +549,17 @@ fn steps_line(steps: &[Value]) -> Option<String> {
     let mut groups: Vec<(String, String, usize)> = vec![];
     let mut total = 0usize;
     for s in steps {
-        let doing = s["doing"].as_str().map(str::trim).unwrap_or_default();
-        if doing.is_empty() {
+        // Prefer the recorded tool name over UI display copy; fall back to `doing` for historical entries.
+        let action = s["tool"].as_str().map(str::trim).filter(|t| !t.is_empty()).or_else(|| s["doing"].as_str().map(str::trim)).unwrap_or_default();
+        if action.is_empty() {
             continue;
         }
         let state = s["state"].as_str().unwrap_or("done");
         total += 1;
-        if let Some(last) = groups.last_mut().filter(|(d, st, _)| d == doing && st == state) {
+        if let Some(last) = groups.last_mut().filter(|(d, st, _)| d == action && st == state) {
             last.2 += 1;
         } else {
-            groups.push((doing.to_string(), state.to_string(), 1));
+            groups.push((action.to_string(), state.to_string(), 1));
         }
     }
     if total == 0 {

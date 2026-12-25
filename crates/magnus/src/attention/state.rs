@@ -252,6 +252,10 @@ impl Ledger {
         self.waits.get(wait_id)
     }
 
+    pub fn active_waits_for_objective(&self, objective_id: &str) -> Vec<&WaitRecord> {
+        self.waits.values().filter(|w| w.active && w.objective_id == objective_id).collect()
+    }
+
     pub fn link(&self, link_id: &str) -> Option<&DeliveryItem> {
         self.links.get(link_id)
     }
@@ -267,6 +271,11 @@ impl Ledger {
     /// Expired claimed links eligible for lease reclamation at `now`.
     pub fn expired_claims(&self, now: DateTime<Utc>) -> Vec<&DeliveryItem> {
         self.links.values().filter(|i| i.state == DeliveryState::Claimed && i.claim_expires_at.is_some_and(|exp| exp <= now)).collect()
+    }
+
+    /// Links currently claimed or responded under `run_id`.
+    pub fn claimed_for_run(&self, run_id: &str) -> Vec<&DeliveryItem> {
+        self.links.values().filter(|i| matches!(i.state, DeliveryState::Claimed | DeliveryState::Responded) && i.run_id.as_deref() == Some(run_id)).collect()
     }
 
     /// Timestamp of the first pending ambient arrival for `owner`, if any.

@@ -56,12 +56,6 @@ struct Call {
 pub fn signal(run: &Run, t: &Thresholds) -> Option<(String, u32)> {
     let from = run.lost_since as usize;
     let replies = run.replies.get(from..).unwrap_or_default();
-    // Replies in a row that asked for nothing.
-    let quiet = replies.iter().rev().take_while(|r| r.calls().is_empty()).count();
-    if t.monologue > 0 && quiet >= t.monologue {
-        let start = (from + replies.len() - quiet) as u32;
-        return Some((format!("{quiet} replies in a row called no tool"), start));
-    }
     // Finished calls, newest last, with the reply each came from.
     let mut calls: Vec<(usize, Call)> = vec![];
     for (i, r) in replies.iter().enumerate() {

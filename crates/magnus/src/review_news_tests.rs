@@ -76,8 +76,8 @@ async fn the_same_news_is_queued_once_in_any_words() {
     let (text, _) = act(&s, &run, 4, "observe", news).await;
     assert!(text.starts_with("Queued"), "a new failure is news: {text}");
     assert_eq!(queued(&s), 2);
-    let told = s.k.read(|st| crate::review_news::told_lines(st, "mo", Utc::now()));
-    assert_eq!(told.len(), 2, "the review is shown both: {told:?}");
+    let told_count = s.k.read(|st| super::told(st, "mo", Utc::now()).len());
+    assert_eq!(told_count, 2, "both observations are tracked in the dedup ledger");
     s.done().await;
 }
 

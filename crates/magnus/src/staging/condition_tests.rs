@@ -182,6 +182,7 @@ async fn stage_conditional_item(k: &crate::kernel::Kernel, at: DateTime<Utc>) ->
         plan: Some(Plan { at, unless_reply: true, thread: Some("thr_1".into()), work: Some("w1".into()), approved_by: None, hold: None }),
         revision: 0,
         condition: None,
+        condition_deadline: None,
         reservation: None,
         dispatch_attempt: None,
         commands: Default::default(),
@@ -342,4 +343,139 @@ async fn qualifying_reply_cancels_active_reservation_even_when_claim_is_busy() {
     let item = srv.k.read(|s| s.staged.get(&id).cloned()).expect("item");
     assert_eq!(item.resolution, Some(Resolution::Replied));
     assert!(item.reservation.as_ref().is_some_and(|r| r.cancelled));
+}
+
+#[tokio::test]
+async fn verify_dispatch_fence_rejects_stale_generation_and_active_gaps_and_persists_renewed_deadline() {
+    let due = Utc::now() - Duration::minutes(90);
+    let srv = server_with("", |_| axum::Router::new()).await;
+    let id = stage_conditional_item(&srv.k, due).await;
+
+    // Seed an active connection generation 1 and a clean observation feed.
+    let binding_id = "feed_gmail_1".to_string();
+    srv.k
+        .emit(
+            "kernel",
+            Ev::ConnectionChanged(crate::events::ConnectionChangedPayload {
+                v: 1,
+                owner: "mo".into(),
+                connector: "gmail".into(),
+                slot: "primary".into(),
+                generation: 1,
+                lifecycle: crate::events::ConnectionLifecycle::Active,
+                subject_ref: Some("sub_mo".into()),
+                credential_version: Some("cred_1".into()),
+                grant_revision: 1,
+                selector_revision: 1,
+                subject_inherited_ok: true,
+                default_slot: Some("primary".into()),
+                account_label: Some("mo@example.com".into()),
+                provider_subject: None,
+            }),
+        )
+        .await
+        .expect("conn");
+    srv.k
+        .emit(
+            "kernel",
+            Ev::FeedAdvanced(crate::events::FeedAdvancedPayload {
+                v: 1,
+                owner: "mo".into(),
+                connector: "gmail".into(),
+                slot: "primary".into(),
+                source_id: "gmail_inbox".into(),
+                binding_id: binding_id.clone(),
+                connection_generation: 1,
+                definition_revision: "v1".into(),
+                expected_cursor_ref: None,
+                resulting_cursor_ref: Some("cur_1".into()),
+                round_id: "r1".into(),
+                observed_start: Utc::now(),
+                observed_finish: Utc::now(),
+                complete: true,
+                gaps: vec![],
+                change_count: 0,
+                provider_sequence: None,
+                cursor_secret: None,
+                changes: vec![],
+            }),
+        )
+        .await
+        .expect("feed");
+
+    let cond = ReplyConditionV1 {
+        staged_id: id.clone(),
+        approval_revision: 1,
+        owner: "mo".into(),
+        bound_sources: vec![BoundSource {
+            connector: "gmail".into(),
+            slot: "primary".into(),
+            connection_generation: 1,
+            subject_ref: "sub_mo".into(),
+            source_id: "gmail_inbox".into(),
+            binding_id: binding_id.clone(),
+            selector_revision: 1,
+            adapter_kind: "gmail_history_v1".into(),
+            advertised_predicates: vec!["strict_negative_absence".into()],
+        }],
+        start_at: due - Duration::hours(1),
+        cutoff: CutoffRule::FixedAt { at: due },
+        time_zone: "UTC".into(),
+        thread: Some("thr_1".into()),
+        participants: vec!["jaz@example.com".into()],
+        expected_direction: "inbound".into(),
+        linked_wait_generations: vec![],
+        payload_digest: "h_cond_1".into(),
+        destination_digest: "dest_1".into(),
+    };
+    let renewed_deadline = Utc::now() + Duration::minutes(60);
+    srv.k
+        .emit_all(vec![
+            ("kernel", Ev::Staged(Change::ConditionBound { id: id.clone(), revision: 1, condition: Box::new(cond), deadline_at: due + Duration::minutes(60) })),
+            ("person:mo", Ev::Staged(Change::ConditionRenewed { id: id.clone(), revision: 2, by: "person:mo".into(), deadline_at: renewed_deadline, renewed_at: Utc::now() })),
+            (
+                "kernel",
+                Ev::Staged(Change::EffectReserved {
+                    id: id.clone(),
+                    reservation_id: "resv_f1".into(),
+                    operation_id: "op_f1".into(),
+                    generation: 1,
+                    approval_revision: 2,
+                    by: "person:mo".into(),
+                    reserved_at: Utc::now(),
+                    unconditional: false,
+                }),
+            ),
+        ])
+        .await
+        .expect("bind & reserve");
+
+    assert_eq!(srv.k.read(|s| s.staged.get(&id).and_then(|i| i.condition_deadline)), Some(renewed_deadline));
+    let binding = crate::boundary::DispatchBinding::new(id.clone(), "resv_f1".into(), "op_f1".into(), 1);
+    assert!(srv.k.read(|s| crate::staging::verify_dispatch_fence(s, &binding)).is_ok());
+
+    // Advancing connection generation invalidates the conditional dispatch fence immediately.
+    srv.k
+        .emit(
+            "kernel",
+            Ev::ConnectionChanged(crate::events::ConnectionChangedPayload {
+                v: 1,
+                owner: "mo".into(),
+                connector: "gmail".into(),
+                slot: "primary".into(),
+                generation: 2,
+                lifecycle: crate::events::ConnectionLifecycle::Active,
+                subject_ref: Some("sub_mo".into()),
+                credential_version: Some("cred_2".into()),
+                grant_revision: 1,
+                selector_revision: 1,
+                subject_inherited_ok: true,
+                default_slot: Some("primary".into()),
+                account_label: Some("mo@example.com".into()),
+                provider_subject: None,
+            }),
+        )
+        .await
+        .expect("reconnect");
+    assert!(srv.k.read(|s| crate::staging::verify_dispatch_fence(s, &binding)).is_err(), "stale generation must fail dispatch fence");
 }

@@ -165,6 +165,13 @@ impl Kernel {
         let plan = Plan { at, unless_reply, thread, work, approved_by: None, hold: None };
         let words = plan_words(&plan);
         let id = self.stage_item(&send, &run, &f, shown.as_ref(), StageMeta { kind, dests: &dests, reason: PLANNED, plan: Some(plan) }).await?;
+        if unless_reply {
+            let bound = self.read(|s| s.staged.get(&id).and_then(|item| self.build_reply_condition_bound(s, item, 0)));
+            if let Some(cond) = bound {
+                let _ =
+                    self.emit("kernel", Ev::Staged(Change::ConditionBound { id: id.clone(), revision: 0, condition: Box::new(cond), deadline_at: conditional_deadline(at) })).await;
+            }
+        }
         Ok((
             format!("Planned {id}: it is held for the person to approve, and once they have it goes {words}. Nothing went out yet, and nothing else waits on it."),
             false,
@@ -196,7 +203,7 @@ impl Kernel {
 
     /// The watched apps a reply that stops a plan comes in: its own app,
     /// and the one its open work waits in.
-    fn reply_apps(&self, person: &str, app: &str, work: Option<&str>) -> Vec<String> {
+    pub(super) fn reply_apps(&self, person: &str, app: &str, work: Option<&str>) -> Vec<String> {
         let waits = work.and_then(|w| self.read(|s| s.open_work.get(w).and_then(|i| i.waiting_app.clone())));
         let mut apps: Vec<String> = [Some(app.to_string()), waits].into_iter().flatten().filter(|a| self.watched_app(person, a)).collect();
         apps.dedup();
@@ -204,47 +211,16 @@ impl Kernel {
     }
 
     /// Send the approved plans whose time has come. Unconditional plans go on
-    /// their existing path. Conditional (`unless_reply`) plans require a
-    /// certified negative coverage proof (Order 0b/0c); until a feed supplies
-    /// one, unsupported conditional sends are never released automatically and
-    /// persist a visible `Held` state at the original deadline (`plan.at + 60m`)
-    /// or immediately when no eligible source exists.
+    /// their existing path. Conditional (`unless_reply`) plans are evaluated
+    /// through [`super::condition::evaluate`] against bound source observations
+    /// and persist `Replied`, `Held`, or a checked one-use reservation.
     pub async fn send_planned(self: &Arc<Self>, now: DateTime<Utc>) {
         let due = self.read(|s| s.staged.plans_due(now));
         for item in due {
             let Some(plan) = item.plan.clone() else { continue };
             let Some(by) = plan.approved_by.clone() else { continue };
             if plan.unless_reply {
-                let apps = self.reply_apps(&item.person, &item.app, plan.work.as_deref());
-                let deadline_at = conditional_deadline(plan.at);
-                let hold_reason = if apps.is_empty() {
-                    Some("missing_source")
-                } else if now >= deadline_at {
-                    Some("unsupported_predicate")
-                } else {
-                    None
-                };
-                if let Some(reason) = hold_reason {
-                    let id = item.id.clone();
-                    let reason_owned = reason.to_string();
-                    tracing::warn!("planned conditional send {id} held ({reason}): no certified negative coverage proof");
-                    let res = self
-                        .try_emit_all::<(), ()>(|s| {
-                            let eligible =
-                                s.staged.get(&id).is_some_and(|i| i.resolution.is_none() && i.plan.as_ref().is_some_and(|p| p.approved_by.is_some() && p.hold.is_none()));
-                            if !eligible {
-                                return crate::kernel::CheckedPlan::Replay(());
-                            }
-                            crate::kernel::CheckedPlan::Emit(
-                                vec![("kernel".into(), Ev::Staged(Change::Held { id: id.clone(), reason: reason_owned.clone(), held_at: now, deadline_at }))],
-                                (),
-                            )
-                        })
-                        .await;
-                    if let Err(e) = res {
-                        tracing::warn!("planned conditional send {} hold not recorded: {e:#}", item.id);
-                    }
-                }
+                self.execute_conditional_plan(&item, &by, now).await;
                 continue;
             }
             let Some(_one) = Claim::take(&item.id) else { continue };
@@ -375,8 +351,17 @@ impl Kernel {
                 }
                 return crate::kernel::CheckedPlan::Conflict("planned send already approved".into());
             }
-            let approve = Change::Approved { id: item.id.clone(), by: by_owned.clone(), input: None, hash: None };
-            crate::kernel::CheckedPlan::Emit(vec![(by_owned.clone(), Ev::Staged(approve))], receipt)
+            let next_rev = item.revision.saturating_add(1);
+            let mut evs = vec![(by_owned.clone(), Ev::Staged(Change::Approved { id: item.id.clone(), by: by_owned.clone(), input: None, hash: None }))];
+            if plan.unless_reply {
+                if let Some(cond) = self.build_reply_condition_bound(s, item, next_rev) {
+                    evs.push((
+                        "kernel".into(),
+                        Ev::Staged(Change::ConditionBound { id: item.id.clone(), revision: next_rev, condition: Box::new(cond), deadline_at: conditional_deadline(plan.at) }),
+                    ));
+                }
+            }
+            crate::kernel::CheckedPlan::Emit(evs, receipt)
         })
         .await
     }
@@ -417,6 +402,7 @@ mod tests {
             plan,
             revision: 0,
             condition: None,
+            condition_deadline: None,
             reservation: None,
             dispatch_attempt: None,
             commands: Default::default(),

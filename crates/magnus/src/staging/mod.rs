@@ -26,11 +26,13 @@ pub use condition::{
     evaluate as evaluate_condition, BoundSource, CommandReceipt, ConditionCommandBody, ConditionDecision, ConditionOp, ConditionSnapshot, CoverageProofV1, CutoffRule,
     DispatchAttempt, EffectReservation, PositiveReply, ReplyConditionV1, SourceObservation, UnknownReason,
 };
+pub(crate) use condition_eval::verify_dispatch_fence;
 pub use condition_routes::condition_route;
 pub use plan::{plan_words, Plan, PlanHold};
 pub use routes::{list_route, resolve_route, ResolveBody};
 
 mod condition;
+mod condition_eval;
 mod condition_routes;
 mod plan;
 mod routes;
@@ -137,6 +139,9 @@ pub struct StagedItem {
     /// Bound reply condition for conditional planned sends (`ReplyConditionV1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub condition: Option<ReplyConditionV1>,
+    /// Persisted unattended verification deadline (`ConditionBound` / `ConditionRenewed`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition_deadline: Option<DateTime<Utc>>,
     /// Active one-use dispatch reservation (`EffectReservationV1`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reservation: Option<EffectReservation>,
@@ -310,15 +315,17 @@ impl Ledger {
                     }
                 }
             }
-            Change::ConditionBound { id, revision, condition, .. } => {
+            Change::ConditionBound { id, revision, condition, deadline_at } => {
                 if let Some(item) = self.items.get_mut(id) {
                     item.revision = item.revision.max(*revision);
                     item.condition = Some((**condition).clone());
+                    item.condition_deadline = Some(*deadline_at);
                 }
             }
-            Change::ConditionRenewed { id, revision, .. } => {
+            Change::ConditionRenewed { id, revision, deadline_at, .. } => {
                 if let Some(item) = self.items.get_mut(id) {
                     item.revision = item.revision.max(*revision);
+                    item.condition_deadline = Some(*deadline_at);
                     if let Some(plan) = item.plan.as_mut() {
                         plan.hold = None;
                     }
@@ -521,6 +528,7 @@ impl Kernel {
             plan: meta.plan,
             revision: 0,
             condition: None,
+            condition_deadline: None,
             reservation: None,
             dispatch_attempt: None,
             commands: Default::default(),

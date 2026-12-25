@@ -22,8 +22,10 @@ pub use types::*;
 
 /// How long startup waits for the log's database.
 const LOG_WAIT_SECS: Duration = Duration::from_secs(15);
-/// The sweep's pause between passes.
+/// The sweep's minimum pause between active passes.
 const SWEEP_TICK_MS: Duration = Duration::from_millis(500);
+/// Bounded recovery scan ceiling when no due item or active run is scheduled sooner.
+const MAX_SWEEP_RECOVERY_MS: Duration = Duration::from_secs(5);
 
 pub const HARNESS_VERSION: &str = concat!("magnus-", env!("CARGO_PKG_VERSION"));
 
@@ -105,6 +107,16 @@ pub struct Kernel {
     pub(crate) virtual_displays: crate::computer::virtual_display::VirtualDisplayPool,
     /// Opt-in per-computer takeover UI action recorder.
     pub(crate) workflow_recorder: crate::workflow::Recorder,
+    /// Event-driven wakeup signal for `Kernel::sweep` when due work or attention items commit.
+    pub(crate) due_notify: tokio::sync::Notify,
+    /// Per-person independent cadence initiative backoff state (`InitiativeState`).
+    pub(crate) initiative_states: Mutex<HashMap<String, crate::attention::InitiativeState>>,
+    /// Queued `(connector, account)` pairs awaiting background `tools/list` refresh, keyed by `account.name(connector)`.
+    pub(crate) pending_tool_refreshes: Mutex<HashMap<String, (String, crate::connectors::AccountRef)>>,
+    /// In-flight background `tools/list` refreshes keyed by `account.name(connector)`.
+    pub(crate) refreshing_tools: Mutex<HashSet<String>>,
+    /// Per-person committed `last_seq` watermark for scoped memory extraction (`run/memory.rs`).
+    pub(crate) memory_watermarks: Mutex<HashMap<String, i64>>,
 }
 
 impl Kernel {
@@ -180,6 +192,11 @@ impl Kernel {
             router: crate::run::router::ModelRouter::new(),
             virtual_displays: Default::default(),
             workflow_recorder: crate::workflow::Recorder::new(),
+            due_notify: tokio::sync::Notify::new(),
+            initiative_states: Mutex::new(HashMap::new()),
+            pending_tool_refreshes: Mutex::new(HashMap::new()),
+            refreshing_tools: Mutex::new(HashSet::new()),
+            memory_watermarks: Mutex::new(HashMap::new()),
             cfg,
         });
         k.emit("kernel", Ev::KernelBoot { version: HARNESS_VERSION.into(), pid: std::process::id(), instructions: crate::run::instructions_version() }).await?;
@@ -319,6 +336,35 @@ impl Kernel {
                     let _ = self.invalidations.send(crate::api::events_sse::Invalidation { seq: ev.seq, person: owner, domains });
                 }
             }
+        }
+        // Wake the ordered due scheduler on attention, schedule, wait, or plan commits,
+        // and reset initiative backoff when new scopes or observations arrive.
+        let mut wake_due = false;
+        for ev in es {
+            match &ev.ev {
+                Ev::Attention(crate::attention::Change::DeliveryBatch { owner, .. }) => {
+                    self.reset_initiative_scope(owner, ev.at);
+                    wake_due = true;
+                }
+                Ev::ConnectionChanged(p) if p.lifecycle == crate::events::ConnectionLifecycle::Active => {
+                    self.reset_initiative_scope(&p.owner, ev.at);
+                    wake_due = true;
+                }
+                Ev::Attention(_)
+                | Ev::OpenWork(_)
+                | Ev::Staged(_)
+                | Ev::ScheduleChanged { .. }
+                | Ev::ScheduleSet { .. }
+                | Ev::FeedAdvanced(_)
+                | Ev::Suspended { .. }
+                | Ev::Resumed { .. } => {
+                    wake_due = true;
+                }
+                _ => {}
+            }
+        }
+        if wake_due {
+            self.due_notify.notify_one();
         }
         // The knowledge index follows what this write changed.
         self.follow_index(es).await;
@@ -514,16 +560,24 @@ impl Kernel {
                     self.wake(&run);
                 }
             }
+            // Reclaim expired delivery leases and drain pending durable deliveries via DueIndex.
+            self.reclaim_expired_leases(now).await;
+            self.drain_pending_deliveries(now).await;
             // The proactive loop's own wakes: cadence, overnight, coming-up schedules, due commitments and stale approvals (#237).
             self.settle_background().await;
             self.return_outcomes().await;
             self.review_due(now).await;
             // Approved plans whose time has come (staging/plan.rs).
             Box::pin(self.send_planned(now)).await;
-            // Scheduled polls of watched reads (#406).
+            // Scheduled polls of watched reads (#406) and off-path tool catalog refresh.
             self.poll_due(now).await;
+            self.refresh_stale_tool_catalogs().await;
             self.expire_notes().await;
-            tokio::time::sleep(SWEEP_TICK_MS).await;
+            let wait = self.next_sweep_wait(chrono::Utc::now(), SWEEP_TICK_MS, MAX_SWEEP_RECOVERY_MS);
+            tokio::select! {
+                _ = tokio::time::sleep(wait) => {}
+                _ = self.due_notify.notified() => {}
+            }
         }
     }
 

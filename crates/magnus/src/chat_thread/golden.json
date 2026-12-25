@@ -167,6 +167,9 @@
         },
         "steps": [
           {
+            "tool": "web_search",
+            "call_id": "c4",
+            "seq": 13,
             "doing": "Searching the web",
             "state": "done",
             "at": "<at>"
@@ -238,6 +241,9 @@
         "text": null,
         "steps": [
           {
+            "tool": "browser_navigate",
+            "call_id": "c5",
+            "seq": null,
             "doing": "Reading a page",
             "state": "running",
             "at": "<at>"
@@ -413,6 +419,9 @@
         },
         "steps": [
           {
+            "tool": "web_search",
+            "call_id": "c4",
+            "seq": 13,
             "doing": "Searching the web",
             "state": "done",
             "at": "<at>"

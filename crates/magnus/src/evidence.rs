@@ -299,7 +299,8 @@ pub fn recent_steps(run: &Run, count: usize) -> Vec<Value> {
                 None if run.status.terminal() => "stopped",
                 None => "running",
             };
-            json!({ "doing": doing(&i.tool), "state": state, "at": i.at })
+            let seq = result.map(|r| r.seq);
+            json!({ "tool": i.tool, "call_id": i.call_id, "seq": seq, "doing": doing(&i.tool), "state": state, "at": i.at })
         })
         .collect()
 }

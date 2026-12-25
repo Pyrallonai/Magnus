@@ -41,9 +41,17 @@ fn turn_text(woke: &str) -> String {
 }
 
 impl Kernel {
-    /// Start the turn for item `id` in `thread`, once per wake: false when
-    /// none started (already going, or refused).
-    pub(crate) async fn start_work_turn(self: &Arc<Self>, person: &str, id: &str, why: Why, thread: String) -> bool {
+    /// Start the turn for item `id` in `thread`, attaching an optional durable
+    /// `DeliveryClaim` lease and changed source reference lines atomically.
+    pub(crate) async fn start_work_turn_with_delivery(
+        self: &Arc<Self>,
+        person: &str,
+        id: &str,
+        why: Why,
+        thread: String,
+        refs_note: Option<&str>,
+        claim: Option<crate::attention::DeliveryClaim>,
+    ) -> bool {
         let (n, label) = match self.read(|s| s.open_work.get(id).map(|i| (i.woken_runs.len(), i.label))) {
             Some(x) => x,
             None => return false,
@@ -52,7 +60,10 @@ impl Kernel {
         if self.read(|s| s.tasks.contains_key(&crate::start::keyed(&key).0)) {
             return false;
         }
-        let woke = self.open_work_woke(person, id, why, "turn").await;
+        let mut woke = self.open_work_woke(person, id, why, "turn").await;
+        if let Some(refs) = refs_note {
+            woke.push_str(refs);
+        }
         let origin = Origin::Work { key, thread };
         // What woke it may come from mail: the turn starts with the item's taint too.
         let given = Given { label: Some(label), ..Default::default() };
@@ -68,8 +79,12 @@ impl Kernel {
             }
         };
         // In the same write as the turn, so it is a work turn from its start.
-        let turn = Ev::OpenWork(Change::TurnStarted { id: id.into(), person: person.into(), run: ready.run.clone(), why });
+        let run_id = ready.run.clone();
+        let turn = Ev::OpenWork(Change::TurnStarted { id: id.into(), person: person.into(), run: run_id.clone(), why });
         ready.after("kernel", turn);
+        if let Some(c) = claim {
+            ready.after("kernel", c.into_lease_event(Some(run_id)));
+        }
         if let Err(e) = self.go(ready).await {
             tracing::warn!("open work {id} for {person}: its turn: {e:#}");
             return false;

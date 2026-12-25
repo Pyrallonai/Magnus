@@ -182,3 +182,54 @@ async fn checked_feed_advance_enforces_generation_cursor_dedup_gaps_and_erasure(
     let stale_gen = s.k.commit_observation_page(&key, r2.resulting_cursor_ref, "round-3", &p2, "kernel").await.unwrap();
     assert!(matches!(stale_gen, Err(SyncConflict::StaleGeneration { .. })));
 }
+
+#[tokio::test]
+async fn incomplete_observation_page_cancels_conditional_send_without_marking_poll_complete() {
+    use crate::staging::{Change, DestinationProvenance, Plan, Resolution, StageKind, StagedItem};
+    let s = crate::admin_app::tests::server_with("", |_| axum::Router::new()).await;
+    let now = chrono::Utc::now();
+    let staged_id = "st_inc_1".to_string();
+    let item = StagedItem {
+        id: staged_id.clone(),
+        run: "r1".into(),
+        task: "t1".into(),
+        person: "mo".into(),
+        tool: "gmail__send_message".into(),
+        app: "gmail".into(),
+        app_title: Some("Gmail".into()),
+        account: None,
+        kind: StageKind::NativeDraft { draft_id: None },
+        sentence: "Send mail".into(),
+        input: json!({ "to": "jaz@example.com" }),
+        shown: None,
+        provenance: vec![DestinationProvenance { destination: "jaz@example.com".into(), source: "planned".into() }],
+        created_at: now - chrono::Duration::minutes(5),
+        resolution: None,
+        grant_id: None,
+        hash: Some("h1".into()),
+        plan: Some(Plan {
+            at: now + chrono::Duration::minutes(10),
+            unless_reply: true,
+            thread: Some("thr_inc".into()),
+            work: None,
+            approved_by: Some("person:mo".into()),
+            hold: None,
+        }),
+        revision: 1,
+        condition: None,
+        condition_deadline: None,
+        reservation: None,
+        dispatch_attempt: None,
+        commands: Default::default(),
+    };
+    s.k.emit("kernel", crate::events::Ev::Staged(Change::Created(Box::new(item)))).await.unwrap();
+
+    let watch =
+        crate::config::Watch { tool: "list_messages".into(), items: "/messages".into(), id: "message_id".into(), input: Some(json!({})), poll_minutes: Some(5), observation: None };
+    let synthetic = json!({ "messages": [{ "message_id": "m_inc_1", "thread_id": "thr_inc", "from": "jaz@example.com", "subject": "Re: hi" }] });
+    s.k.apply_incomplete_positive_matches("mo", "gmail", "feed_gmail_inc", &watch, &synthetic, now).await;
+
+    let resolved = s.k.read(|st| st.staged.get(&staged_id).and_then(|i| i.resolution));
+    assert_eq!(resolved, Some(Resolution::Replied), "qualifying reply on incomplete page must cancel conditional plan");
+    assert!(s.k.read(|st| st.watch.window("mo", "gmail", "list_messages").is_none()), "incomplete page must not advance WatchedSeen");
+}

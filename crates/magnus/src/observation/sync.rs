@@ -34,6 +34,10 @@ pub struct FeedState {
     /// Unresolved gaps accumulated on this binding (preserved across cursor resets).
     pub active_gaps: Vec<String>,
     pub last_complete_at: Option<DateTime<Utc>>,
+    pub last_read_start: Option<DateTime<Utc>>,
+    pub last_read_finish: Option<DateTime<Utc>>,
+    pub latest_page_strict_ok: bool,
+    pub matching_high_water_seq: i64,
     pub last_round_id: Option<String>,
     pub total_changes_committed: u64,
     pub seen_revisions: BTreeSet<(String, String)>,
@@ -46,7 +50,7 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    pub fn apply(&mut self, p: &FeedAdvancedPayload, _at: DateTime<Utc>) {
+    pub fn apply(&mut self, p: &FeedAdvancedPayload, _at: DateTime<Utc>, seq: i64) {
         let entry = self.feeds.entry(p.binding_id.clone()).or_insert_with(|| FeedState {
             owner: p.owner.clone(),
             connector: p.connector.clone(),
@@ -58,6 +62,10 @@ impl Ledger {
             cursor_secret: None,
             active_gaps: Vec::new(),
             last_complete_at: None,
+            last_read_start: None,
+            last_read_finish: None,
+            latest_page_strict_ok: false,
+            matching_high_water_seq: 0,
             last_round_id: None,
             total_changes_committed: 0,
             seen_revisions: BTreeSet::new(),
@@ -65,6 +73,10 @@ impl Ledger {
         entry.connection_generation = p.connection_generation;
         entry.definition_revision = p.definition_revision.clone();
         entry.last_round_id = Some(p.round_id.clone());
+        entry.last_read_start = Some(p.observed_start);
+        entry.last_read_finish = Some(p.observed_finish);
+        entry.latest_page_strict_ok = p.complete && p.gaps.is_empty();
+        entry.matching_high_water_seq = entry.matching_high_water_seq.max(seq);
         // Preserve gaps across cursor resets; deduplicate gap labels.
         for g in &p.gaps {
             if !entry.active_gaps.contains(g) {
@@ -310,13 +322,64 @@ impl Kernel {
             page_ref = page.continuation_ref;
         }
 
+        let synthetic = if w.items == "/threads" { json!({ "threads": collected_items }) } else { json!({ "messages": collected_items }) };
         if saw_complete {
-            // Bridge normalized inbound changes to existing positive-reply wakeups without running a legacy poll.
-            let synthetic = if w.items == "/threads" { json!({ "threads": collected_items }) } else { json!({ "messages": collected_items }) };
+            // Complete round: bridge normalized inbound changes through full durable delivery and mark answered.
             if self.note_watched(person, app, &w.tool, &c.watch, &synthetic).await {
                 self.answered_polls.note(person, app, &w.tool, now);
             }
+        } else if !collected_items.is_empty() {
+            // Incomplete round or page gap (Revision 2 §1.2): apply positive matches
+            // immediately so qualifying replies cancel conditional sends and persist
+            // durable links without advancing `answered_polls` or seen watermarks.
+            self.apply_incomplete_positive_matches(person, app, &binding_id, w, &synthetic, now).await;
         }
         Ok(())
+    }
+
+    /// Apply positive open-work and conditional-plan matches from an incomplete
+    /// observation round without advancing complete-poll watermarks (Revision 2 §1.2).
+    pub(crate) async fn apply_incomplete_positive_matches(self: &Arc<Self>, person: &str, app: &str, binding_id: &str, w: &Watch, data: &Value, now: DateTime<Utc>) {
+        let Some(mut ids) = crate::watch_reads::ids(data, &w.items, &w.id) else { return };
+        ids.sort();
+        ids.dedup();
+        if ids.is_empty() {
+            return;
+        }
+        let fresh: Vec<&String> = ids.iter().collect();
+        let news = crate::open_work::news(w, data, &fresh);
+        let before = self.read(|s| s.watch.last_polled(person, app, &w.tool)).or(Some(now));
+        let replies = match Box::pin(self.open_work_replies(person, app, &news, before)).await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("incomplete observation match for {person}/{app} failed: {e:#}");
+                return;
+            }
+        };
+        let stopped = match Box::pin(self.plans_replied(person, app, &news, &replies, before)).await {
+            Ok(s) => s,
+            Err(e) => {
+                tracing::warn!("incomplete observation plan cancel for {person}/{app} failed: {e:#}");
+                Vec::new()
+            }
+        };
+        let mut combined = replies;
+        for (work, src) in stopped {
+            let open = self.read(|s| s.open_work.get(&work).is_some_and(|i| i.status.open() && !i.woken.contains(&crate::open_work::Why::Replied)));
+            if open && !combined.iter().any(|(w_id, s_id)| w_id == &work && s_id == &src) {
+                combined.push((work, src));
+            }
+        }
+        if combined.is_empty() {
+            return;
+        }
+        if let Some(mut batch) = crate::attention::ingest::build_watch_batch(person, app, &w.tool, &combined, &[], &fresh) {
+            if let crate::attention::Change::DeliveryBatch { binding_id: ref mut bid, .. } = batch {
+                *bid = binding_id.to_string();
+            }
+            if let Err(e) = self.emit("kernel", Ev::Attention(batch)).await {
+                tracing::warn!("incomplete observation durable batch failed for {person}/{app}: {e:#}");
+            }
+        }
     }
 }

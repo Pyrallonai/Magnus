@@ -148,7 +148,7 @@ impl crate::kernel::Kernel {
         for (person, immediate, check_cadence) in actions {
             if let Some((reason, ended, open)) = immediate {
                 self.start_review(&person, reason, ended, open).await;
-            } else if check_cadence && !self.state_unchanged(&person, now) {
+            } else if check_cadence && self.initiative_eligible(&person, now) && !self.state_unchanged(&person, now) {
                 self.start_review(&person, "cadence".into(), None, None).await;
             }
         }
@@ -368,6 +368,7 @@ impl crate::kernel::Kernel {
                 }
             }
             // Persist durable many-to-many delivery batch before advancing seen cursor.
+            // Every matched reply and ambient item survives subsequent empty pages in `s.attention`.
             let rest: Vec<&(String, Value)> = news.iter().filter(|(id, _)| !replies.iter().any(|(_, r)| r == id)).collect();
             if let Some(batch) = crate::attention::ingest::build_watch_batch(person, app, remote, &replies, &rest, &fresh) {
                 if let Err(e) = self.emit("kernel", crate::events::Ev::Attention(batch)).await {
@@ -375,34 +376,15 @@ impl crate::kernel::Kernel {
                     continue;
                 }
             }
-            // Each matched work target gets an owed wake; held replies stay out of the seen window.
-            let mut held = std::collections::BTreeSet::new();
-            let mut attempted_work = std::collections::BTreeSet::new();
-            for (item, reply) in &replies {
-                if !attempted_work.insert(item.clone()) {
-                    continue;
-                }
-                let why = crate::open_work::Why::Replied;
-                if !self.start_review(person, crate::open_work::reason(item, why), None, Some((item.clone(), why))).await {
-                    held.insert(reply.clone());
-                }
-            }
-            // All fresh unmatched items are admitted neutrally (no semantic triage or keyword suppression).
-            if !rest.is_empty() && !self.review_wake_items(person, app, rest.len(), false).await {
-                held.extend(rest.iter().map(|(id, _)| id.clone()));
-            }
-            // Nothing got through: the window stays, and the next read tries again.
-            if fresh.iter().all(|id| held.contains(*id)) {
-                continue;
-            }
-            // What is held is left out of the window, so it is new again next time.
-            let ids = ids.into_iter().filter(|id| !held.contains(id)).collect();
+            // Advance seen cursor ONLY after durable delivery links are committed.
             let _ = self
                 .emit(
                     &format!("person:{person}"),
                     crate::events::Ev::WatchedSeen(crate::events::WatchedSeenPayload { person: person.into(), app: app.into(), tool: remote.into(), ids, full: true }),
                 )
                 .await;
+            // Immediately drain eligible durable links via the ordered DueIndex (RegisteredReply before AmbientBatch).
+            self.drain_pending_deliveries(Utc::now()).await;
         }
         matched
     }
@@ -410,6 +392,20 @@ impl crate::kernel::Kernel {
     /// Start the review run itself, enforcing per-class rolling capacity limits
     /// and protected owed reserves (`wake_budget::refused_for_class`).
     async fn start_review(self: &Arc<Self>, person: &str, reason: String, ended: Option<Ended>, open: Option<(String, crate::open_work::Why)>) -> bool {
+        self.start_review_with_delivery(person, reason, ended, open, None, None).await
+    }
+
+    /// Start a background review or work turn with optional durable delivery
+    /// source references and an atomic `DeliveryLease` claim.
+    pub(crate) async fn start_review_with_delivery(
+        self: &Arc<Self>,
+        person: &str,
+        reason: String,
+        ended: Option<Ended>,
+        open: Option<(String, crate::open_work::Why)>,
+        delivery_refs: Option<String>,
+        claim: Option<crate::attention::DeliveryClaim>,
+    ) -> bool {
         let class = if open.is_some() || ended.is_some() { crate::wake_budget::WakeClass::Owed } else { crate::wake_budget::classify_reason(&reason) };
         if let Some(why) = self.read(|s| crate::wake_budget::refused_for_class(s, person, class, &self.cfg.proactive.capacity, Utc::now())) {
             tracing::debug!("no review for {person} ({reason}, {class:?}): {why}");
@@ -418,7 +414,7 @@ impl crate::kernel::Kernel {
         // Work that came from a conversation carries on there (open_work/turn.rs).
         if let Some((id, why)) = &open {
             if let Some(thread) = self.read(|s| crate::open_work::turn_thread(s, person, id)) {
-                return Box::pin(self.start_work_turn(person, id, *why, thread)).await;
+                return Box::pin(self.start_work_turn_with_delivery(person, id, *why, thread, delivery_refs.as_deref(), claim)).await;
             }
         }
         if open.as_ref().is_some_and(|(id, _)| self.read(|s| s.reviewing(person) || !s.open_work.get(id).is_some_and(|i| i.status.open()))) {
@@ -431,7 +427,8 @@ impl crate::kernel::Kernel {
         };
         let item_label = open.as_ref().and_then(|(id, _)| self.read(|s| s.open_work.get(id).map(|i| i.label)));
         let context = self.review_context(person, ended.as_ref()).await;
-        let text = format!("Observed update ({reason}).\n\n{woke}{context}");
+        let refs = delivery_refs.unwrap_or_default();
+        let text = format!("Observed update ({reason}).\n\n{refs}{woke}{context}");
         // The outcome can quote what the task read: the review starts with
         // the ended run's taint, never clean (#390).
         let label = match (ended.map(|e| e.label), item_label) {
@@ -445,11 +442,14 @@ impl crate::kernel::Kernel {
                 return false;
             }
         };
-        // Counted against the wake budget in the same write as the review.
+        // Counted against the wake budget and leased in the same atomic write.
         let (task, run) = (ready.task.clone(), ready.run.clone());
         ready.after("kernel", Ev::ReviewWoken { run: run.clone(), task, person: person.into(), reason });
         if let Some((id, why)) = open {
-            ready.after("kernel", Ev::OpenWork(crate::open_work::Change::Woken { id, run, why }));
+            ready.after("kernel", Ev::OpenWork(crate::open_work::Change::Woken { id, run: run.clone(), why }));
+        }
+        if let Some(c) = claim {
+            ready.after("kernel", c.into_lease_event(Some(run)));
         }
         if let Err(e) = self.go(ready).await {
             tracing::warn!("review wake for {person}: {e:#}");
@@ -459,10 +459,11 @@ impl crate::kernel::Kernel {
     }
 
     /// The review's context: the ended task that woke it, if any, then
-    /// unfinished work, schedules, approvals, disagreements and
-    /// commitments (#237, #383).
+    /// unfinished work, schedules, approvals and open commitments (#237, #383).
+    /// Automatic replay of historical disagreements and prior notices is omitted
+    /// (Revision 2 §1).
     async fn review_context(&self, person: &str, ended: Option<&Ended>) -> String {
-        let (tasks, schedules, approvals, disagreements, commitment_meta) = self.read(|s| {
+        let (tasks, schedules, approvals, commitment_meta) = self.read(|s| {
             let tasks = s
                 .tasks
                 .values()
@@ -488,13 +489,6 @@ impl crate::kernel::Kernel {
                 .collect::<Vec<_>>();
             let approvals =
                 s.inbox.items().values().filter(|i| i.person == person && i.kind == "approval" && i.resolution.is_none()).map(|i| i.summary.clone()).collect::<Vec<_>>();
-            let disagreements = s
-                .thread_extras
-                .disagreements()
-                .values()
-                .filter(|d| d.person == person && d.outcome.is_none())
-                .map(|d| format!("{} -> {}", d.position.chars().take(120).collect::<String>(), d.decision))
-                .collect::<Vec<_>>();
             let commitment_meta = s
                 .arrangements
                 .commitments()
@@ -506,7 +500,7 @@ impl crate::kernel::Kernel {
                     (c.id.clone(), c.seq, c.by.clone(), overdue)
                 })
                 .collect::<Vec<_>>();
-            (tasks, schedules, approvals, disagreements, commitment_meta)
+            (tasks, schedules, approvals, commitment_meta)
         });
         let c_seqs: Vec<i64> = commitment_meta.iter().map(|(_, seq, ..)| *seq).collect();
         let c_content = if c_seqs.is_empty() { std::collections::HashMap::new() } else { self.recall.content(person, &c_seqs).await.unwrap_or_default() };
@@ -523,7 +517,6 @@ impl crate::kernel::Kernel {
                 format!("{id}{detail} (by {}){}", by.as_deref().unwrap_or("no date"), if overdue { ", OVERDUE" } else { "" })
             })
             .collect();
-        let told = self.read(|s| crate::review_news::told_lines(s, person, Utc::now()));
         let mut open = vec![];
         if let Ok(words) = self.words(tasks).await {
             open = self.read(|s| {
@@ -545,13 +538,11 @@ impl crate::kernel::Kernel {
         // and the review cannot judge the failure without it (#383).
         let woke = ended.map(|e| format!("The task that woke this review:\n- {}: {}\n\n", e.task, e.outcome.chars().take(500).collect::<String>())).unwrap_or_default();
         format!(
-            "{woke}{}{}{}{}{}{}",
+            "{woke}{}{}{}{}",
             section("Unfinished work", open),
             section("Schedules", schedules),
             section("Approvals waiting", approvals),
-            section("Open disagreements", disagreements),
-            section("Open commitments", commitments),
-            section("Already told them", told)
+            section("Open commitments", commitments)
         )
         .chars()
         .take(6000)
