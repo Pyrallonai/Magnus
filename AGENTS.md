@@ -43,6 +43,12 @@ When you must ask, ask once with your recommendation, and keep working on what d
 - Styles live in one sheet per area, and a property is set for a selector in one place (`docs/ui-styles.md`, checked by `desktop/tests/stylesheet-check.mjs`).
 - An event kind is never edited or deleted. A retired kind keeps a reader that translates it to the current form.
 - Replaced means removed. A change that replaces something deletes the old one in the same commit: its code, routes, tools, styles, tests, file and module names, and the words users see. The old one is never kept beside the new one, updated in place under its old name, or merged into it. The only thing that stays is an event kind's reader (rule above). A retired name goes in `ci/retired.txt`, and `ci/ratchet.sh retired` holds its count at `ci/retired-baseline` until it reaches zero: a push that adds one fails.
+- Nothing is done until it is wired in production and verified end-to-end. Before claiming a spec, fix, or feature complete:
+  - Every new event variant, enum branch, and helper must have at least one non-test production caller (except explicitly retired historical replay variants). Do not make internal helpers `pub` just to silence dead-code warnings when only unit tests call them.
+  - Never bridge onto a legacy path a spec replaces; replace or delete the legacy path in the same change.
+  - Any state required to survive a restart must be persisted in the event log or durable store, never only in an in-memory map or mutex.
+  - Green `fast` CI (`--lib --bins`) does not prove integration specs are complete: run the matching `magnus-scratch` / acceptance suites on Strix Beta, or explicitly report the blocked prerequisite.
+  - Run a read-only adversarial audit (checking non-test callers, restart durability, legacy leaks, and every spec clause) and include a **Production-Wiring Proof Table** (Clause → Non-test caller `file:line` → Persistence/restart → Exact tests run) before declaring work complete.
 
 The reasons for each rule are in the Magnus Code Standard.
 

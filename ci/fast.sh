@@ -74,6 +74,7 @@ check cargo fetch --locked
 check sh ci/production-guard-check.sh
 check sh ci/strix-gc-check.sh
 check sh ci/ratchet-check.sh
+check sh ci/wiring-check-test.sh
 check sh ci/release-gate-check.sh
 check sh ci/release-queue-check.sh
 check sh ci/toolchain-check.sh
@@ -97,6 +98,8 @@ done
 check sh ci/ratchet.sh size
 check sh ci/ratchet.sh retired
 check sh ci/ratchet.sh tokens
+check sh ci/wiring-check.sh
+check sh ci/ratchet.sh dead-code
 check sh ci/ratchet.sh clippy
 check cargo test --locked --workspace --lib --bins
 if [ "$part" = all ]; then

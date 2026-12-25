@@ -55,6 +55,48 @@ clippy() {
   [ "$count" -le "$base" ] || { echo "clippy warnings rose above the baseline" >&2; exit 1; }
 }
 
+# dead_code BASELINE [CARGO ARGS...]: non-test dead_code warnings on --lib --bins
+# against its baseline. Unlike clippy (--all-targets), compiling without test
+# targets catches pub(crate)/private items called only from #[cfg(test)].
+dead_code() {
+  baseline=$1
+  shift
+  out=$TMPDIR_RATCHET/dead-code.json
+  err=$TMPDIR_RATCHET/dead-code.err
+  status=0
+  cargo check --locked "$@" --lib --bins --message-format=json > "$out" 2> "$err" || status=$?
+  if ! jq -e -s 'any(.[]; .reason == "build-finished" and .success == true)' "$out" > /dev/null 2>&1; then
+    jq -r 'select(.reason == "compiler-message" and .message.level == "error") | .message.rendered' "$out" 2>/dev/null | head -40 || true
+    tail -n 40 "$err" >&2 || true
+    echo "dead-code check did not finish a successful build (exit $status), or its output is not cargo's JSON" >&2
+    exit 1
+  fi
+  [ "$status" -eq 0 ] || { tail -n 40 "$err" >&2 || true; echo "cargo check exited $status" >&2; exit 1; }
+  errors=$(jq -r 'select(.reason == "compiler-message" and .message.level == "error") | .message.rendered' "$out" | wc -l)
+  if [ "$errors" -gt 0 ]; then
+    jq -r 'select(.reason == "compiler-message" and .message.level == "error") | .message.rendered' "$out" | head -40
+    echo "cargo check reports errors" >&2
+    exit 1
+  fi
+  list=$TMPDIR_RATCHET/dead-code.list
+  jq -r 'select(.reason == "compiler-message" and .message.level == "warning" and .message.code.code == "dead_code")
+    | if (.message.spans | length) > 0
+      then "\(.message.spans[0].file_name):\(.message.spans[0].line_start) \(.message.message)"
+      else "nowhere: \(.message.message)" end' "$out" | sort -u > "$list"
+  count=$(wc -l < "$list" | tr -d ' ')
+  if [ ! -f "$baseline" ]; then
+    echo "no baseline ($baseline): dead_code warnings = $count" >&2
+    exit 1
+  fi
+  base=$(cat "$baseline")
+  echo "non-test dead_code warnings: $count (baseline $base, $baseline)"
+  if [ "$count" -gt "$base" ]; then
+    cat "$list" >&2
+    echo "non-test dead_code warnings rose above the baseline" >&2
+    exit 1
+  fi
+}
+
 # Each retired concept's count against its baseline. The record of why
 # (decisions/, docs/, DECISIONS.md, PROGRESS.md), the invariant tests (the
 # owner's) and these lists are not counted. A term's exempt paths are the
@@ -65,7 +107,7 @@ retired() {
   list=$TMPDIR_RATCHET/retired.list
   : > "$out"
   { git ls-files; git ls-files --others --exclude-standard; } | sort -u \
-    | grep -Ev '^(decisions/|docs/|DECISIONS\.md$|PROGRESS\.md$|ci/retired|tests/invariants/)' \
+    | grep -Ev '^(decisions/|docs/|DECISIONS\.md$|PROGRESS\.md$|ci/retired|ci/wiring-allowlist\.txt$|tests/invariants/)' \
     | while IFS= read -r f; do [ -f "$f" ] && printf '%s\n' "$f"; done > "$files"
   # Fields are split on " | " (a pattern's own | has no spaces round it) and
   # passed on split by the unit separator, which no field holds.
@@ -161,6 +203,9 @@ clippy)
 clippy-desktop)
   clippy ci/clippy-baseline-desktop --manifest-path desktop/src-tauri/Cargo.toml
   ;;
+dead-code)
+  dead_code ci/dead-code-baseline --workspace
+  ;;
 retired)
   retired
   ;;
@@ -168,7 +213,7 @@ tokens)
   tokens
   ;;
 *)
-  echo "usage: ci/ratchet.sh size|clippy|clippy-desktop|retired|tokens" >&2
+  echo "usage: ci/ratchet.sh size|clippy|clippy-desktop|dead-code|retired|tokens" >&2
   exit 2
   ;;
 esac

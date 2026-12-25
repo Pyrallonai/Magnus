@@ -1,0 +1,57 @@
+# Explicit allowlist for event variants with zero non-test production emitters
+# and `pub Kernel` methods with zero non-test production callers.
+# Checked by ci/wiring-check.sh in ci/fast.sh.
+#
+# Format: <kind> <symbol> # <reason>
+# Kinds:
+#   event   <Enum>::<Variant>
+#   kernel  Kernel::<method>
+#
+# Strict ratchet:
+# - Adding a new unwired event variant or `pub Kernel` method fails CI.
+# - Once a listed symbol gains a production caller/emitter, remove it here in
+#   the same commit (CI fails if a listed symbol is now wired).
+
+# Retired historical event kinds (kept for log replay per AGENTS.md)
+event Ev::BundleRemoved # retired
+event Ev::ConsoleSettings # retired
+event Ev::ContextReset # retired
+event Ev::Contract # retired
+event Ev::ContractFrozen # retired
+event Ev::DataAccessSet # retired
+event Ev::DraftScoped # retired
+event Ev::Escalated # retired
+event Ev::MemoryForgotten # retired
+event Ev::MemorySuperseded # retired
+event Ev::PrefetchRecorded # retired
+event Ev::QueryGateRecorded # retired
+event Ev::TeamMission # retired
+event Ev::ToolChanged # retired
+event Ev::ToolPinned # retired
+event Ev::VerifierReply # retired
+event Ev::WorkStarted # retired
+event computer::Change::DestinationGranted # retired
+event envelope::Change::GrantAdded # retired
+event shared::Change::Approvers # retired
+event shared::Change::Fact # retired
+event shared::Change::FactRemoved # retired
+event shared::Change::Held # retired
+event shared::Change::Note # retired
+event shared::Change::Routine # retired
+event shared::Change::RoutineFailed # retired
+event shared::Change::RoutineRan # retired
+event shared::Change::RoutineRemoved # retired
+event shared::Change::RoutineSkipped # retired
+event shared::Change::RoutineStopped # retired
+event shared::Change::TeamAdmin # retired
+event shared::Change::TeamAdminsSeeded # retired
+
+# Known open production-wiring gaps (to be removed as each gap is closed)
+event attention::Change::WaitChanged # gap: open_work emitter pending
+kernel Kernel::reconcile_pending_connection # gap: startup/sweep caller pending
+kernel Kernel::switch_default_account # gap: default-slot route caller pending
+
+# Existing library helpers called by external integration suites (tests/)
+kernel Kernel::active_owners # test-api
+kernel Kernel::add_computer_destination_pack # test-api
+kernel Kernel::resolve_staged # test-api

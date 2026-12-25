@@ -47,6 +47,22 @@ many=$(i=0; while [ "$i" -le "$desktop_base" ]; do printf '%s\n' "$spanless" | s
 run_desktop fail "spanless warnings over the baseline" "$finished
 $many"
 
+run_dead() {
+  want=$1 name=$2 body=$3
+  printf '#!/bin/sh\n%s\n' "$body" > "$fake/cargo"
+  chmod +x "$fake/cargo"
+  if PATH="$fake:$PATH" sh "$root/ci/ratchet.sh" dead-code > "$fake/out" 2>&1; then got=pass; else got=fail; fi
+  if [ "$got" != "$want" ]; then echo "FAIL: dead-code $name: want $want, got $got" >&2; cat "$fake/out" >&2; fail=1; fi
+}
+dead_warn='echo "{\"reason\":\"compiler-message\",\"message\":{\"level\":\"warning\",\"message\":\"function orphan is never used\",\"code\":{\"code\":\"dead_code\"},\"spans\":[{\"file_name\":\"src/a.rs\",\"line_start\":%s}]}}"'
+dead_base=$(cat "$root/ci/dead-code-baseline")
+run_dead fail "no output" 'exit 0'
+run_dead fail "build not finished" 'echo "{\"reason\":\"build-finished\",\"success\":false}"'
+run_dead pass "a clean build" "$finished"
+many_dead=$(i=0; while [ "$i" -le "$dead_base" ]; do printf '%s\n' "$dead_warn" | sed "s/%s/$i/"; i=$((i + 1)); done)
+run_dead fail "dead_code warnings over the baseline" "$finished
+$many_dead"
+
 # size: FILES is "path:lines ...", OVERSIZE the baseline's lines.
 size() {
   want=$1 name=$2 files=$3 oversize=$4
