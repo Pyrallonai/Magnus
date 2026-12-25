@@ -36,7 +36,7 @@ cannot = "Permanently delete emails or Drive files, change sharing permissions o
 letters = "Go"
 tint = "#1A73E8"
 kind = "brokered"
-endpoint = "sha256:e898f7b231a73e4f7ecb81b8a6d94b3f10ca006678a31c4725dbf27c96c634ab"
+endpoint = "sha256:5b1a245a8f9aa830aba355e3166e6904fb8372da2c25c884048fd4257a0133cf"
 hosts = [
   "gmail.googleapis.com",
   "people.googleapis.com",
