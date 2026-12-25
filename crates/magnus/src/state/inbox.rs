@@ -392,7 +392,6 @@ impl Inbox {
             ("review_runs", format!("{:?}", self.review_runs)),
             ("wake_marks", format!("{:?}", self.wake_marks)),
             ("wakes", format!("{:?}", self.wakes)),
-            ("classified_wakes", format!("{:?}", self.classified_wakes)),
             ("arrival_reviews", format!("{:?}", self.arrival_reviews)),
         ]
     }
