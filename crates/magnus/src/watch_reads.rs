@@ -116,6 +116,11 @@ impl crate::kernel::Kernel {
     /// diff, which keeps ids, so nothing the app returns reaches a model
     /// here; a review it wakes reads the items itself, through the boundary.
     pub(crate) async fn poll_read(self: &Arc<Self>, person: &str, app: &str, w: &Watch, now: DateTime<Utc>) -> Result<(), String> {
+        // When a native observation descriptor owns this feed on a brokered connector,
+        // run kernel observation sync exclusively and never dispatch a second legacy poll.
+        if w.observation.is_some() && self.connector(app).is_some_and(|c| c.transport == crate::transport::BROKERED) {
+            return self.poll_native_watch(person, app, w, now).await;
+        }
         use crate::authorised_read::Refused;
         let c = self.connector(app).ok_or("the app is no longer offered")?;
         let p = self.person(person).ok_or("no such person")?;
@@ -146,6 +151,7 @@ impl crate::kernel::Kernel {
 /// placeholders all read.
 pub fn fault(app: &str, watches: &[Watch], class_of: impl Fn(&str) -> Option<String>) -> Option<String> {
     let mut tools = std::collections::HashSet::new();
+    let mut source_ids = std::collections::HashSet::new();
     for w in watches {
         let bad = |why: &str| Some(format!("{app}: the watch of {}: {why}", w.tool));
         if !tools.insert(w.tool.as_str()) {
@@ -174,6 +180,33 @@ pub fn fault(app: &str, watches: &[Watch], class_of: impl Fn(&str) -> Option<Str
             }
             Some(_) => return bad("its arguments are an object"),
         }
+        if let Some(obs) = &w.observation {
+            if obs.source_id.trim().is_empty() {
+                return bad("observation source_id is empty");
+            }
+            if !source_ids.insert(obs.source_id.as_str()) {
+                return bad(&format!("duplicate observation source_id {:?}", obs.source_id));
+            }
+            if obs.protocol_version != magnus_brokered_kit::observe::PROTOCOL_V1 {
+                return bad(&format!("unknown observation protocol_version {:?}", obs.protocol_version));
+            }
+            if !matches!(obs.adapter_kind.as_str(), magnus_brokered_kit::observe::ADAPTER_GMAIL_HISTORY_V1 | magnus_brokered_kit::observe::ADAPTER_GRAPH_MESSAGES_DELTA_V1) {
+                return bad(&format!("unknown observation adapter_kind {:?}", obs.adapter_kind));
+            }
+            if !matches!(obs.pagination.as_str(), "history_replay" | "odata_delta") {
+                return bad(&format!("unknown observation pagination {:?}", obs.pagination));
+            }
+            for (field, val) in [
+                ("identity_field", obs.identity_field.as_str()),
+                ("revision_field", obs.revision_field.as_str()),
+                ("direction_field", obs.direction_field.as_str()),
+                ("receipt_time_field", obs.receipt_time_field.as_str()),
+            ] {
+                if val.trim().is_empty() {
+                    return bad(&format!("observation {field} is empty"));
+                }
+            }
+        }
     }
     None
 }
@@ -197,7 +230,7 @@ mod tests {
     }
 
     fn w(tool: &str, items: &str, id: &str, input: Option<Value>) -> Watch {
-        Watch { tool: tool.into(), items: items.into(), id: id.into(), poll_minutes: Some(5), input }
+        Watch { tool: tool.into(), items: items.into(), id: id.into(), poll_minutes: Some(5), input, observation: None }
     }
 
     #[test]

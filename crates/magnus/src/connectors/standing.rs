@@ -37,10 +37,16 @@ impl Kernel {
     }
 
     /// The account `owner` acts through on `app` when no call names one:
-    /// the primary, or else the only account there is. None when there is
-    /// none, or several and no primary.
+    /// an explicitly selected default slot if active, else the primary, or
+    /// else the only account there is. None when there is none, or several
+    /// and no primary/selected default.
     pub(crate) fn default_account(&self, app: &str, owner: &str) -> Option<AccountRef> {
         let all = self.accounts_of(app, owner);
+        if let Some(selected) = self.read(|s| s.connections.default_slot(owner, app).map(str::to_string)) {
+            if let Some(found) = all.iter().find(|a| a.slot_name() == selected) {
+                return Some(found.clone());
+            }
+        }
         match all.as_slice() {
             [only] => Some(only.clone()),
             [first, ..] if first.slot.is_none() => Some(first.clone()),
@@ -110,6 +116,13 @@ impl Kernel {
             }
         };
         let Ok(g) = granted(&v) else { return Ok(None) };
+        // Reject silent principal substitution on refresh: a changed subject requires fresh scope approval.
+        if g.identity.inherited_ok && t.subject_inherited_ok && t.subject_ref.as_deref() != Some(g.identity.subject_ref.as_str()) {
+            let _ = store.write_back(&self.vault, name, generation, lapse)?;
+            return Ok(None);
+        }
+        let rotated_cred = super::generation::new_credential_version();
+        let conn_gen = t.connection_generation;
         t.access_token = g.access;
         if let Some(r) = g.refresh {
             t.refresh_token = Some(r);
@@ -119,15 +132,21 @@ impl Kernel {
         }
         t.lifetime = g.expires.or(t.lifetime).or(Some(DEFAULT_LIFETIME_SECONDS));
         t.expires_at = t.lifetime.map(|s| now.saturating_add(s));
+        t.credential_version = Some(rotated_cred.clone());
         let made = serde_json::to_string(&t)?;
         let onto = |stored: &str| -> Result<String> {
             let mut kept: Tokens = serde_json::from_str(stored).context("stored sign-in")?;
-            (kept.access_token, kept.refresh_token, kept.account, kept.lifetime, kept.expires_at) =
-                (t.access_token.clone(), t.refresh_token.clone(), t.account.clone(), t.lifetime, t.expires_at);
+            (kept.access_token, kept.refresh_token, kept.account, kept.lifetime, kept.expires_at, kept.credential_version) =
+                (t.access_token.clone(), t.refresh_token.clone(), t.account.clone(), t.lifetime, t.expires_at, t.credential_version.clone());
             Ok(serde_json::to_string(&kept)?)
         };
         match store.write_back(&self.vault, name, generation, onto)? {
-            Ok(()) => Ok(Some(Secret::new(t.access_token))),
+            Ok(()) => {
+                if let Some(cg) = conn_gen {
+                    let _ = self.rotate_credential_version(&c.name, account, cg, &rotated_cred, Some(&g.identity), "kernel").await;
+                }
+                Ok(Some(Secret::new(t.access_token)))
+            }
             Err(Superseded::Replaced) => {
                 Ok(store.get(&self.vault, name)?.and_then(|raw| serde_json::from_str::<Tokens>(raw.expose()).ok()).filter(|t| !t.lapsed).map(|t| Secret::new(t.access_token)))
             }
@@ -261,6 +280,8 @@ impl Kernel {
 
     /// End one account's sign-in to an app: a person's, a project's, or
     /// one named slot of theirs. Every other account stays as it is.
+    /// Commits a `Disconnected` tombstone before credential cleanup so active
+    /// verification and dispatch eligibility end immediately.
     pub(crate) async fn disconnect(&self, app: &str, account: &AccountRef, actor: &str) -> Result<Option<(bool, String)>> {
         let name = account.name(app);
         let store = &self.connecting.store;
@@ -268,6 +289,8 @@ impl Kernel {
             return Ok(None);
         }
         let owner = account.owner.key();
+        // Commit tombstone before any credential cleanup or revocation.
+        self.commit_disconnect_tombstone(app, account, actor).await?;
         // The app's push subscriptions are made through the account it acts
         // through by default (`push_subs`): only that one's end ends them.
         if self.default_account(app, &owner).as_ref() == Some(account) {
@@ -300,6 +323,7 @@ impl Kernel {
             return Ok(false);
         }
         let owner = account.owner.key();
+        self.commit_disconnect_tombstone(app, account, actor).await?;
         if self.default_account(app, &owner).as_ref() == Some(account) {
             self.unsubscribe_push(app, account).await;
         }

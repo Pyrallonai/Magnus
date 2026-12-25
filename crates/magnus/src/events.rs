@@ -4,10 +4,11 @@
 mod memory;
 mod meta;
 mod mission;
+mod observation;
 mod onboarding;
 mod payloads;
 mod security;
-pub use {memory::*, meta::*, mission::*, onboarding::*, payloads::*, security::*};
+pub use {memory::*, meta::*, mission::*, observation::*, onboarding::*, payloads::*, security::*};
 
 use crate::tools::Label;
 use serde::{Deserialize, Serialize};
@@ -761,6 +762,10 @@ pub enum Ev {
     ReasoningChosen(ReasoningChosenPayload),
     /// Compiled workflow save/delete/schedule binding and execution checkpoints.
     Workflow(crate::workflow::Change),
+    /// Connection generation, credential rotation, default-selector revision and disconnect tombstone.
+    ConnectionChanged(ConnectionChangedPayload),
+    /// Kernel-owned observation feed advance with scoped cursor and gaps.
+    FeedAdvanced(FeedAdvancedPayload),
 }
 
 #[path = "events_content.rs"]

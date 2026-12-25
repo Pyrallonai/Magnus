@@ -5,7 +5,7 @@ mod load;
 mod model;
 mod sections;
 
-pub use connector::{Connector, ToolClass, Watch};
+pub use connector::{Connector, ObservationDescriptor, ToolClass, Watch};
 pub use model::{Model, ModelRef, ModelTier};
 pub use sections::*;
 

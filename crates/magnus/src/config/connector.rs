@@ -110,6 +110,35 @@ pub struct Connector {
     pub watch: Vec<Watch>,
 }
 
+/// Typed observation descriptor attached to a `[[watch]]` entry for native
+/// kernel-owned synchronization (Revision 2 §2.0). Legacy watches without
+/// `observation` remain bounded discovery feeds with no negative proof.
+#[derive(Deserialize, serde::Serialize, Clone, Debug, PartialEq)]
+pub struct ObservationDescriptor {
+    /// Stable source identifier, unique within the connector (e.g. `"gmail_inbox"`).
+    pub source_id: String,
+    /// Observation wire protocol version (currently `"v1"`).
+    pub protocol_version: String,
+    /// Native adapter kind (`"gmail_history_v1"` or `"graph_messages_delta_v1"`).
+    pub adapter_kind: String,
+    /// Canonical resource selector (folder, label set, mailbox scope); excludes pagination tokens.
+    #[serde(default)]
+    pub resource_selector: serde_json::Value,
+    /// Field carrying stable item identity.
+    pub identity_field: String,
+    /// Field carrying item revision / change key / history ID.
+    pub revision_field: String,
+    /// Field carrying message direction (`inbound` / `outbound` / `draft`).
+    pub direction_field: String,
+    /// Field carrying authoritative provider receipt timestamp.
+    pub receipt_time_field: String,
+    /// Pagination contract (`"history_replay"` or `"odata_delta"`).
+    pub pagination: String,
+    /// Evidence predicates advertised by this descriptor (intersected with kernel capability matrix).
+    #[serde(default)]
+    pub supported_predicates: Vec<String>,
+}
+
 /// One watched read of an app (#369): `tool` names the remote tool,
 /// `items` points at its answer's array, `id` names each item's
 /// stable id. Items without an id are skipped, never waked on.
@@ -125,6 +154,10 @@ pub struct Watch {
     /// A poll's arguments; `{now}`, `{now-1d}` read as times (`watch_reads`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input: Option<serde_json::Value>,
+    /// Optional native observation descriptor; when present, kernel sync takes ownership
+    /// and skips dispatching a second legacy poll for this feed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation: Option<ObservationDescriptor>,
 }
 
 fn pkce_on() -> bool {

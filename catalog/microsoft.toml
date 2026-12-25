@@ -136,6 +136,18 @@ id = "message_id"
 poll_minutes = 5
 input = { folder = "inbox", max_results = 25 }
 
+[watch.observation]
+source_id = "outlook_inbox"
+protocol_version = "v1"
+adapter_kind = "graph_messages_delta_v1"
+resource_selector = { folder = "inbox" }
+identity_field = "object_id"
+revision_field = "revision"
+direction_field = "direction"
+receipt_time_field = "received_at"
+pagination = "odata_delta"
+supported_predicates = ["discovery", "positive_reply"]
+
 [[watch]]
 tool = "calendar_list_events"
 items = "/events"

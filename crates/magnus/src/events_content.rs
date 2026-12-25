@@ -58,6 +58,8 @@ pub const CONTENT: &[(&str, &[&str])] = &[
     ("safety_blocked", &["reason"]),
     ("workflow", &["title", "spec", "inputs", "output", "error"]),
     ("web_push", &["endpoint", "p256dh", "auth", "label"]),
+    ("connection_changed", &["provider_subject", "account_label"]),
+    ("feed_advanced", &["cursor_secret", "changes"]),
 ];
 
 /// The content fields of one kind of event (a lane stored under its lane's kind, a mission's); none for most.

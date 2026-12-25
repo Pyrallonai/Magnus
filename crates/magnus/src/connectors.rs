@@ -18,6 +18,7 @@ use std::time::Duration;
 mod admin;
 pub mod client_metadata;
 pub(crate) mod discovery;
+pub(crate) mod generation;
 mod gone;
 mod personal_mcp;
 pub(crate) mod relay;

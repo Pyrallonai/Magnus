@@ -112,6 +112,8 @@ impl State {
             org,
             thread_extras,
             apps,
+            connections,
+            observation,
             arrangements,
             library,
             inbox,
@@ -139,7 +141,7 @@ impl State {
             // again (2026-11-11-an-erased-persons-id-is-not-given-again.md).
             last_seq: _,
         } = self;
-        let parts: [&mut dyn Forget; 39] = [
+        let parts: [&mut dyn Forget; 41] = [
             computers,
             payments,
             rules,
@@ -168,6 +170,8 @@ impl State {
             org,
             thread_extras,
             apps,
+            connections,
+            observation,
             arrangements,
             library,
             inbox,

@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 pub mod apps;
 pub mod arrangements;
+pub mod connections;
 pub mod erasure;
 pub mod identity;
 pub mod inbox;
@@ -91,6 +92,10 @@ pub struct State {
     pub erasures: erasure::Erasures,
     /// The apps the owner added, their settings, credentials and registrations.
     pub apps: apps::Apps,
+    /// Connection generations, credential versions and default-selector revisions.
+    pub connections: connections::Ledger,
+    /// Kernel-owned observation feeds, checkpoints and coverage gaps.
+    pub observation: crate::observation::Ledger,
     /// Hidden entries, reactions, disagreements and branches.
     pub thread_extras: thread_extras::ThreadExtras,
     /// Schedules, grants, commitments and answered cards.
@@ -428,6 +433,8 @@ impl State {
             }
             Ev::WelcomeOpened(_) | Ev::FactNoticed(_) | Ev::ScheduleNoticed(_) | Ev::NoticedKept(_) | Ev::NoticedWrong(_) => self.onboarding.apply(e),
             Ev::Workflow(c) => self.workflows.apply(c, e.at),
+            Ev::ConnectionChanged(p) => self.connections.apply(p, e.at),
+            Ev::FeedAdvanced(p) => self.observation.apply(p, e.at),
         }
         crate::outcomes::observe(self, e);
     }

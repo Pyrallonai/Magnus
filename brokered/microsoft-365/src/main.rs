@@ -7,13 +7,14 @@ mod calendar;
 mod onedrive;
 mod outlook;
 mod outlook_extra;
+mod outlook_observe;
 mod outlook_profile;
 mod workbook;
 
 #[cfg(test)]
 mod main_tests;
 
-use magnus_brokered_kit::{serve, Tool};
+use magnus_brokered_kit::{serve_with_observer, Tool};
 
 pub(crate) fn tools() -> Vec<Tool> {
     let mut out = Vec::new();
@@ -26,5 +27,5 @@ pub(crate) fn tools() -> Vec<Tool> {
 }
 
 fn main() {
-    serve("magnus-microsoft-365", tools())
+    serve_with_observer("magnus-microsoft-365", tools(), outlook_observe::observe)
 }

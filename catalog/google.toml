@@ -228,6 +228,18 @@ id = "thread_id+snippet"
 poll_minutes = 5
 input = { query = "in:inbox newer_than:2d", max_results = 50 }
 
+[watch.observation]
+source_id = "gmail_inbox"
+protocol_version = "v1"
+adapter_kind = "gmail_history_v1"
+resource_selector = { label_ids = ["INBOX"] }
+identity_field = "object_id"
+revision_field = "revision"
+direction_field = "direction"
+receipt_time_field = "received_at"
+pagination = "history_replay"
+supported_predicates = ["discovery", "positive_reply"]
+
 [[watch]]
 tool = "calendar_list_events"
 items = "/events"

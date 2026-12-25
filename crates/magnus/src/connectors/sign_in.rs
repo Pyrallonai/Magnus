@@ -6,7 +6,6 @@ use super::sign_in_target::{sign_in_target, SignInTarget};
 use super::{BACKOFF_FIRST_SECS, KNOWN_POLL, KNOWN_WAIT, PENDING_FOR, PROBE_WAIT, RETRY_AFTER_MOST};
 use crate::config::Connector;
 use crate::egress_client::Egress;
-use crate::events::Ev;
 use crate::kernel::Kernel;
 use crate::oauth::{challenge, loopback, random};
 use anyhow::{anyhow, bail, Result};
@@ -98,6 +97,21 @@ pub(crate) struct Tokens {
     /// calls reach (`brokered::hosts_for`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) store: Option<String>,
+    /// Opaque subject reference (`subj_<hex>` or unique `conn_<uuid>`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) subject_ref: Option<String>,
+    /// Raw provider subject (issuer + tenant + sub) for identity verification on refresh.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) provider_subject: Option<String>,
+    /// True only when the provider supplied a stable subject (including tenant).
+    #[serde(default)]
+    pub(crate) subject_inherited_ok: bool,
+    /// Nonsecret version tag rotated on verified refresh and new sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) credential_version: Option<String>,
+    /// Monotonic connection generation stamped at two-phase sign-in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) connection_generation: Option<u64>,
 }
 
 /// The account a sign-in's answer names, from its ID token's claims, for
@@ -116,14 +130,21 @@ pub(crate) fn account_of(answer: &Value) -> Option<String> {
     }
     // Slack names the person and the workspace on the token answer, and
     // sends no ID token unless identity scopes were asked for.
-    let user = answer["authed_user"]["id"].as_str();
-    let team = answer["team"]["name"].as_str().or(answer["team"]["id"].as_str());
-    match (user, team) {
+    let (user, ws_id, ws_name) = slack_ids(answer);
+    let org = ws_name.or(ws_id);
+    match (user, org) {
         (Some(u), Some(t)) => Some(format!("{u} in {t}")),
         (Some(u), None) => Some(u.to_string()),
         (None, Some(t)) => Some(t.to_string()),
         _ => None,
     }
+}
+
+/// Slack's user id, workspace id and workspace name from its OAuth token answer.
+pub(crate) fn slack_ids(answer: &Value) -> (Option<&str>, Option<&str>, Option<&str>) {
+    let user = answer["authed_user"]["id"].as_str().filter(|s| !s.is_empty());
+    let ws = &answer["team"];
+    (user, ws["id"].as_str().filter(|s| !s.is_empty()), ws["name"].as_str().filter(|s| !s.is_empty()))
 }
 
 /// What a token answer granted. A Slack install that also has a bot token
@@ -135,6 +156,7 @@ pub(crate) struct Grant {
     pub(crate) refresh: Option<String>,
     pub(crate) expires: Option<i64>,
     pub(crate) account: Option<String>,
+    pub(crate) identity: super::generation::ProviderIdentity,
 }
 
 pub(crate) fn granted(v: &Value) -> Result<Grant, String> {
@@ -147,7 +169,7 @@ pub(crate) fn granted(v: &Value) -> Result<Grant, String> {
     let Some(access) = access else { return Err("the sign-in returned no access token".into()) };
     let refresh = if as_user { user["refresh_token"].as_str().or(v["refresh_token"].as_str()) } else { v["refresh_token"].as_str() };
     let expires = if as_user { user["expires_in"].as_i64().or(v["expires_in"].as_i64()) } else { v["expires_in"].as_i64() };
-    Ok(Grant { access: access.to_string(), refresh: refresh.map(str::to_string), expires, account: account_of(v) })
+    Ok(Grant { access: access.to_string(), refresh: refresh.map(str::to_string), expires, account: account_of(v), identity: super::generation::extract_provider_identity(v, None) })
 }
 
 /// A new sign-in's tokens, from what its token answer granted.
@@ -164,6 +186,11 @@ pub(crate) fn fresh_tokens(g: Grant, client: Client) -> Tokens {
         lapsed: false,
         wants: vec![],
         store: None,
+        subject_ref: Some(g.identity.subject_ref),
+        provider_subject: g.identity.provider_subject,
+        subject_inherited_ok: g.identity.inherited_ok,
+        credential_version: Some(super::generation::new_credential_version()),
+        connection_generation: None,
     }
 }
 
@@ -646,8 +673,12 @@ impl Kernel {
         let v: Value = crate::egress_client::read_bounded_json(r, super::MAX_OAUTH_RESPONSE_BYTES).await?;
         let mut t = fresh_tokens(granted(&v).map_err(|e| anyhow!(e))?, p.client);
         if let Some(store) = p.store {
+            let store_id = super::generation::extract_provider_identity(&json!({}), Some(&store));
             t.account = Some(store.clone());
             t.store = Some(store);
+            t.subject_ref = Some(store_id.subject_ref);
+            t.provider_subject = store_id.provider_subject;
+            t.subject_inherited_ok = store_id.inherited_ok;
         }
         let account = p.account;
         let mut apps = vec![app.to_string()];
@@ -658,17 +689,35 @@ impl Kernel {
         Ok(apps)
     }
 
-    /// Keep an account's new sign-in to an app.
-    pub(crate) async fn keep_sign_in(&self, app: &str, account: &super::AccountRef, t: Tokens) -> Result<()> {
+    /// Keep an account's new sign-in to an app using two-phase connection
+    /// generation: prepare (`Pending`) under the checked writer, write vault
+    /// outside the writer lock, then compare-and-activate (`Active`).
+    pub(crate) async fn keep_sign_in(&self, app: &str, account: &super::AccountRef, mut t: Tokens) -> Result<()> {
         let shown = t.account.clone();
         let owner = account.owner.key();
+        let actor = format!("person:{owner}");
         let name = account.name(app);
+        let prepared = self.prepare_connection_generation(app, account, &actor).await?;
+        self.brokered.stop(Some(app), crate::brokered::Whose::Account(account)).await;
+        let identity = match (&t.subject_ref, t.subject_inherited_ok) {
+            (Some(sref), true) => super::generation::ProviderIdentity { subject_ref: sref.clone(), provider_subject: t.provider_subject.clone(), inherited_ok: true },
+            _ => super::generation::ProviderIdentity::ephemeral_unique(),
+        };
+        let cred_ver = super::generation::new_credential_version();
+        t.connection_generation = Some(prepared.generation);
+        t.credential_version = Some(cred_ver.clone());
+        t.subject_ref = Some(identity.subject_ref.clone());
+        t.provider_subject = identity.provider_subject.clone();
+        t.subject_inherited_ok = identity.inherited_ok;
+        // Vault write happens strictly outside the checked writer lock.
         // In place of any sign-in before it: a refresh of that one on its
         // way does not write it back over this (`SignInStore`).
         self.connecting.store.replace(&self.vault, &name, &serde_json::to_string(&t)?)?;
         self.live_tools.lock().await.remove(&name);
-        self.emit(&format!("person:{owner}"), Ev::AppConnected { app: app.to_string(), person: owner, account: shown }).await?;
-        Ok(())
+        match self.activate_connection_generation(app, account, &prepared, &identity, &cred_ver, shown, &actor).await? {
+            Ok(()) => Ok(()),
+            Err(conflict) => bail!("connection generation superseded before activation: {conflict:?}"),
+        }
     }
 }
 

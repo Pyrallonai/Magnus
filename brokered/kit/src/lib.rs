@@ -17,6 +17,7 @@ use std::os::fd::FromRawFd;
 use std::os::unix::net::UnixStream;
 use std::sync::{Arc, OnceLock};
 
+pub mod observe;
 pub mod schema;
 pub mod unsubscribe;
 
@@ -78,8 +79,17 @@ pub struct Tool {
     pub run: fn(&Value, &str) -> Result<Value, Failure>,
 }
 
+/// Internal observation handler for kernel-driven sync (`io.magnus/observe`).
+/// Never advertised in `tools/list` and never callable via `tools/call`.
+pub type Observer = fn(&Value, &str) -> Result<Value, Failure>;
+
 /// The answer to one message, or none for a notification.
 pub fn answer(msg: &Value, server: &str, tools: &[Tool]) -> Option<Value> {
+    answer_with_observer(msg, server, tools, None)
+}
+
+/// The answer to one message with an optional internal observation handler.
+pub fn answer_with_observer(msg: &Value, server: &str, tools: &[Tool], observer: Option<Observer>) -> Option<Value> {
     let id = msg.get("id")?.clone();
     let result = match msg["method"].as_str().unwrap_or_default() {
         "initialize" => json!({ "protocolVersion": PROTOCOL, "capabilities": { "tools": {} }, "serverInfo": { "name": server, "version": env!("CARGO_PKG_VERSION") } }),
@@ -87,6 +97,10 @@ pub fn answer(msg: &Value, server: &str, tools: &[Tool]) -> Option<Value> {
             json!({ "tools": tools.iter().map(|t| json!({ "name": t.name, "description": t.description, "inputSchema": t.input, "outputSchema": t.output })).collect::<Vec<_>>() })
         }
         "tools/call" => call(&msg["params"], tools),
+        observe::OBSERVE_METHOD => match observer {
+            Some(obs) => observe_call(&msg["params"], obs),
+            None => return Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("no method {}", observe::OBSERVE_METHOD) } })),
+        },
         other => return Some(json!({ "jsonrpc": "2.0", "id": id, "error": { "code": -32601, "message": format!("no method {other}") } })),
     };
     Some(json!({ "jsonrpc": "2.0", "id": id, "result": result }))
@@ -101,6 +115,25 @@ struct HostGuard;
 impl Drop for HostGuard {
     fn drop(&mut self) {
         CALL_HOST.with(|h| *h.borrow_mut() = None);
+    }
+}
+
+fn observe_call(params: &Value, observer: Observer) -> Value {
+    let Some(token) = params["_meta"][TOKEN_META].as_str().filter(|t| !t.is_empty()) else {
+        return failed("observe: no access token came with this call".into());
+    };
+    let req = params.get("request").cloned().unwrap_or_else(|| json!({}));
+    let host = params["_meta"][HOST_META].as_str().map(String::from);
+    let out = {
+        CALL_HOST.with(|h| *h.borrow_mut() = host);
+        let _guard = HostGuard;
+        observer(&req, token)
+    };
+    match out {
+        Ok(v) => json!({ "structuredContent": v, "isError": false }),
+        Err(Failure::NotDone(e)) => failed(e),
+        Err(Failure::Unknown(e)) => with_meta(failed(e), json!({ OUTCOME_META: "unknown" })),
+        Err(Failure::NeedsScope(e, scopes)) => with_meta(failed(e), json!({ OUTCOME_META: "needs_scope", SCOPES_META: scopes })),
     }
 }
 
@@ -149,11 +182,16 @@ fn with_meta(mut v: Value, meta: Value) -> Value {
 }
 
 /// One session: answer each line until the server closes it.
-pub fn session(r: impl Read, mut w: impl Write, server: &str, tools: &[Tool]) {
+pub fn session(r: impl Read, w: impl Write, server: &str, tools: &[Tool]) {
+    session_with_observer(r, w, server, tools, None)
+}
+
+/// One session with an optional internal observation handler.
+pub fn session_with_observer(r: impl Read, mut w: impl Write, server: &str, tools: &[Tool], observer: Option<Observer>) {
     for line in BufReader::new(r).lines() {
         let Ok(line) = line else { return };
         let Ok(msg) = serde_json::from_str::<Value>(&line) else { continue };
-        if let Some(a) = answer(&msg, server, tools) {
+        if let Some(a) = answer_with_observer(&msg, server, tools, observer) {
             if writeln!(w, "{a}").and_then(|_| w.flush()).is_err() {
                 return;
             }
@@ -193,6 +231,15 @@ fn vsock(cid: u32, port: u32, listen: bool) -> std::io::Result<UnixStream> {
 
 /// As the microVM's PID 1: answer MCP on vsock, a thread per session.
 pub fn serve(server: &'static str, tools: Vec<Tool>) -> ! {
+    serve_inner(server, tools, None)
+}
+
+/// As the microVM's PID 1: answer MCP plus internal `io.magnus/observe` on vsock.
+pub fn serve_with_observer(server: &'static str, tools: Vec<Tool>, observer: Observer) -> ! {
+    serve_inner(server, tools, Some(observer))
+}
+
+fn serve_inner(server: &'static str, tools: Vec<Tool>, observer: Option<Observer>) -> ! {
     let tools: &'static [Tool] = Box::leak(tools.into_boxed_slice());
     let l = vsock(libc::VMADDR_CID_ANY, MCP_PORT, true).unwrap_or_else(|e| panic!("vsock listen: {e}"));
     loop {
@@ -203,7 +250,7 @@ pub fn serve(server: &'static str, tools: Vec<Tool>) -> ! {
         let s = unsafe { UnixStream::from_raw_fd(fd) };
         std::thread::spawn(move || {
             let Ok(w) = s.try_clone() else { return };
-            session(s, w, server, tools)
+            session_with_observer(s, w, server, tools, observer)
         });
     }
 }

@@ -688,6 +688,8 @@ impl State {
             Ev::Workflow(c) => {
                 return c.person().map(String::from).or_else(|| c.run().and_then(|r| self.runs.get(r).map(|x| x.person.clone()).or_else(|| runs.get(r).cloned())));
             }
+            Ev::ConnectionChanged(p) => return (!p.owner.starts_with("workspace:")).then(|| p.owner.clone()),
+            Ev::FeedAdvanced(p) => return (!p.owner.starts_with("workspace:")).then(|| p.owner.clone()),
             _ => {}
         }
         if let Some(p) = serde_json::to_value(ev).ok().and_then(|v| v["person"].as_str().map(String::from)) {

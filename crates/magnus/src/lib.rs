@@ -116,6 +116,7 @@ pub mod morning_brief;
 pub(crate) mod net_guard;
 pub mod news_backlog;
 pub mod oauth;
+pub mod observation;
 pub mod oidc;
 pub mod onboarding;
 pub mod open_work;

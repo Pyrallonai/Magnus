@@ -1,0 +1,184 @@
+//! Unit tests for observation bindings, capability intersection, checked
+//! `FeedAdvancedV1` commits, deduplication, gap preservation, and erasure.
+
+use super::*;
+use crate::admin_app::tests::server_with;
+use crate::config::{ObservationDescriptor, Watch};
+use crate::connectors::sign_in::{fresh_tokens, granted, Client};
+use crate::connectors::AccountRef;
+use base64::Engine;
+use magnus_brokered_kit::observe::{ADAPTER_GMAIL_HISTORY_V1, ADAPTER_GRAPH_MESSAGES_DELTA_V1, PROTOCOL_V1};
+use serde_json::json;
+
+const CFG: &str = r#"
+[[connectors]]
+name = "google"
+url = "https://mail.example/mcp"
+credential = "connector_google"
+auth = "oauth"
+audience = "public"
+label = "private+untrusted"
+
+[web]
+allow_private_networks = true
+"#;
+
+fn gmail_desc(selector: serde_json::Value) -> ObservationDescriptor {
+    ObservationDescriptor {
+        source_id: "gmail_inbox".into(),
+        protocol_version: PROTOCOL_V1.into(),
+        adapter_kind: ADAPTER_GMAIL_HISTORY_V1.into(),
+        resource_selector: selector,
+        identity_field: "object_id".into(),
+        revision_field: "revision".into(),
+        direction_field: "direction".into(),
+        receipt_time_field: "received_at".into(),
+        pagination: "history_replay".into(),
+        supported_predicates: vec!["discovery".into(), "positive_reply".into(), "strict_negative_absence".into()],
+    }
+}
+
+fn sample_change(id: &str, rev: &str, timing: &str) -> ChangeV1 {
+    ChangeV1 {
+        object_id: id.into(),
+        revision: rev.into(),
+        change_kind: "created".into(),
+        thread_id: Some("t1".into()),
+        internet_message_id: Some("<m1@example.com>".into()),
+        in_reply_to: None,
+        references: vec![],
+        direction: "inbound".into(),
+        from: Some("alice@example.com".into()),
+        to: vec!["mo@example.com".into()],
+        cc: vec![],
+        reply_to: vec![],
+        received_at: Some("2026-12-24T12:00:00Z".into()),
+        timing_precision: timing.into(),
+        folder_or_labels: vec!["INBOX".into()],
+        subject: Some("Hello".into()),
+        snippet: Some("Hi".into()),
+        is_draft: false,
+    }
+}
+
+#[test]
+fn feed_key_canonicalizes_selector_and_ignores_pagination_tokens() {
+    let d1 = gmail_desc(json!({ "b": 2, "a": 1, "pageToken": "tok-1", "cursor": "c1" }));
+    let d2 = gmail_desc(json!({ "a": 1, "b": 2, "pageToken": "tok-99", "@odata.nextLink": "https://graph.microsoft.com/x" }));
+    let d_other_folder = gmail_desc(json!({ "a": 1, "b": 3 }));
+
+    let k1 = FeedKey::from_descriptor("mo", "google", "primary", 1, "subj_1", &d1);
+    let k2 = FeedKey::from_descriptor("mo", "google", "primary", 1, "subj_1", &d2);
+    let k_gen2 = FeedKey::from_descriptor("mo", "google", "primary", 2, "subj_1", &d1);
+    let k_folder = FeedKey::from_descriptor("mo", "google", "primary", 1, "subj_1", &d_other_folder);
+
+    assert_eq!(k1.binding_id(), k2.binding_id(), "pagination and key order must not alter FeedKey");
+    assert_ne!(k1.binding_id(), k_gen2.binding_id(), "new connection generation must produce a distinct FeedKey");
+    assert_ne!(k1.binding_id(), k_folder.binding_id(), "different selector must produce a distinct FeedKey");
+}
+
+#[test]
+fn capability_matrix_never_certifies_strict_negative_absence_for_unverified_mail_adapters() {
+    let advertised = vec!["discovery".into(), "positive_reply".into(), "strict_negative_absence".into()];
+    let gmail_preds = effective_predicates(ADAPTER_GMAIL_HISTORY_V1, &advertised, true);
+    let graph_preds = effective_predicates(ADAPTER_GRAPH_MESSAGES_DELTA_V1, &advertised, true);
+    assert!(gmail_preds.contains(&Predicate::Discovery) && gmail_preds.contains(&Predicate::PositiveReply));
+    assert!(!gmail_preds.contains(&Predicate::StrictNegativeAbsence), "gmail must not start certified for strict negative absence");
+    assert!(graph_preds.contains(&Predicate::Discovery) && graph_preds.contains(&Predicate::PositiveReply));
+    assert!(!graph_preds.contains(&Predicate::StrictNegativeAbsence), "graph must not start certified for strict negative absence");
+    assert!(effective_predicates(ADAPTER_GMAIL_HISTORY_V1, &advertised, false).is_empty(), "revoked grant yields no predicates");
+
+    let complete_delta = ObservationPageV1 {
+        feed_ref: "feed_1".into(),
+        adapter_kind: ADAPTER_GRAPH_MESSAGES_DELTA_V1.into(),
+        observed_start: "2026-12-24T12:00:00Z".into(),
+        observed_finish: "2026-12-24T12:00:01Z".into(),
+        changes: vec![],
+        continuation_ref: None,
+        terminal_cursor_ref: Some("delta-1".into()),
+        gaps: vec![],
+        complete: true,
+        completeness_basis: "eventual_delta".into(),
+        provider_sequence: None,
+    };
+    assert!(!page_satisfies_strict_absence(&complete_delta), "complete delta alone never certifies strict negative absence");
+}
+
+#[test]
+fn watch_fault_rejects_duplicate_source_id_and_unknown_protocol_version() {
+    let class = |t: &str| (t == "list_a" || t == "list_b").then(|| "read".into());
+    let valid_obs = gmail_desc(json!({ "scope": "inbox" }));
+    let w1 = Watch { tool: "list_a".into(), items: "/threads".into(), id: "thread_id".into(), poll_minutes: Some(5), input: None, observation: Some(valid_obs.clone()) };
+    assert_eq!(crate::watch_reads::fault("google", &[w1.clone()], class), None);
+
+    // Duplicate source_id across two watches on the same connector.
+    let w2 = Watch { tool: "list_b".into(), items: "/threads".into(), id: "thread_id".into(), poll_minutes: Some(5), input: None, observation: Some(valid_obs.clone()) };
+    assert!(crate::watch_reads::fault("google", &[w1.clone(), w2], class).is_some());
+
+    // Unknown protocol_version.
+    let mut bad_proto = valid_obs.clone();
+    bad_proto.protocol_version = "v99".into();
+    let w_bad_proto = Watch { observation: Some(bad_proto), ..w1.clone() };
+    assert!(crate::watch_reads::fault("google", &[w_bad_proto], class).is_some());
+
+    // Unknown adapter_kind.
+    let mut bad_adapter = valid_obs;
+    bad_adapter.adapter_kind = "unknown_adapter".into();
+    let w_bad_adapter = Watch { observation: Some(bad_adapter), ..w1 };
+    assert!(crate::watch_reads::fault("google", &[w_bad_adapter], class).is_some());
+}
+
+#[tokio::test]
+async fn checked_feed_advance_enforces_generation_cursor_dedup_gaps_and_erasure() {
+    let s = server_with(CFG, |_| axum::Router::new()).await;
+    let primary = AccountRef::primary("mo");
+    let head = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"iss":"https://accounts.google.com","sub":"sub-1","email":"mo@work.com"}"#);
+    let ans = json!({ "access_token": "tok", "refresh_token": "rt", "expires_in": 3600, "id_token": format!("{head}.{claims}.") });
+    let client =
+        Client { token_endpoint: "http://127.0.0.1:9/t".into(), revocation_endpoint: None, client_id: "c".into(), client_secret: None, resource: String::new(), relay: None };
+    s.k.keep_sign_in("google", &primary, fresh_tokens(granted(&ans).unwrap(), client)).await.unwrap();
+
+    let rec = s.k.read(|st| st.connections.get("mo", "google", "primary").cloned()).unwrap();
+    let key = FeedKey::from_descriptor("mo", "google", "primary", rec.generation, rec.subject_ref.as_deref().unwrap(), &gmail_desc(json!({ "label_ids": ["INBOX"] })));
+
+    // Commit first page with a history_lost gap and one message.
+    let p1 = ObservationPageV1 {
+        feed_ref: key.binding_id(),
+        adapter_kind: ADAPTER_GMAIL_HISTORY_V1.into(),
+        observed_start: "2026-12-24T12:00:00Z".into(),
+        observed_finish: "2026-12-24T12:00:01Z".into(),
+        changes: vec![sample_change("m1", "100", "millisecond")],
+        continuation_ref: None,
+        terminal_cursor_ref: Some("hist-100".into()),
+        gaps: vec![CoverageGap::new("history_lost", "expired historyId", false)],
+        complete: true,
+        completeness_basis: "history_replay_complete".into(),
+        provider_sequence: Some("100".into()),
+    };
+    let r1 = s.k.commit_observation_page(&key, None, "round-1", &p1, "kernel").await.unwrap().unwrap();
+    assert_eq!(r1.new_changes, 1);
+    assert_eq!(r1.gaps_recorded, vec!["history_lost".to_string()]);
+    assert!(r1.resulting_cursor_ref.is_some());
+
+    // Optimistic concurrency: stale expected_cursor_ref (None) must conflict.
+    let stale_cur = s.k.commit_observation_page(&key, None, "round-stale", &p1, "kernel").await.unwrap();
+    assert!(matches!(stale_cur, Err(SyncConflict::CursorMismatch { .. })));
+
+    // Second page with same (m1, 100) + new (m2, 101): deduplicates m1, preserves history_lost gap.
+    let p2 = ObservationPageV1 {
+        changes: vec![sample_change("m1", "100", "millisecond"), sample_change("m2", "101", "millisecond")],
+        terminal_cursor_ref: Some("hist-101".into()),
+        gaps: vec![],
+        ..p1.clone()
+    };
+    let r2 = s.k.commit_observation_page(&key, r1.resulting_cursor_ref.clone(), "round-2", &p2, "kernel").await.unwrap().unwrap();
+    assert_eq!(r2.new_changes, 1, "duplicate (m1, 100) must be deduplicated");
+    let feed = s.k.read(|st| st.observation.get(&key.binding_id()).cloned()).unwrap();
+    assert!(feed.active_gaps.contains(&"history_lost".to_string()), "prior gap must survive cursor advance");
+
+    // Disconnect invalidates the generation; further commits on old generation conflict with StaleGeneration.
+    s.k.disconnect("google", &primary, "person:mo").await.unwrap();
+    let stale_gen = s.k.commit_observation_page(&key, r2.resulting_cursor_ref, "round-3", &p2, "kernel").await.unwrap();
+    assert!(matches!(stale_gen, Err(SyncConflict::StaleGeneration { .. })));
+}

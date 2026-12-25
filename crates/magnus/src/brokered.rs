@@ -773,6 +773,9 @@ async fn dial(to: &str, resolve: &std::collections::BTreeMap<String, String>) ->
     Ok(TcpStream::connect(&addrs[..]).await?)
 }
 
+#[path = "brokered_observe.rs"]
+mod observe;
+
 #[cfg(test)]
 #[path = "brokered_tests.rs"]
 mod tests;

@@ -158,11 +158,17 @@ fn the_account_is_named_from_the_answer() {
 #[test]
 fn fresh_tokens_expire_when_the_answer_says_and_are_not_lapsed() {
     let before = chrono::Utc::now().timestamp();
-    let t = fresh_tokens(Grant { access: "a".into(), refresh: Some("r".into()), expires: Some(3600), account: None }, client("", None));
+    let t = fresh_tokens(
+        Grant { access: "a".into(), refresh: Some("r".into()), expires: Some(3600), account: None, identity: super::super::generation::ProviderIdentity::ephemeral_unique() },
+        client("", None),
+    );
     assert!(t.expires_at.is_some_and(|at| at >= before + 3600 && at <= before + 3601 + 5), "{:?}", t.expires_at);
     assert_eq!((t.lifetime, t.lapsed, t.refresh_token.as_deref()), (Some(3600), false, Some("r")));
     assert!(t.connected_at.is_some_and(|c| c >= before) && t.wants.is_empty());
-    let never = fresh_tokens(Grant { access: "a".into(), refresh: None, expires: None, account: None }, client("", None));
+    let never = fresh_tokens(
+        Grant { access: "a".into(), refresh: None, expires: None, account: None, identity: super::super::generation::ProviderIdentity::ephemeral_unique() },
+        client("", None),
+    );
     assert_eq!((never.expires_at, never.lifetime), (None, None));
 }
 
