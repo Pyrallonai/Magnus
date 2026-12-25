@@ -160,4 +160,40 @@ impl Kernel {
             (None, crate::boundary::Verdict::Suspended) => Ok(Sent::NotDone("it waits for the person before it can go".into())),
         }
     }
+
+    /// Perform `item` under a single-use kernel [`crate::boundary::DispatchBinding`]
+    /// derived exclusively from an active [`super::EffectReservation`] (Revision 2 §1.3).
+    /// No general `Ev::Approval` enters the approval pool; the reservation is
+    /// rechecked and consumed atomically at the final boundary write before I/O.
+    pub(crate) async fn send_staged_with_binding(self: &Arc<Self>, item: &StagedItem, by: &str, binding: crate::boundary::DispatchBinding) -> Result<Sent> {
+        if by != format!("person:{}", item.person) {
+            return Err(anyhow!("only the person a staged item is for sends it"));
+        }
+        let run = self.read(|s| s.runs.get(&item.run).cloned()).ok_or_else(|| anyhow!("unknown run {}", item.run))?;
+        let person = self.person(&run.person).ok_or_else(|| anyhow!("unknown person {}", run.person))?;
+        let Some(f) = crate::boundary::facts(self, &item.tool) else {
+            return Ok(Sent::NotDone(format!("{} is not a tool this server can use now", item.tool)));
+        };
+        let a = Action { run: item.run.clone(), call_id: item.id.clone(), step_id: item.id.clone(), tool: item.tool.clone(), input: item.input.clone(), issuer: Issuer::Model };
+        let shown = match self.read_destinations(&a, &f, &run, &person).await {
+            Ok(s) => s,
+            Err(why) => return Ok(Sent::NotDone(why)),
+        };
+        let hash = shown_hash(&a, shown.as_ref());
+        let dests = self.destinations_of(&a, &f, shown.as_ref());
+        if item.hash.as_deref() != Some(hash.as_str()) {
+            let meta = StageMeta { kind: item.kind.clone(), dests: &dests, reason: CHANGED, plan: None };
+            let again = self.stage_item(&a, &run, &f, shown.as_ref(), meta).await?;
+            return Ok(Sent::Changed(again));
+        }
+        let key = idempotency_key(&a.run, &a.step_id, &a.tool);
+        let verdict = Box::pin(self.execute_with_binding(a, Some(binding))).await?;
+        let result = self.read(|s| s.runs.get(&item.run).and_then(|r| r.intents.get(&key)).and_then(|i| i.result.clone()));
+        match (result, verdict) {
+            (Some(r), _) if !r.is_error && r.status == "done" => Ok(Sent::Done),
+            (Some(r), _) => Ok(Sent::NotDone(r.text)),
+            (None, crate::boundary::Verdict::Done { text, .. }) => Ok(Sent::NotDone(text)),
+            (None, crate::boundary::Verdict::Suspended) => Ok(Sent::NotDone("it waits for the person before it can go".into())),
+        }
+    }
 }

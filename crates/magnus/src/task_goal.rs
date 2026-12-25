@@ -49,9 +49,7 @@ pub fn carried(mut conversation: Vec<Value>, asked: Option<String>, said: &str) 
 /// goal, and the conversation as recorded (`transcript`), which says what
 /// the person wants in their own words.
 pub fn from_chat(goal: &str, transcript: &str) -> String {
-    format!(
-        "This task was started from a chat with the person, to this goal: {goal}\n\nThe conversation it came from follows; the goal does not restate it. Write the task's contract from what the person said there:\n\n{transcript}"
-    )
+    format!("This task was started from a chat with the person, to this goal: {goal}\n\nOriginating conversation:\n\n{transcript}")
 }
 
 #[cfg(test)]

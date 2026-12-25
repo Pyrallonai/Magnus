@@ -123,14 +123,17 @@ impl Kernel {
     /// first, at most eight, within `MAX_FOUND_BYTES`.
     pub async fn find_tools(&self, run: &Run, query: &str) -> Value {
         let words = words_of(query);
-        let mut hits: Vec<(usize, ToolSpec)> = self.app_tool_specs(run).await.into_iter().map(|t| (score(&words, &t), t)).filter(|(n, _)| *n > 0).collect();
+        // Filter authorized tools first before ranking and truncating so unauthorized
+        // candidates never crowd out authorized matches (Revision 2 §1).
+        let authorized_apps = self.admitted(run, self.app_tool_specs(run).await);
+        let mut hits: Vec<(usize, ToolSpec)> = authorized_apps.into_iter().map(|t| (score(&words, &t), t)).filter(|(n, _)| *n > 0).collect();
         hits.sort_by_key(|a| std::cmp::Reverse(a.0));
         hits.truncate(MAX_APP_HITS);
         let best = hits.first().map(|h| h.0).unwrap_or(1);
         let size = |t: &ToolSpec| serde_json::to_string(t).map(|j| j.len()).unwrap_or(0);
         let mut found = actions::merge(self.admitted(run, groups_found(&words, best, self.server_builtins())));
         let mut bytes: usize = found.iter().map(size).sum();
-        for t in self.admitted(run, hits.into_iter().map(|(_, t)| t).collect()) {
+        for (_, t) in hits {
             if !found.is_empty() && bytes + size(&t) > MAX_FOUND_BYTES {
                 break;
             }

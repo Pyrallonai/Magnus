@@ -7,10 +7,9 @@ fn the_content_list_names_real_kinds_and_fields() {
     let payloads = concat!(include_str!("events/payloads.rs"), include_str!("events/onboarding.rs"), include_str!("events/security.rs"), include_str!("events/observation.rs"));
     let end = src.find("pub const CONTENT").or_else(|| src.find("#[path = \"events_content.rs\"]")).unwrap();
     let src = &src[src.find("pub enum Ev {").unwrap()..end];
-    for (kind, fields) in super::CONTENT
-        .iter()
-        .filter(|(k, _)| !["team", "team_mission", "rule", "spend", "evidence", "staged", "outside_agent", "open_work", "artifact", "workflow", "web_push"].contains(k))
-    {
+    for (kind, fields) in super::CONTENT.iter().filter(|(k, _)| {
+        !["team", "team_mission", "rule", "spend", "evidence", "staged", "outside_agent", "open_work", "artifact", "workflow", "web_push", "attention"].contains(k)
+    }) {
         let variant: String = kind.split('_').map(|w| w[..1].to_uppercase() + &w[1..]).collect();
         let (body, field_prefix) = if let Some(start) = src.find(&format!("\n    {variant} {{")) {
             (&src[start..start + src[start..].find("\n    },").unwrap()], "        ")

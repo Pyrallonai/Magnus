@@ -25,6 +25,43 @@ pub(crate) fn transcript(conversation: &[Value]) -> String {
     }
 }
 
+/// Preserve prior conversation turns as actual `Role::User` / `Role::Assistant`
+/// messages instead of flattening them into the first user message (Revision 2 §1, §5),
+/// using the same cache-friendly block windowing.
+pub(crate) fn messages(conversation: &[Value]) -> Vec<magnus_adapter_proto::Message> {
+    use magnus_adapter_proto::{Block, Message, Role};
+    if conversation.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<String> = conversation.iter().map(line).collect();
+    let start = window_start(&lines.iter().map(|l| l.len() + SEPARATOR.len()).collect::<Vec<_>>());
+    let mut out: Vec<Message> = Vec::new();
+    if start > 0 {
+        let omitted =
+            if start == 1 { "(1 earlier message of this conversation is left out.)".to_string() } else { format!("({start} earlier messages of this conversation are left out.)") };
+        out.push(Message { role: Role::User, content: vec![Block::Text { text: omitted }], state: None });
+    }
+    for e in &conversation[start..] {
+        let text = e["text"].as_str().unwrap_or_default().to_string();
+        if text.is_empty() {
+            continue;
+        }
+        let role = match e["role"].as_str() {
+            Some("you" | "assistant" | "magnus") => Role::Assistant,
+            _ => Role::User,
+        };
+        // Avoid leading Assistant message (some providers require User first) and merge consecutive same-role entries.
+        if out.is_empty() && role == Role::Assistant {
+            out.push(Message { role: Role::User, content: vec![Block::Text { text: "(earlier conversation context)".into() }], state: None });
+        }
+        match out.last_mut() {
+            Some(last) if last.role == role => last.content.push(Block::Text { text }),
+            _ => out.push(Message { role, content: vec![Block::Text { text }], state: None }),
+        }
+    }
+    out
+}
+
 fn line(e: &Value) -> String {
     format!("{}: {}", e["role"].as_str().unwrap_or("?"), e["text"].as_str().unwrap_or_default())
 }

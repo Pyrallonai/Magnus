@@ -304,15 +304,37 @@ impl Kernel {
             let Some(fresh) = by_work.or_else(own) else {
                 continue;
             };
-            let Some(_one) = Claim::take(&item.id) else { anyhow::bail!("planned send {} is being decided", item.id) };
-            let open = self.read(|s| s.staged.get(&item.id).is_some_and(|i| i.resolution.is_none()));
-            if !open {
-                continue;
-            }
-            let stop = Change::Resolved { id: item.id.clone(), outcome: Resolution::Replied, by: "kernel".into(), grant_id: None };
-            self.emit("kernel", Ev::Staged(stop)).await?;
-            if let Some(w) = &plan.work {
-                woke.push((w.clone(), fresh.clone()));
+            let id_s = item.id.clone();
+            let now = Utc::now();
+            let outcome = self
+                .try_emit_all::<bool, ()>(|s| {
+                    let Some(cur) = s.staged.get(&id_s) else {
+                        return crate::kernel::CheckedPlan::Replay(false);
+                    };
+                    if cur.resolution.is_some() {
+                        return crate::kernel::CheckedPlan::Replay(false);
+                    }
+                    let mut evs = Vec::new();
+                    if let Some(resv) = cur.reservation.as_ref().filter(|r| !r.cancelled && !r.consumed) {
+                        evs.push((
+                            "kernel".into(),
+                            Ev::Staged(Change::ReservationCancelled {
+                                id: id_s.clone(),
+                                reservation_id: resv.reservation_id.clone(),
+                                reason: "qualifying_reply_received".into(),
+                                at: now,
+                            }),
+                        ));
+                    }
+                    evs.push(("kernel".into(), Ev::Staged(Change::Resolved { id: id_s.clone(), outcome: Resolution::Replied, by: "kernel".into(), grant_id: None })));
+                    crate::kernel::CheckedPlan::Emit(evs, true)
+                })
+                .await?;
+            let stopped = matches!(outcome, crate::commit::WriteOutcome::Committed { receipt: true, .. });
+            if stopped {
+                if let Some(w) = &plan.work {
+                    woke.push((w.clone(), fresh.clone()));
+                }
             }
         }
         Ok(woke)
@@ -393,6 +415,11 @@ mod tests {
             grant_id: None,
             hash: Some("h1".into()),
             plan,
+            revision: 0,
+            condition: None,
+            reservation: None,
+            dispatch_attempt: None,
+            commands: Default::default(),
         }
     }
 

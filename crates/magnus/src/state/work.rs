@@ -690,6 +690,7 @@ impl State {
             }
             Ev::ConnectionChanged(p) => return (!p.owner.starts_with("workspace:")).then(|| p.owner.clone()),
             Ev::FeedAdvanced(p) => return (!p.owner.starts_with("workspace:")).then(|| p.owner.clone()),
+            Ev::Attention(c) => return (!c.owner().starts_with("workspace:")).then(|| c.owner().to_string()),
             _ => {}
         }
         if let Some(p) = serde_json::to_value(ev).ok().and_then(|v| v["person"].as_str().map(String::from)) {

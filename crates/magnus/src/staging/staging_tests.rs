@@ -71,6 +71,11 @@ fn a_staged_items_event_reads_back_as_written() {
         grant_id: None,
         hash: None,
         plan: None,
+        revision: 0,
+        condition: None,
+        reservation: None,
+        dispatch_attempt: None,
+        commands: Default::default(),
     };
     let ev = crate::events::Ev::Staged(Change::Created(Box::new(item)));
     let stored = serde_json::to_value(&ev).unwrap();
@@ -116,6 +121,11 @@ fn ledger_closes_staged_items_on_resolution() {
         grant_id: None,
         hash: None,
         plan: None,
+        revision: 0,
+        condition: None,
+        reservation: None,
+        dispatch_attempt: None,
+        commands: Default::default(),
     };
     ledger.apply(&Change::Created(Box::new(item)));
     assert_eq!(ledger.open_for("alice").len(), 1);

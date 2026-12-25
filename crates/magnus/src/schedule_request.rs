@@ -161,7 +161,6 @@ mod tests {
         assert!(props.contains_key("goal") && !props.contains_key("text") && !props.contains_key("scope"), "{}", spec.input_schema);
         let d = spec.description.to_lowercase();
         assert!(d.contains("set up at once") && !d.contains("confirm"), "{d}");
-        assert!(crate::run::CHAT_INSTRUCTIONS.contains("it is set up at once"), "chat.md still has the person confirm a schedule");
     }
 
     /// Cards and inbox items from before rev 140 read as what they are now:

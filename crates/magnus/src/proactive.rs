@@ -281,38 +281,25 @@ impl crate::kernel::Kernel {
     }
 
     /// Wake one review for new items in a connected app, unless one is
-    /// already going (#369). True when a review started: the caller
-    /// advances its baseline only then, so a dropped wake retries on
-    /// the next read. The reason carries the count only; the review
-    /// pulls the items itself, tainting normally through the boundary.
-    /// Items gather for a while after the last such review, unless they
-    /// are `urgent` (`wake_budget::gathering`).
-    pub async fn review_wake_items(self: &Arc<Self>, person: &str, app: &str, n: usize, urgent: bool) -> bool {
+    /// already going (#369). Ambient arrivals gather for the configured
+    /// interval anchored to the first pending item (`wake_budget::gathering`);
+    /// `bypass_gather` is reserved solely for registered dependencies / tests.
+    pub async fn review_wake_items(self: &Arc<Self>, person: &str, app: &str, n: usize, bypass_gather: bool) -> bool {
         if !self.cfg.proactive.on {
             return false;
         }
         let gather = self.cfg.proactive.arrival_gather_minutes.unwrap_or(crate::wake_budget::ARRIVAL_GATHER_MINUTES);
-        if self.read(|s| s.reviewing(person) || (!urgent && crate::wake_budget::gathering(s, person, Utc::now(), gather))) {
+        if self.read(|s| s.reviewing(person) || (!bypass_gather && crate::wake_budget::gathering(s, person, Utc::now(), gather))) {
             return false;
         }
         self.start_review(person, format!("{n} new in {app}"), None, None).await
     }
 
     /// A watched tool answered for the person: diff its items against
-    /// the last two answers, waking a review for new ones (#369). The
-    /// first sighting seeds silently; every read after advances the
-    /// window, news or not, so the window tracks reads, not wakes
-    /// (#414). Items whose wake was dropped stay out of the window, so the
-    /// next read finds them new again instead of losing them. Two answers, not all
-    /// history (#409): no cap to evict from, so an unchanged answer
-    /// diffs empty however large it is, and memory stays two answers
-    /// deep. Every answer also restarts the poll clock (#413): a fresh
-    /// read postpones the next poll, whoever made it.
-    /// `watches` are those of the app the call went through, the
-    /// catalog's included: a catalog app's come with its manifest.
-    /// Returns whether what is new was matched to the plans and work a
-    /// reply could answer: not for an answer without its items, nor the
-    /// first one, which has nothing to tell new from old by.
+    /// the last two answers, persisting durable delivery links before advancing
+    /// the seen window so deferred items survive subsequent empty provider pages.
+    /// No semantic pre-triage, keyword urgency filter, or hidden triage LLM call
+    /// runs here: Magnus owns judgment over every eligible arrival (Revision 2).
     pub(crate) async fn note_watched(self: &Arc<Self>, person: &str, app: &str, remote: &str, watches: &[crate::config::Watch], data: &Value) -> bool {
         let mut matched = false;
         for w in watches.iter().filter(|w| w.tool == remote) {
@@ -357,7 +344,7 @@ impl crate::kernel::Kernel {
                 continue;
             }
             // A reply open work waits on wakes that item (open_work.rs);
-            // the rest go to the review loop as before.
+            // the rest go to the review loop neutrally without semantic pre-triage.
             // A reply first stops the plans it answers (staging/plan.rs) and
             // wakes the work they carry on.
             let news = crate::open_work::news(w, data, &fresh);
@@ -374,30 +361,35 @@ impl crate::kernel::Kernel {
                 }
             };
             matched = true;
-            for (work, fresh) in stopped {
+            for (work, fresh_id) in stopped {
                 let open = self.read(|s| s.open_work.get(&work).is_some_and(|i| i.status.open() && !i.woken.contains(&crate::open_work::Why::Replied)));
-                if open && !replies.iter().any(|(r, _)| r == &work) {
-                    replies.push((work, fresh));
+                if open && !replies.iter().any(|(r, src)| r == &work && src == &fresh_id) {
+                    replies.push((work, fresh_id));
                 }
             }
-            // Each reply wakes the item it answers. One that cannot now (a
-            // review is going, or the budget) is held for the next read.
+            // Persist durable many-to-many delivery batch before advancing seen cursor.
+            let rest: Vec<&(String, Value)> = news.iter().filter(|(id, _)| !replies.iter().any(|(_, r)| r == id)).collect();
+            if let Some(batch) = crate::attention::ingest::build_watch_batch(person, app, remote, &replies, &rest, &fresh) {
+                if let Err(e) = self.emit("kernel", crate::events::Ev::Attention(batch)).await {
+                    tracing::warn!("durable delivery batch not recorded for {person}/{app}: {e:#}");
+                    continue;
+                }
+            }
+            // Each matched work target gets an owed wake; held replies stay out of the seen window.
             let mut held = std::collections::BTreeSet::new();
+            let mut attempted_work = std::collections::BTreeSet::new();
             for (item, reply) in &replies {
+                if !attempted_work.insert(item.clone()) {
+                    continue;
+                }
                 let why = crate::open_work::Why::Replied;
                 if !self.start_review(person, crate::open_work::reason(item, why), None, Some((item.clone(), why))).await {
                     held.insert(reply.clone());
                 }
             }
-            // The rest are judged by their own words, not the whole answer's.
-            let rest: Vec<&(String, Value)> = news.iter().filter(|(id, _)| !replies.iter().any(|(_, r)| r == id)).collect();
-            if !rest.is_empty() {
-                let items = Value::Array(rest.iter().map(|(_, v)| v.clone()).collect());
-                let triage = self.triage_watched_diff_async(person, app, remote, rest.len(), &items).await;
-                let worth_it = triage.actionable && triage.urgency != crate::ambient_watch::Urgency::Ignore;
-                if worth_it && !self.review_wake_items(person, app, rest.len(), triage.urgency == crate::ambient_watch::Urgency::High).await {
-                    held.extend(rest.iter().map(|(id, _)| id.clone()));
-                }
+            // All fresh unmatched items are admitted neutrally (no semantic triage or keyword suppression).
+            if !rest.is_empty() && !self.review_wake_items(person, app, rest.len(), false).await {
+                held.extend(rest.iter().map(|(id, _)| id.clone()));
             }
             // Nothing got through: the window stays, and the next read tries again.
             if fresh.iter().all(|id| held.contains(*id)) {
@@ -415,16 +407,12 @@ impl crate::kernel::Kernel {
         matched
     }
 
-    /// Start the review run itself: the review instruction over the
-    /// person's state, on the per-task budget, which its Auto Review calls
-    /// are charged to as well (#237, spec rev 133).
-    /// Every review starts here, so every one counts against the person's
-    /// wake budget (`wake_budget`), and none starts past it.
-    /// A review for an open item (`open`) reads it first and starts with
-    /// its taint, since its words may come from mail.
+    /// Start the review run itself, enforcing per-class rolling capacity limits
+    /// and protected owed reserves (`wake_budget::refused_for_class`).
     async fn start_review(self: &Arc<Self>, person: &str, reason: String, ended: Option<Ended>, open: Option<(String, crate::open_work::Why)>) -> bool {
-        if let Some(why) = self.read(|s| crate::wake_budget::refused(s, person, Utc::now())) {
-            tracing::debug!("no review for {person} ({reason}): {why}");
+        let class = if open.is_some() || ended.is_some() { crate::wake_budget::WakeClass::Owed } else { crate::wake_budget::classify_reason(&reason) };
+        if let Some(why) = self.read(|s| crate::wake_budget::refused_for_class(s, person, class, &self.cfg.proactive.capacity, Utc::now())) {
+            tracing::debug!("no review for {person} ({reason}, {class:?}): {why}");
             return false;
         }
         // Work that came from a conversation carries on there (open_work/turn.rs).
@@ -443,7 +431,7 @@ impl crate::kernel::Kernel {
         };
         let item_label = open.as_ref().and_then(|(id, _)| self.read(|s| s.open_work.get(id).map(|i| i.label)));
         let context = self.review_context(person, ended.as_ref()).await;
-        let text = format!("Review the person's state ({reason}).\n\n{woke}{context}");
+        let text = format!("Observed update ({reason}).\n\n{woke}{context}");
         // The outcome can quote what the task read: the review starts with
         // the ended run's taint, never clean (#390).
         let label = match (ended.map(|e| e.label), item_label) {

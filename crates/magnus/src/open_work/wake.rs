@@ -1,5 +1,6 @@
-//! What wakes an open item: a new message on the thread it waits on, or
-//! from the sender it waits on, in a watched app; or its time.
+//! What wakes an open item: a new inbound message on the structured thread it
+//! waits on, or from the exact sender address/ID it waits on, in a watched app;
+//! or its due time (Revision 2 §2.2).
 
 use super::{Item, Status, Why};
 use crate::cadence::Zone;
@@ -8,6 +9,9 @@ use crate::kernel::Kernel;
 use crate::state::State;
 use chrono::{DateTime, Utc};
 use serde_json::Value;
+
+/// Connector-defined structured thread/reply identity fields checked for thread waits.
+const THREAD_FIELDS: &[&str] = &["thread_id", "threadId", "conversation_id", "conversationId", "in_reply_to", "inReplyTo", "thread_ts"];
 
 /// The person's waiting item whose time has come and that its time has not
 /// yet woken since it was last set.
@@ -39,13 +43,118 @@ pub(crate) fn same_app(item: Option<&str>, app: &str) -> bool {
     item.is_some_and(|a| a.trim_end_matches('_').eq_ignore_ascii_case(app))
 }
 
-/// Whether one of an app's new items is a reply the item waits on: it
-/// carries the waited-for thread id as one of its values, or comes from
-/// the waited-for sender.
+/// Extract normalized complete email addresses (never substrings) from a header
+/// string like `"Alice Smith <Alice@Example.COM>"` or `"alice@example.com"`.
+fn extract_addresses_str(raw: &str, out: &mut Vec<String>) {
+    for part in raw.split([',', ';']) {
+        let p = part.trim();
+        let candidate = match (p.find('<'), p.rfind('>')) {
+            (Some(a), Some(b)) if a < b => p[a + 1..b].trim(),
+            _ => p.trim_matches(|c: char| c == '"' || c == '\'' || c.is_whitespace()),
+        };
+        if let Some((local, domain)) = candidate.split_once('@') {
+            if !local.is_empty() && !domain.is_empty() && !candidate.chars().any(char::is_whitespace) {
+                out.push(candidate.to_ascii_lowercase());
+            }
+        }
+    }
+}
+
+/// Extract exact normalized mailbox addresses or provider sender IDs from structured
+/// sender fields on a message object.
+fn sender_identities(msg: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let collect_val = |v: &Value, out: &mut Vec<String>| match v {
+        Value::String(s) => {
+            let before = out.len();
+            extract_addresses_str(s, out);
+            if out.len() == before {
+                let trimmed = s.trim();
+                if !trimmed.is_empty() && !trimmed.contains(' ') {
+                    out.push(trimmed.to_ascii_lowercase());
+                }
+            }
+        }
+        Value::Object(obj) => {
+            if let Some(addr) = obj.get("address").and_then(Value::as_str).or_else(|| obj.get("email").and_then(Value::as_str)) {
+                extract_addresses_str(addr, out);
+            }
+            if let Some(ea) = obj.get("emailAddress").and_then(Value::as_object) {
+                if let Some(addr) = ea.get("address").and_then(Value::as_str) {
+                    extract_addresses_str(addr, out);
+                }
+            }
+            if let Some(id) = obj.get("id").and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+                out.push(id.to_ascii_lowercase());
+            }
+        }
+        _ => {}
+    };
+    if let Some(f) = msg.get("from") {
+        collect_val(f, &mut out);
+    }
+    if let Some(s) = msg.get("sender") {
+        collect_val(s, &mut out);
+    }
+    for key in ["from_id", "sender_id", "user_id"] {
+        if let Some(id) = msg.get(key).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
+            out.push(id.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
+/// Reject outbound, sent, or draft items when the connector marks direction.
+fn is_non_inbound(msg: &Value) -> bool {
+    if msg.get("is_draft").and_then(Value::as_bool) == Some(true) || msg.get("isDraft").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    matches!(msg.get("direction").and_then(Value::as_str).map(str::to_ascii_lowercase).as_deref(), Some("outbound" | "sent" | "draft"))
+}
+
+/// Whether `new` is an inbound reply matching the structured wait selector (Revision 2 §2.2):
+/// - Non-inbound (`outbound` / `sent` / `draft`) messages never match.
+/// - When `thread` is specified, matches ONLY connector-defined structured thread/reply
+///   fields (`thread_id`, `conversation_id`, `in_reply_to`, `references`, `thread_ts`),
+///   never arbitrary top-level fields (such as `snippet` or `subject`), and never
+///   silently widens to sender-only matching.
+/// - When `thread` is `None` and `from` is specified, requires exact normalized mailbox
+///   address or provider sender-ID equality (never substring match).
 pub(crate) fn is_reply(new: &Value, thread: Option<&str>, from: &str) -> bool {
-    let has = |v: &Value| v.as_object().is_some_and(|o| o.values().any(|x| x.as_str().is_some_and(|x| Some(x) == thread)));
-    let sender = new.get("from").map(|f| f.to_string().to_lowercase()).unwrap_or_default();
-    (thread.is_some() && has(new)) || (!from.is_empty() && sender.contains(&from.to_lowercase()))
+    if is_non_inbound(new) {
+        return false;
+    }
+    if let Some(expected_thread) = thread.map(str::trim).filter(|t| !t.is_empty()) {
+        let Some(obj) = new.as_object() else { return false };
+        for field in THREAD_FIELDS {
+            if obj.get(*field).and_then(Value::as_str).is_some_and(|v| v.trim() == expected_thread) {
+                return true;
+            }
+        }
+        if let Some(refs) = obj.get("references") {
+            match refs {
+                Value::Array(arr) if arr.iter().any(|v| v.as_str().is_some_and(|s| s.trim() == expected_thread)) => return true,
+                Value::String(s) if s.split_whitespace().any(|tok| tok == expected_thread) => return true,
+                _ => {}
+            }
+        }
+        // Thread condition never silently widens to sender-only matching.
+        return false;
+    }
+    let from = from.trim();
+    if from.is_empty() {
+        return false;
+    }
+    let mut expected = Vec::new();
+    extract_addresses_str(from, &mut expected);
+    if expected.is_empty() && !from.contains(' ') {
+        expected.push(from.to_ascii_lowercase());
+    }
+    if expected.is_empty() {
+        return false;
+    }
+    let actual = sender_identities(new);
+    expected.iter().any(|want| actual.iter().any(|got| got == want))
 }
 
 /// A watched read's new items, each with its id.
@@ -60,12 +169,9 @@ pub(crate) fn news(watch: &crate::config::Watch, data: &Value, fresh: &[&String]
 }
 
 impl Kernel {
-    /// The open items a watched read's new items (`news`) reply to, each
-    /// with the new item's id: those waiting in this app and not woken by
-    /// a reply since they were last set. `before` is when the app was last
-    /// read before this read: what is new now arrived after it, so an item
-    /// set after it is not answered by what is new (that is Magnus's own
-    /// message, sent as it set the item); the next read's news is.
+    /// Complete many-to-many match set of `(work_id, source_id)` pairs between
+    /// a watched read's new items (`news`) and waiting open items (Revision 2 §2.2).
+    /// One message can match multiple waits, and multiple messages can match one wait.
     pub(crate) async fn open_work_replies(&self, person: &str, app: &str, news: &[(String, Value)], before: Option<DateTime<Utc>>) -> anyhow::Result<Vec<(String, String)>> {
         let Some(before) = before else { return Ok(vec![]) };
         let waiting: Vec<Item> = self.read(|s| {
@@ -83,8 +189,9 @@ impl Kernel {
         for (id, new) in news {
             for i in &waiting {
                 let from = words.get(&i.id).map(|w| w.waiting_from.as_str()).unwrap_or_default();
-                if is_reply(new, i.waiting_thread.as_deref(), from) && !out.iter().any(|(o, _)| o == &i.id) {
-                    out.push((i.id.clone(), id.clone()));
+                let pair = (i.id.clone(), id.clone());
+                if is_reply(new, i.waiting_thread.as_deref(), from) && !out.contains(&pair) {
+                    out.push(pair);
                 }
             }
         }
@@ -130,15 +237,37 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_is_on_the_thread_or_from_the_sender() {
-        let gmail = json!({ "thread_id": "18c2", "snippet": "Thanks, attached" });
+    fn structured_reply_matching_rejects_arbitrary_fields_substrings_widening_and_outbound() {
+        let gmail = json!({ "thread_id": "18c2", "snippet": "Thanks, attached", "from": "Jaz <jazlyn@example.com>" });
         assert!(is_reply(&gmail, Some("18c2"), ""));
         assert!(!is_reply(&gmail, Some("18c3"), ""));
-        let outlook = json!({ "message_id": "m9", "conversation_id": "c1", "from": "Jazlyn@Example.com" });
-        assert!(is_reply(&outlook, None, "jazlyn@example.com"));
-        assert!(is_reply(&outlook, Some("c1"), ""));
-        assert!(!is_reply(&outlook, None, "emely@example.com"));
-        assert!(!is_reply(&outlook, None, ""), "no wait matches nothing");
+
+        // Arbitrary top-level string (snippet/subject) MUST NOT match a thread ID.
+        let spoof = json!({ "thread_id": "other", "snippet": "18c2", "subject": "18c2" });
+        assert!(!is_reply(&spoof, Some("18c2"), ""), "arbitrary field matched thread_id");
+
+        // Thread wait MUST NOT silently widen to sender-only matching.
+        let wrong_thread_same_sender = json!({ "thread_id": "9999", "from": "jazlyn@example.com" });
+        assert!(!is_reply(&wrong_thread_same_sender, Some("18c2"), "jazlyn@example.com"), "thread wait widened to sender");
+
+        // Exact mailbox address matching rejects substring spoofing (alice@co.com != malice@co.com).
+        let malice = json!({ "from": "Malice <malice@example.com>" });
+        assert!(!is_reply(&malice, None, "alice@example.com"), "substring sender matched");
+        let alice = json!({ "from": "Alice <Alice@Example.com>" });
+        assert!(is_reply(&alice, None, "alice@example.com"));
+
+        // Structured Graph emailAddress object matches exact address.
+        let graph = json!({ "conversationId": "c1", "from": { "emailAddress": { "address": "Jazlyn@Example.com" } } });
+        assert!(is_reply(&graph, None, "jazlyn@example.com"));
+        assert!(is_reply(&graph, Some("c1"), ""));
+
+        // Outbound and draft messages never match as inbound replies.
+        let outbound = json!({ "thread_id": "18c2", "direction": "outbound", "from": "jazlyn@example.com" });
+        assert!(!is_reply(&outbound, Some("18c2"), ""));
+        let draft = json!({ "thread_id": "18c2", "is_draft": true, "from": "jazlyn@example.com" });
+        assert!(!is_reply(&draft, Some("18c2"), ""));
+
+        assert!(!is_reply(&graph, None, ""), "no wait matches nothing");
     }
 
     #[test]

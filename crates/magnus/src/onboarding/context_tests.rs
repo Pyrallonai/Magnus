@@ -52,11 +52,26 @@ pub(super) async fn stepped(s: &Server, id: &str) -> String {
     t
 }
 
-/// The system context of a new run of mo's.
+/// The full context (static system prefix + typed scoped data blocks) of `run_id`.
+async fn run_context(s: &Server, run_id: &str) -> String {
+    let r = s.k.read(|st| st.runs[run_id].clone());
+    let (sys, msgs, _, _) = s.k.context_with(&r).await.unwrap();
+    let msg_text: String = msgs
+        .iter()
+        .flat_map(|m| m.content.iter())
+        .filter_map(|b| match b {
+            magnus_adapter_proto::Block::Text { text } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    format!("{sys}\n{msg_text}")
+}
+
+/// The full context (static system prefix + typed scoped data blocks) of a new run of mo's.
 async fn mos_context(s: &Server) -> String {
     let run = idle_run(s).await;
-    let r = s.k.read(|st| st.runs[&run].clone());
-    s.k.context_with(&r).await.unwrap().0
+    run_context(s, &run).await
 }
 
 pub(super) fn profile(tool: &str, field: &str, quote: &str) -> Value {
@@ -217,8 +232,7 @@ fn the_company_context_is_an_admins_and_in_everyones_runs() {
                 && context.contains("- Who handles what: Ana: invoices and payments; Lee: purchasing"),
             "a member's run lacks the company"
         );
-        let r = s.k.read(|st| st.runs[&before].clone());
-        assert!(!s.k.context_with(&r).await.unwrap().0.contains("Acme GmbH"), "a run started before it was written carries it");
+        assert!(!run_context(&s, &before).await.contains("Acme GmbH"), "a run started before it was written carries it");
         // A bundle document, checked and versioned as one.
         let doc = s.k.read(|st| st.library.bundle().get(super::COMPANY_PATH).cloned()).expect("no bundle document");
         assert_eq!((doc.scope.as_str(), doc.writer.as_deref()), ("org", Some("ana")));
@@ -445,8 +459,7 @@ fn company_sales_defaults_to_admins_only_across_routes_prompts_and_bundle_until_
         assert!(mo_ctx.contains("- Name: Acme GmbH") && !mo_ctx.contains("280k"), "member run prompt leaked sales: {mo_ctx}");
         let (_, ana_run) = s.k.start(crate::start::Start::new("ana", "plan quarter", crate::start::Origin::Request { by: "ana".into() })).await.unwrap();
         idle(&s, &ana_run).await;
-        let r = s.k.read(|st| st.runs[&ana_run].clone());
-        let ana_ctx = s.k.context_with(&r).await.unwrap().0;
+        let ana_ctx = run_context(&s, &ana_run).await;
         assert!(ana_ctx.contains("- How sales are going: 1,400 orders a month, €280k revenue"), "admin run prompt lacked sales: {ana_ctx}");
 
         // Bundle read & search also hide sales from members and forbid direct run overwrites.

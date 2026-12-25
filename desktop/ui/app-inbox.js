@@ -546,16 +546,33 @@ function stagedDraftCard(st) {
   const scopes = Array.isArray(st.offered_scopes) && st.offered_scopes.length ? st.offered_scopes : ["once"];
   const scopeLabels = { once: "Just this once", recipient: "Always allow this recipient", domain: "Always allow this domain" };
   const plan = st.plan || null;
+  const cond = st.condition || null;
   const approved = !!(plan && plan.approved_by);
-  const buttons = !plan
-    ? `${scopes.length > 1 ? `<select data-staged-scope aria-label="Future scope">${scopes.map(s => `<option value="${esc(s)}">${esc(scopeLabels[s] || s)}</option>`).join("")}</select>` : ""}
-      <button type="button" class="primary" data-staged-act="sent" data-id="${esc(st.id)}">Send</button>
-      <button type="button" data-staged-act="discarded" data-id="${esc(st.id)}">Discard</button>`
-    : approved
-      ? `<button type="button" data-staged-act="sent" data-id="${esc(st.id)}">Send now</button>
-      <button type="button" data-staged-act="discarded" data-id="${esc(st.id)}">Cancel it</button>`
-      : `<button type="button" class="primary" data-staged-act="sent" data-id="${esc(st.id)}">Approve</button>
-      <button type="button" data-staged-act="discarded" data-id="${esc(st.id)}">Discard</button>`;
+  const rev = cond && typeof cond.revision === "number" ? cond.revision : 0;
+  const condButtons = cond
+    ? (cond.state === "dispatch_unresolved"
+      ? `<button type="button" data-cond-op="cancel" data-id="${esc(st.id)}" data-rev="${rev}">Cancel pending</button>`
+      : cond.state === "held"
+        ? `<button type="button" class="primary" data-cond-op="renew_verification" data-id="${esc(st.id)}" data-rev="${rev}">Renew check</button>
+          <button type="button" data-cond-op="authorize_unconditional" data-id="${esc(st.id)}" data-rev="${rev}">Send without condition</button>
+          <button type="button" data-cond-op="cancel" data-id="${esc(st.id)}" data-rev="${rev}">Cancel</button>`
+        : approved
+          ? `<button type="button" data-cond-op="authorize_unconditional" data-id="${esc(st.id)}" data-rev="${rev}">Send without condition</button>
+            <button type="button" data-cond-op="cancel" data-id="${esc(st.id)}" data-rev="${rev}">Cancel it</button>`
+          : `<button type="button" class="primary" data-cond-op="approve" data-id="${esc(st.id)}" data-rev="${rev}">Approve</button>
+            <button type="button" data-cond-op="cancel" data-id="${esc(st.id)}" data-rev="${rev}">Discard</button>`)
+    : null;
+  const buttons = condButtons !== null
+    ? condButtons
+    : !plan
+      ? `${scopes.length > 1 ? `<select data-staged-scope aria-label="Future scope">${scopes.map(s => `<option value="${esc(s)}">${esc(scopeLabels[s] || s)}</option>`).join("")}</select>` : ""}
+        <button type="button" class="primary" data-staged-act="sent" data-id="${esc(st.id)}">Send</button>
+        <button type="button" data-staged-act="discarded" data-id="${esc(st.id)}">Discard</button>`
+      : approved
+        ? `<button type="button" data-staged-act="sent" data-id="${esc(st.id)}">Send now</button>
+        <button type="button" data-staged-act="discarded" data-id="${esc(st.id)}">Cancel it</button>`
+        : `<button type="button" class="primary" data-staged-act="sent" data-id="${esc(st.id)}">Approve</button>
+        <button type="button" data-staged-act="discarded" data-id="${esc(st.id)}">Discard</button>`;
   return `<article class="card item" data-staged="${esc(st.id)}">
     <div class="spread"><span class="kind">${plan ? "Planned send" : "Staged draft"} · ${esc(st.app_title || st.app)}${st.account ? ` · ${esc(st.account)}` : ""}</span><span class="small faint">${esc(when(st.created_at))}</span></div>
     <p class="ask-sentence">${esc(st.sentence || st.tool)}</p>
@@ -570,9 +587,12 @@ function stagedDraftCard(st) {
 /** When a planned send goes and what stops it, as its card says. */
 function planLine(st) {
   const p = st.plan || {};
+  const c = st.condition || null;
   const at = new Date(p.at).toLocaleString(undefined, { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
   const who = (Array.isArray(st.provenance) ? st.provenance : []).map(x => x.destination).filter(Boolean);
   const unless = p.unless_reply ? ` unless ${who.length ? who.join(" or ") : "someone on the thread"} replies first` : "";
+  if (c && c.state === "dispatch_unresolved") return `Send in progress (reconciling). Planned ${at}${unless}.`;
+  if (c && c.state === "held") return `Held (${c.hold_reason || "unverified"}): automatic send paused. Planned ${at}${unless}.`;
   return p.approved_by ? `Approved. Sends ${at}${unless}.` : `Sends ${at}${unless}, once you approve it. You need not be here when it goes.`;
 }
 

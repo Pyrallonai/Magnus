@@ -38,6 +38,8 @@ fn kernel_supported_for_adapter(adapter_kind: &str) -> &'static [Predicate] {
     match adapter_kind {
         ADAPTER_GMAIL_HISTORY_V1 => &[Predicate::Discovery, Predicate::PositiveReply],
         ADAPTER_GRAPH_MESSAGES_DELTA_V1 => &[Predicate::Discovery, Predicate::PositiveReply],
+        #[cfg(test)]
+        "synthetic_strict_v1" => &[Predicate::Discovery, Predicate::PositiveReply, Predicate::StrictNegativeAbsence],
         _ => &[Predicate::Discovery],
     }
 }

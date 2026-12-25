@@ -22,6 +22,7 @@ use crate::chat_thread::Entry;
 use crate::events::Ev;
 use crate::extract::Caller;
 use crate::kernel::{new_id, Kernel};
+#[cfg(test)]
 use crate::state::Run;
 use crate::state::State as Projection;
 use axum::extract::{Path, State};
@@ -31,6 +32,7 @@ use axum::routing::{get, post};
 use axum::{Json, Router};
 use chrono::{DateTime, Utc};
 use serde_json::{json, Value};
+#[cfg(test)]
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -58,6 +60,7 @@ pub fn marked(s: &Projection, person: &str, thread: &str, mut entries: Vec<Entry
 /// out). A message written by a run that read content from outside
 /// the conversation is named without its words: they would bring its taint
 /// into every later run of theirs.
+#[cfg(test)]
 pub(crate) fn reactions_before(s: &Projection, person: &str, before: DateTime<Utc>) -> Vec<(DateTime<Utc>, String)> {
     let Some(mine) = s.thread_extras.reactions().get(person) else { return vec![] };
     // A card's proposing run: cards live in run results, with no state
@@ -124,6 +127,7 @@ pub(crate) fn reactions_before(s: &Projection, person: &str, before: DateTime<Ut
 
 /// The person's disagreements recorded before `before` and still open then,
 /// newest first, each with its id for recording the outcome.
+#[cfg(test)]
 pub(crate) fn open_before(s: &Projection, person: &str, before: DateTime<Utc>) -> Vec<(DateTime<Utc>, String)> {
     let mut out: Vec<(DateTime<Utc>, String)> = s
         .thread_extras

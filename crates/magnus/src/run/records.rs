@@ -243,11 +243,6 @@ impl Kernel {
         let Some(last) = run.replies.last() else { return Ok(Flow::Continue) };
         let answer = last.text();
         if run.pending_calls().is_empty() && !answer.is_empty() && last.calls().iter().all(|c| c.tool() == Some("show")) {
-            if let Some(text) = self.open_work_nudge(&run) {
-                let step = run.replies.len() as u32;
-                self.emit("kernel", Ev::Notice { run: rid.into(), step, text }).await?;
-                return Ok(Flow::Continue);
-            }
             self.end_chat_turn(&run, answer).await?;
             return Ok(Flow::Stop);
         }
@@ -282,11 +277,6 @@ impl Kernel {
     /// deliverable's shape, never its content.
     async fn complete(self: &Arc<Self>, run: &Run, call_id: &str, input: &Value) -> Result<Flow> {
         let rid = run.id.as_str();
-        // Where the work stands is said before it ends (open_work.rs).
-        if let Some(text) = self.open_work_nudge(run) {
-            self.result(rid, call_id, format!("Not finished yet. {text}"), true).await?;
-            return Ok(Flow::Continue);
-        }
         let view = input.get("deliverable").cloned().unwrap_or(Value::Null);
         let spoken = input["spoken"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
         let files: Vec<String> = run.outputs.iter().map(|(_, n, ..)| n.clone()).collect();

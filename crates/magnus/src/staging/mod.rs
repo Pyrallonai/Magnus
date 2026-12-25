@@ -22,9 +22,16 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+pub use condition::{
+    evaluate as evaluate_condition, BoundSource, CommandReceipt, ConditionCommandBody, ConditionDecision, ConditionOp, ConditionSnapshot, CoverageProofV1, CutoffRule,
+    DispatchAttempt, EffectReservation, PositiveReply, ReplyConditionV1, SourceObservation, UnknownReason,
+};
+pub use condition_routes::condition_route;
 pub use plan::{plan_words, Plan, PlanHold};
 pub use routes::{list_route, resolve_route, ResolveBody};
 
+mod condition;
+mod condition_routes;
 mod plan;
 mod routes;
 mod send;
@@ -124,6 +131,21 @@ pub struct StagedItem {
     /// When it goes, for a send Magnus planned for later (`plan.rs`).
     #[serde(default)]
     pub plan: Option<Plan>,
+    /// Monotonic revision of this staged item's conditional state.
+    #[serde(default)]
+    pub revision: u64,
+    /// Bound reply condition for conditional planned sends (`ReplyConditionV1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub condition: Option<ReplyConditionV1>,
+    /// Active one-use dispatch reservation (`EffectReservationV1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reservation: Option<EffectReservation>,
+    /// Most recent committed dispatch attempt (`DispatchAttemptV1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_attempt: Option<DispatchAttempt>,
+    /// Idempotent command receipts keyed by `command_id`.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub commands: BTreeMap<String, CommandReceipt>,
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -163,6 +185,57 @@ pub enum Change {
         held_at: DateTime<Utc>,
         deadline_at: DateTime<Utc>,
     },
+    /// Companion event binding a [`ReplyConditionV1`] to a staged item and revision.
+    ConditionBound {
+        id: String,
+        revision: u64,
+        condition: Box<ReplyConditionV1>,
+        deadline_at: DateTime<Utc>,
+    },
+    /// Renewed verification window started explicitly by the owner.
+    ConditionRenewed {
+        id: String,
+        revision: u64,
+        by: String,
+        deadline_at: DateTime<Utc>,
+        renewed_at: DateTime<Utc>,
+    },
+    /// One-use effect reservation binding a single bounded dispatch without
+    /// inserting a general `Ev::Approval` into the approval pool.
+    EffectReserved {
+        id: String,
+        reservation_id: String,
+        operation_id: String,
+        generation: u64,
+        approval_revision: u64,
+        by: String,
+        reserved_at: DateTime<Utc>,
+        #[serde(default)]
+        unconditional: bool,
+    },
+    /// Final boundary commit pairing an active reservation with its `Ev::Intent`.
+    DispatchAttempted {
+        id: String,
+        reservation_id: String,
+        operation_id: String,
+        attempt_generation: u64,
+        intent_key: String,
+        at: DateTime<Utc>,
+    },
+    /// Explicit cancellation/invalidation of a pending reservation.
+    ReservationCancelled {
+        id: String,
+        reservation_id: String,
+        reason: String,
+        at: DateTime<Utc>,
+    },
+    /// Recorded idempotent receipt for a `POST /v1/staged/{id}/condition` command.
+    ConditionCommandRecorded {
+        id: String,
+        command_id: String,
+        request_digest: String,
+        receipt: Value,
+    },
 }
 
 /// A created staged item as written before 2026-11-24: its `kind` field had
@@ -201,12 +274,19 @@ impl Ledger {
                     if grant_id.is_some() {
                         item.grant_id = grant_id.clone();
                     }
+                    if let Some(resv) = item.reservation.as_mut() {
+                        if !resv.consumed && !resv.cancelled {
+                            resv.cancelled = true;
+                            resv.cancel_reason = Some("staged_item_resolved".into());
+                        }
+                    }
                 }
             }
             Change::Approved { id, by, input, hash } => {
                 if let Some(item) = self.items.get_mut(id) {
                     if let Some(plan) = item.plan.as_mut() {
                         plan.approved_by = Some(by.clone());
+                        item.revision = item.revision.saturating_add(1);
                         if let Some(input) = input {
                             item.input = input.clone();
                         }
@@ -230,11 +310,85 @@ impl Ledger {
                     }
                 }
             }
+            Change::ConditionBound { id, revision, condition, .. } => {
+                if let Some(item) = self.items.get_mut(id) {
+                    item.revision = item.revision.max(*revision);
+                    item.condition = Some((**condition).clone());
+                }
+            }
+            Change::ConditionRenewed { id, revision, .. } => {
+                if let Some(item) = self.items.get_mut(id) {
+                    item.revision = item.revision.max(*revision);
+                    if let Some(plan) = item.plan.as_mut() {
+                        plan.hold = None;
+                    }
+                }
+            }
+            Change::EffectReserved { id, reservation_id, operation_id, generation, approval_revision, by, reserved_at, unconditional } => {
+                if let Some(item) = self.items.get_mut(id) {
+                    item.revision = item.revision.max(*approval_revision);
+                    item.reservation = Some(EffectReservation {
+                        reservation_id: reservation_id.clone(),
+                        operation_id: operation_id.clone(),
+                        generation: *generation,
+                        approval_revision: *approval_revision,
+                        by: by.clone(),
+                        reserved_at: *reserved_at,
+                        unconditional: *unconditional,
+                        consumed: false,
+                        cancelled: false,
+                        cancel_reason: None,
+                    });
+                }
+            }
+            Change::DispatchAttempted { id, reservation_id, operation_id, attempt_generation, intent_key, at } => {
+                if let Some(item) = self.items.get_mut(id) {
+                    if let Some(resv) = item.reservation.as_mut() {
+                        if resv.reservation_id == *reservation_id && resv.operation_id == *operation_id {
+                            resv.consumed = true;
+                        }
+                    }
+                    item.dispatch_attempt = Some(DispatchAttempt {
+                        reservation_id: reservation_id.clone(),
+                        operation_id: operation_id.clone(),
+                        attempt_generation: *attempt_generation,
+                        intent_key: intent_key.clone(),
+                        at: *at,
+                    });
+                }
+            }
+            Change::ReservationCancelled { id, reservation_id, reason, .. } => {
+                if let Some(item) = self.items.get_mut(id) {
+                    if let Some(resv) = item.reservation.as_mut() {
+                        if resv.reservation_id == *reservation_id {
+                            resv.cancelled = true;
+                            resv.cancel_reason = Some(reason.clone());
+                        }
+                    }
+                }
+            }
+            Change::ConditionCommandRecorded { id, command_id, request_digest, receipt } => {
+                if let Some(item) = self.items.get_mut(id) {
+                    item.commands.insert(command_id.clone(), CommandReceipt { request_digest: request_digest.clone(), receipt: receipt.clone() });
+                }
+            }
         }
     }
 
     pub fn get(&self, id: &str) -> Option<&StagedItem> {
         self.items.get(id)
+    }
+
+    /// Whether `staged_id` holds an active, unconsumed, uncancelled reservation
+    /// matching `(reservation_id, operation_id, generation)` for an unresolved item.
+    pub fn has_active_reservation(&self, staged_id: &str, reservation_id: &str, operation_id: &str, generation: u64) -> bool {
+        self.items.get(staged_id).is_some_and(|item| {
+            item.resolution.is_none()
+                && item
+                    .reservation
+                    .as_ref()
+                    .is_some_and(|r| !r.consumed && !r.cancelled && r.reservation_id == reservation_id && r.operation_id == operation_id && r.generation == generation)
+        })
     }
 
     pub fn open_for(&self, person: &str) -> Vec<&StagedItem> {
@@ -365,6 +519,11 @@ impl Kernel {
             grant_id: None,
             hash: Some(crate::boundary::shown_hash(a, shown)),
             plan: meta.plan,
+            revision: 0,
+            condition: None,
+            reservation: None,
+            dispatch_attempt: None,
+            commands: Default::default(),
         };
         self.emit("kernel", Ev::Staged(Change::Created(Box::new(item)))).await?;
         Ok(id)

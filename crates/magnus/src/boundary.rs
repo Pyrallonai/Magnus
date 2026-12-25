@@ -70,6 +70,22 @@ pub struct Action {
     pub issuer: Issuer,
 }
 
+/// Kernel-constructed single-use dispatch binding for reserved staged sends
+/// (Revision 2 §1.3). Never deserialized from routes, tools, or connectors.
+#[derive(Clone, Debug)]
+pub(crate) struct DispatchBinding {
+    pub(crate) staged_id: String,
+    pub(crate) reservation_id: String,
+    pub(crate) operation_id: String,
+    pub(crate) generation: u64,
+}
+
+impl DispatchBinding {
+    pub(crate) fn new(staged_id: String, reservation_id: String, operation_id: String, generation: u64) -> Self {
+        Self { staged_id, reservation_id, operation_id, generation }
+    }
+}
+
 #[derive(Debug)]
 pub enum Verdict {
     /// A result was recorded for the call.
@@ -269,7 +285,14 @@ pub(crate) enum Gate {
 impl Kernel {
     /// Run an action through the boundary. Errors inside any stage deny it.
     pub async fn execute(self: &Arc<Self>, a: Action) -> Result<Verdict> {
-        match Box::pin(self.pipeline(&a)).await {
+        self.execute_with_binding(a, None).await
+    }
+
+    /// Run an action through the boundary with an optional kernel-constructed
+    /// [`DispatchBinding`]. Bound sends derive single-use authorization from an
+    /// active staged reservation and consume it atomically with `Ev::Intent`.
+    pub(crate) async fn execute_with_binding(self: &Arc<Self>, a: Action, binding: Option<DispatchBinding>) -> Result<Verdict> {
+        match Box::pin(self.pipeline(&a, binding.as_ref())).await {
             Ok(v) => Ok(v),
             Err(e) => {
                 // Fail closed. If even the denial cannot be recorded, the error
@@ -281,7 +304,7 @@ impl Kernel {
         }
     }
 
-    async fn pipeline(self: &Arc<Self>, a: &Action) -> Result<Verdict> {
+    async fn pipeline(self: &Arc<Self>, a: &Action, binding: Option<&DispatchBinding>) -> Result<Verdict> {
         // 1. Identify: the run, the person and the tool are known.
         let Some(run) = self.read(|s| s.runs.get(&a.run).cloned()) else { return Err(anyhow!("unknown run {}", a.run)) };
         let person = self.person(&run.person).ok_or_else(|| anyhow!("unknown person {}", run.person))?;
@@ -359,7 +382,14 @@ impl Kernel {
         };
 
         // 5. The person's answer, one of the four asks, or Auto Review.
-        if let Gate::Stop(v) = Box::pin(self.settle(a, &run, &f, shown.as_ref(), asked)).await? {
+        // A kernel DispatchBinding authorizes this single operation via its
+        // active reservation without inserting a general Ev::Approval.
+        if let Some(b) = binding {
+            let active = self.read(|s| s.staged.has_active_reservation(&b.staged_id, &b.reservation_id, &b.operation_id, b.generation));
+            if !active {
+                return self.deny(a, "reservation", "staged dispatch reservation is no longer active", false, None).await;
+            }
+        } else if let Gate::Stop(v) = Box::pin(self.settle(a, &run, &f, shown.as_ref(), asked)).await? {
             return Ok(v);
         }
 
@@ -421,19 +451,39 @@ impl Kernel {
         // 8. Execute: intent first, then the call, then the result. After an
         // irreversible action the server reads the world back (spec rev 147).
         if !resend {
-            self.emit(
-                "kernel",
-                Ev::Intent(crate::events::IntentPayload {
-                    run: a.run.clone(),
-                    call_id: a.call_id.clone(),
-                    step_id: a.step_id.clone(),
-                    key: key.clone(),
-                    tool: a.tool.clone(),
-                    input: a.input.clone(),
-                    issuer: a.issuer.as_str().into(),
-                }),
-            )
-            .await?;
+            let intent = Ev::Intent(crate::events::IntentPayload {
+                run: a.run.clone(),
+                call_id: a.call_id.clone(),
+                step_id: a.step_id.clone(),
+                key: key.clone(),
+                tool: a.tool.clone(),
+                input: a.input.clone(),
+                issuer: a.issuer.as_str().into(),
+            });
+            if let Some(b) = binding {
+                let committed_at = chrono::Utc::now();
+                let res = self
+                    .try_emit_all::<(), &'static str>(|s| {
+                        if !s.staged.has_active_reservation(&b.staged_id, &b.reservation_id, &b.operation_id, b.generation) {
+                            return crate::kernel::CheckedPlan::Conflict("staged dispatch reservation was invalidated before intent commit");
+                        }
+                        let attempt = Ev::Staged(crate::staging::Change::DispatchAttempted {
+                            id: b.staged_id.clone(),
+                            reservation_id: b.reservation_id.clone(),
+                            operation_id: b.operation_id.clone(),
+                            attempt_generation: b.generation,
+                            intent_key: key.clone(),
+                            at: committed_at,
+                        });
+                        crate::kernel::CheckedPlan::Emit(vec![("kernel".into(), intent.clone()), ("kernel".into(), attempt)], ())
+                    })
+                    .await?;
+                if let crate::commit::WriteOutcome::Conflict(why) = res {
+                    return self.deny(a, "reservation", why, false, None).await;
+                }
+            } else {
+                self.emit("kernel", intent).await?;
+            }
         }
         // memory_search returns content with the taint it was written under
         // (M1), taken from the same entries it returns: a second lookup could
@@ -483,6 +533,11 @@ impl Kernel {
                 // The request may have reached the app. Resolve as after a crash.
                 tracing::warn!("{}: outcome unknown: {m}", a.tool);
                 match self.reconcile(a, &f, &key).await? {
+                    Gate::Pass if binding.is_some() => {
+                        // Revision 2 §1.3: disable implicit write retries on bound sends.
+                        let text = err_text(&format!("{}: the outcome is unknown ({}); held for reconciliation.", a.tool, clean(&m)), false);
+                        self.record(a, Some(key), Record { status: "unknown", text, is_error: true, label: f.label, data: None }).await
+                    }
                     Gate::Pass => {
                         // The resend's answer is finished as a first try's is.
                         match Box::pin(self.call(a, &f, bearer, &person, &key, stops)).await {

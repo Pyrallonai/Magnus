@@ -766,6 +766,8 @@ pub enum Ev {
     ConnectionChanged(ConnectionChangedPayload),
     /// Kernel-owned observation feed advance with scoped cursor and gaps.
     FeedAdvanced(FeedAdvancedPayload),
+    /// Durable wait registrations, delivery batches, leases, and settlements.
+    Attention(crate::attention::Change),
 }
 
 #[path = "events_content.rs"]

@@ -7,9 +7,8 @@ use crate::commitments::{due, parse_by_in_zone};
 use crate::events::Ev;
 use crate::extract::Caller;
 use crate::kernel::Kernel;
-use crate::run::kind::RunKind;
 use crate::state::{Reply, Run};
-use crate::tools::{Label, Risk};
+use crate::tools::Label;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -17,18 +16,14 @@ use axum::routing::{delete, get};
 use axum::{Json, Router};
 use chrono::Utc;
 use serde_json::{json, Value};
-use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::Arc;
 
 /// The longest a few words of an item may be, in characters.
 const MAX_WORDS_CHARS: usize = 300;
 
 /// The most open items a run's context lists.
 const MAX_LISTED: usize = 12;
-
-/// The runs already asked to say where their work stands: a second ending
-/// without saying ends the run as before.
-static ASKED: Mutex<BTreeSet<String>> = Mutex::new(BTreeSet::new());
 
 /// How the ask that a run say where its work stands begins: it is a
 /// notice, and `chat_answer` finds it by these words.
@@ -215,46 +210,6 @@ impl Kernel {
             Status::Done | Status::HandedBack => format!("Recorded {id} {}: it is closed.", status.word()),
         };
         Ok((text, false, Some(json!({ "id": id, "status": status }))))
-    }
-
-    /// Whether the run must say where its work stands before it ends, and
-    /// the notice that tells it so: once, for a run that acted in one of the
-    /// person's apps (not a read), or that works where an item is open, and
-    /// has not said. A schedule's run is its schedule's: it is asked only
-    /// where an item is open. None to end it.
-    pub(crate) fn open_work_nudge(&self, run: &Run) -> Option<String> {
-        let kind = self.run_kind(&run.id);
-        if matches!(kind, RunKind::Poll | RunKind::SubAgent(_)) {
-            return None;
-        }
-        let run = self.read(|s| s.runs.get(&run.id).cloned()).unwrap_or_else(|| run.clone());
-        if run.intents.values().any(|i| i.tool == "work_status") {
-            if let Ok(mut a) = ASKED.lock() {
-                a.remove(&run.id);
-            }
-            return None;
-        }
-        let thread = self.read(|s| s.tasks.get(&run.task).and_then(|t| t.chat.as_ref().map(|c| c.thread.clone())));
-        let here: Vec<String> = self.read(|s| s.open_work.open_of(&run.person).filter(|i| i.concerns(&run.id, &run.task, thread.as_deref())).map(|i| i.id.clone()).collect());
-        let changed =
-            kind != RunKind::Scheduled && run.intents.values().any(|i| crate::boundary::facts(self, &i.tool).is_some_and(|f| f.connector.is_some() && f.risk != Risk::Read));
-        // A person's chat turn that changed nothing answered them: an item
-        // merely open in its thread is no reason to ask (owner, 2026-12-02:
-        // answers vanished behind a status line).
-        let asked_here = !here.is_empty() && kind != RunKind::ChatTurn;
-        if !asked_here && !changed {
-            return None;
-        }
-        let first = ASKED.lock().map(|mut a| a.insert(run.id.clone())).unwrap_or(false);
-        if !first {
-            if let Ok(mut a) = ASKED.lock() {
-                a.remove(&run.id);
-            }
-            return None;
-        }
-        let open = if here.is_empty() { String::new() } else { format!(" Open here: {}.", here.join(", ")) };
-        let again = if kind.is_chat_turn() { " Your answer above is what the person sees; text you write after this is added below it." } else { "" };
-        Some(format!("{NUDGE}{open}{again}"))
     }
 
     /// The section a run's system context carries: the person's open items

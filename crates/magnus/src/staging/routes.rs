@@ -418,6 +418,7 @@ pub async fn list_route(
                     "offered_scopes": offered_scopes(&dests),
                     "created_at": item.created_at,
                     "plan": item.plan,
+                    "condition": super::condition_routes::condition_view(s, item),
                 })
             })
             .collect()

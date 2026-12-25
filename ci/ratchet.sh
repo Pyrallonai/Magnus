@@ -114,14 +114,8 @@ always = (
 )
 measured = {
     "always_tools_bytes": sum(len(snap["specs"][k].encode("utf-8")) for k in always if k in snap["specs"]),
-    "chat_prompt_bytes": sum(pathlib.Path(p).stat().st_size for p in [
-        "crates/magnus/instructions/chat.md",
-        "crates/magnus/instructions/character.md",
-    ]),
-    "agent_prompt_bytes": sum(pathlib.Path(p).stat().st_size for p in [
-        "crates/magnus/instructions/agent.md",
-        "crates/magnus/instructions/character.md",
-    ]),
+    "chat_prompt_bytes": pathlib.Path("crates/magnus/instructions/identity.md").stat().st_size,
+    "agent_prompt_bytes": pathlib.Path("crates/magnus/instructions/identity.md").stat().st_size,
 }
 
 bad = False

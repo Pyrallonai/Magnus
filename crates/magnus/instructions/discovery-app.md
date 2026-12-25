@@ -1,1 +1,0 @@
-They have just connected {app}, after Magnus first read their apps. This reading is for {app} alone: read only its tools. What Magnus noticed from their other apps is on their screens already, so propose only what {app} adds or shows better.

@@ -366,11 +366,11 @@ async fn cross_stage_end_to_end_pipeline_audit() {
         router.record_failure_at("gemini", "gemini-2.5-flash-lite", ErrorClass::Unavailable, now);
         router.record_failure_at("openai", "gpt-5-mini", ErrorClass::Unavailable, now);
     }
-    let fallback = router.resolve_at(&cfg, &off, TaskClass::AmbientTriage, primary, now);
+    let fallback = router.resolve_at(&cfg, &off, TaskClass::NanoWorkflow, primary, now);
     assert_eq!((fallback.adapter.as_str(), fallback.model.as_str()), ("gemini", "gemini-2.5-flash"));
     let rev = router.resolve_at(&cfg, &off, TaskClass::AutoReview, primary, now);
     assert_eq!((rev.adapter.as_str(), rev.model.as_str()), ("openai", "gpt-5-mini"));
-    let probe = router.resolve_at(&cfg, &off, TaskClass::AmbientTriage, primary, now + CIRCUIT_OPEN_SECS + Duration::from_secs(1));
+    let probe = router.resolve_at(&cfg, &off, TaskClass::NanoWorkflow, primary, now + CIRCUIT_OPEN_SECS + Duration::from_secs(1));
     assert_eq!((probe.adapter.as_str(), probe.model.as_str()), ("gemini", "gemini-2.5-flash-lite"));
 
     // Stage 2: Typed destination patterns + Cedar adversarial self-verification.

@@ -1,15 +1,14 @@
-//! Identity and character (DECISIONS.md, "Identity and characters"): every
-//! model call where Magnus speaks, chat or task, carries its identity and its
-//! character, and the instructions version logged with each call is the hash
-//! of exactly what that call was sent, character included.
+//! Identity and authority boundary (Revision 2 §2): every model call where
+//! Magnus speaks carries the minimal verbatim identity and single immutable
+//! authority declaration, and the instructions version logged with each call
+//! is the hash of the exact system prompt sent.
 
 use magnus_invariants::*;
 use serde_json::{json, Value};
 use sha2::Digest;
 
-const IDENTITY: &str = "You speak and act as Magnus, never as the person.";
-const CHARACTER: &str = "# Your character: chief of staff";
-const BIBLE: &str = "You never mock the person.";
+const IDENTITY: &str = "You are Magnus, an autonomous digital worker.";
+const AUTHORITY: &str = "Authenticated principals give assignments within their scope.";
 
 fn system(c: &Conversation) -> String {
     magnus_scratch::system_of(c)
@@ -21,12 +20,12 @@ fn hash(s: &str) -> String {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn magnus_speaks_as_itself_in_its_character_on_every_call_and_the_log_says_which() {
+async fn magnus_speaks_with_minimal_identity_and_authority_on_every_call_and_the_log_says_which() {
     let s = script(|c| async move {
-        if system(&c).contains("in a chat") {
+        if system(&c).starts_with(IDENTITY) {
             return Reply::Text("Handled.".into());
         }
-        fail("nothing to do")
+        fail("missing identity")
     });
     let model = FakeModel::start(s).await;
     let app = TestServer::start(Spec::default(), &model).await;
@@ -36,19 +35,16 @@ async fn magnus_speaks_as_itself_in_its_character_on_every_call_and_the_log_says
     assert_eq!(st, 201, "{v}");
     alice.wait_status(v["task_id"].as_str().unwrap(), &["completed"]).await;
     let task = alice.submit("Look something up.").await;
-    alice.wait_status(&task, &["failed"]).await;
+    alice.wait_status(&task, &["completed"]).await;
 
-    // The calls where Magnus speaks (not the kernel's own passes, such as
-    // filing memory): a chat turn and a task.
     let all = model.requests();
-    let speaking: Vec<String> = all.iter().map(system).filter(|s| s.starts_with("You are Magnus")).collect();
-    assert!(speaking.iter().any(|s| s.contains("in a chat")) && speaking.iter().any(|s| !s.contains("in a chat")), "a chat turn and a task ran");
+    let speaking: Vec<String> = all.iter().map(system).filter(|s| s.starts_with(IDENTITY)).collect();
+    assert!(speaking.len() >= 2, "expected chat and task calls: {speaking:?}");
     for s in &speaking {
-        assert!(s.contains(IDENTITY) && s.contains(CHARACTER) && s.contains(BIBLE), "a call without the identity or the character: {s}");
+        assert!(s.contains(IDENTITY) && s.contains(AUTHORITY), "missing identity or authority: {s}");
+        assert!(!s.contains("chief of staff"), "superseded persona leaked: {s}");
     }
 
-    // Each logged call names instructions whose hash is a prompt Magnus
-    // spoke with: the log says which character it spoke in.
     let sent: Vec<String> = speaking.iter().map(|s| hash(s)).collect();
     let db = app.db.admin().await;
     let logged: Vec<Value> = db.query("SELECT body FROM public.events WHERE kind = 'model_call'", &[]).await.unwrap().iter().map(|r| r.get(0)).collect();

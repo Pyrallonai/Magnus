@@ -1,48 +1,137 @@
-//! A person's budget of background wake-ups
-//! (decisions/2026-11-23-a-limit-on-background-wake-ups.md): at most
-//! `MAX_WAKES_PER_HOUR` reviews in any hour and `MAX_WAKES_PER_DAY` in any
-//! day, so no one outside (a stranger mailing a watched mailbox once a
-//! minute) can flood their reviews or spend their month. Every review
-//! starts through `start_review` (`proactive.rs`), which asks here first.
-//! The wakes are counted from the log (`ReviewWoken`, folded in
-//! `state::inbox`), so a restart forgets none.
+//! A person's rolling background execution capacity limits (Revision 2 §3.1):
+//! - Rolling aggregate windows (`rolling_hour_starts = 10`, `rolling_day_starts = 50`)
+//! - Protected owed reserve floors (`owed_hour_reserve = 4`, `owed_day_reserve = 20`) —
+//!   floors, never ceilings: owed work can consume any remaining background start.
+//! - Per-class caps for ambient (`5/hr`, `24/day`) and initiative (`1/hr`, `6/day`),
+//!   each required to satisfy its own cap, aggregate windows, and remaining protected
+//!   owed reserve.
+//! - Wakes are replayed from the event log (`Ev::ReviewWoken`), surviving restarts.
 
+use crate::config::ProactiveCapacity;
 use crate::state::State;
 use chrono::{DateTime, Duration, Utc};
 
-/// Reviews a person may have woken in any hour.
+/// Default reviews a person may have woken in any hour.
 pub const MAX_WAKES_PER_HOUR: usize = 10;
-/// Reviews a person may have woken in any day.
+/// Default reviews a person may have woken in any day.
 pub const MAX_WAKES_PER_DAY: usize = 50;
 /// The hour they count in.
 pub const HOUR_SECS: i64 = 3_600;
 /// The day they count in, and how long the log's wakes are kept for it.
 pub const DAY_SECS: i64 = 86_400;
 
-/// Why no review may wake for `person` at `now`, when none may: the wakes
-/// of the last hour or day are spent.
-pub fn refused(s: &State, person: &str, now: DateTime<Utc>) -> Option<String> {
-    // A turn woken for open work stands in for a review, so it counts as one.
-    let since = |secs| s.inbox.wakes_of(person).chain(s.open_work.turn_starts(person)).filter(|t| **t > now - Duration::seconds(secs)).count();
-    if since(DAY_SECS) >= MAX_WAKES_PER_DAY {
-        return Some(format!("{MAX_WAKES_PER_DAY} reviews woke in the last day, the most a day allows"));
-    }
-    if since(HOUR_SECS) >= MAX_WAKES_PER_HOUR {
-        return Some(format!("{MAX_WAKES_PER_HOUR} reviews woke in the last hour, the most an hour allows"));
-    }
-    None
+/// Operational class of a background wake for capacity accounting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WakeClass {
+    /// Registered reply/due wait, ended task follow-up, or explicit owed work.
+    Owed,
+    /// Unmatched ambient arrival from a connected source.
+    Ambient,
+    /// Independent discovery / cadence initiative window.
+    Initiative,
 }
 
-/// How long new items in a person's apps gather after a review of new
-/// items woke before the next may (owner, 2026-11-25: one review per new
-/// email was the largest spender, 94M of a week's 215M input tokens). The
-/// items are not lost: a wake turned away advances no baseline, so the
-/// next read after the window wakes one review for all of them.
+/// Derive the operational [`WakeClass`] of a persisted `Ev::ReviewWoken` reason.
+pub fn classify_reason(reason: &str) -> WakeClass {
+    if reason.contains(" new in ") {
+        WakeClass::Ambient
+    } else if reason.starts_with("open ") || reason.starts_with("task ") || reason.starts_with("approval ") || reason.starts_with("schedule ") || reason.starts_with("commitment ")
+    {
+        WakeClass::Owed
+    } else {
+        WakeClass::Initiative
+    }
+}
+
+/// Whether a background wake of `class` for `person` at `now` is refused under
+/// `cap`. Owed reserves are protected floors (never ceilings); ambient and
+/// initiative must satisfy their own caps, aggregate limits, and preserve the
+/// unspent owed reserve.
+pub fn refused_for_class(s: &State, person: &str, class: WakeClass, cap: &ProactiveCapacity, now: DateTime<Utc>) -> Option<String> {
+    let counts = |secs: i64| {
+        let cutoff = now - Duration::seconds(secs);
+        let mut owed = s.open_work.turn_starts(person).filter(|t| **t > cutoff).count();
+        let mut ambient = 0usize;
+        let mut initiative = 0usize;
+        for (at, cls) in s.inbox.classified_wakes_of(person) {
+            if *at > cutoff {
+                match cls {
+                    WakeClass::Owed => owed += 1,
+                    WakeClass::Ambient => ambient += 1,
+                    WakeClass::Initiative => initiative += 1,
+                }
+            }
+        }
+        (owed + ambient + initiative, owed, ambient, initiative)
+    };
+    let (day_total, day_owed, day_ambient, day_init) = counts(DAY_SECS);
+    let (hour_total, hour_owed, hour_ambient, hour_init) = counts(HOUR_SECS);
+
+    if day_total >= cap.rolling_day_starts {
+        return Some(format!("{} reviews woke in the last day, the most a day allows", cap.rolling_day_starts));
+    }
+    if hour_total >= cap.rolling_hour_starts {
+        return Some(format!("{} reviews woke in the last hour, the most an hour allows", cap.rolling_hour_starts));
+    }
+    match class {
+        WakeClass::Owed => None,
+        WakeClass::Ambient => {
+            if day_ambient >= cap.ambient_day_max {
+                return Some(format!("{} ambient reviews woke in the last day, the most a day allows", cap.ambient_day_max));
+            }
+            if hour_ambient >= cap.ambient_hour_max {
+                return Some(format!("{} ambient reviews woke in the last hour, the most an hour allows", cap.ambient_hour_max));
+            }
+            let day_owed_left = cap.owed_day_reserve.saturating_sub(day_owed);
+            if cap.rolling_day_starts.saturating_sub(day_total + 1) < day_owed_left {
+                return Some("remaining daily background capacity is reserved for owed work".into());
+            }
+            let hour_owed_left = cap.owed_hour_reserve.saturating_sub(hour_owed);
+            if cap.rolling_hour_starts.saturating_sub(hour_total + 1) < hour_owed_left {
+                return Some("remaining hourly background capacity is reserved for owed work".into());
+            }
+            None
+        }
+        WakeClass::Initiative => {
+            if day_init >= cap.initiative_day_max {
+                return Some(format!("{} initiative windows ran in the last day, the most a day allows", cap.initiative_day_max));
+            }
+            if hour_init >= cap.initiative_hour_max {
+                return Some(format!("{} initiative windows ran in the last hour, the most an hour allows", cap.initiative_hour_max));
+            }
+            let day_owed_left = cap.owed_day_reserve.saturating_sub(day_owed);
+            if cap.rolling_day_starts.saturating_sub(day_total + 1) < day_owed_left {
+                return Some("remaining daily background capacity is reserved for owed work".into());
+            }
+            let hour_owed_left = cap.owed_hour_reserve.saturating_sub(hour_owed);
+            if cap.rolling_hour_starts.saturating_sub(hour_total + 1) < hour_owed_left {
+                return Some("remaining hourly background capacity is reserved for owed work".into());
+            }
+            None
+        }
+    }
+}
+
+/// Backward-compatible aggregate capacity check (treats caller as `Owed` against
+/// default transitional limits).
+pub fn refused(s: &State, person: &str, now: DateTime<Utc>) -> Option<String> {
+    refused_for_class(s, person, WakeClass::Owed, &ProactiveCapacity::default(), now)
+}
+
+/// Default ambient arrival gathering interval in minutes (0 disables gathering).
 pub const ARRIVAL_GATHER_MINUTES: u32 = 10;
 
-/// Whether new items for `person` still gather at `now`: a review of new
-/// items woke less than `minutes` ago.
+/// Whether ambient arrivals for `person` are still gathering at `now`:
+/// `minutes == 0` disables gathering; otherwise checks both the first-pending
+/// ambient anchor (`s.attention`) and the latest ambient review timestamp so
+/// sustained arrivals never reset the gathering deadline.
 pub fn gathering(s: &State, person: &str, now: DateTime<Utc>, minutes: u32) -> bool {
+    if minutes == 0 {
+        return false;
+    }
+    if s.attention.first_pending_ambient_at(person).is_some() {
+        return s.attention.ambient_gathering(person, now, minutes);
+    }
     s.inbox.arrival_review_of(person).is_some_and(|at| now < at + Duration::minutes(i64::from(minutes)))
 }
 

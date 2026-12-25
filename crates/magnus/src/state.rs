@@ -96,6 +96,8 @@ pub struct State {
     pub connections: connections::Ledger,
     /// Kernel-owned observation feeds, checkpoints and coverage gaps.
     pub observation: crate::observation::Ledger,
+    /// Durable delivery links, waits, leases, and initiative backoff state.
+    pub attention: crate::attention::Ledger,
     /// Hidden entries, reactions, disagreements and branches.
     pub thread_extras: thread_extras::ThreadExtras,
     /// Schedules, grants, commitments and answered cards.
@@ -435,6 +437,7 @@ impl State {
             Ev::Workflow(c) => self.workflows.apply(c, e.at),
             Ev::ConnectionChanged(p) => self.connections.apply(p, e.at),
             Ev::FeedAdvanced(p) => self.observation.apply(p, e.at),
+            Ev::Attention(c) => self.attention.apply(c, e.at),
         }
         crate::outcomes::observe(self, e);
     }

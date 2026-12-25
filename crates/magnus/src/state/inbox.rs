@@ -79,6 +79,9 @@ pub struct Inbox {
     /// When each review of the last day woke, by person, oldest first: what
     /// their wake budget counts (`wake_budget`).
     wakes: HashMap<String, VecDeque<DateTime<Utc>>>,
+    /// Classified wakes of the last day (`Owed`, `Ambient`, `Initiative`) for
+    /// protected reserve and per-class capacity enforcement (`wake_budget`).
+    classified_wakes: HashMap<String, VecDeque<(DateTime<Utc>, crate::wake_budget::WakeClass)>>,
     /// When each person's latest review of new items in their apps woke:
     /// later items gather until a while after it (`wake_budget::gathering`).
     arrival_reviews: HashMap<String, DateTime<Utc>>,
@@ -109,6 +112,7 @@ impl crate::forget::Forget for Inbox {
         self.review_runs.retain(|_, x| x != p);
         self.wake_marks.retain(|k, _| k.split_once(':').is_some_and(|(x, _)| x != p));
         self.wakes.remove(p);
+        self.classified_wakes.remove(p);
         self.arrival_reviews.remove(p);
     }
 }
@@ -191,6 +195,11 @@ impl Inbox {
                 wakes.push_back(e.at);
                 while wakes.front().is_some_and(|t| *t < e.at - chrono::Duration::seconds(crate::wake_budget::DAY_SECS)) {
                     wakes.pop_front();
+                }
+                let cw = self.classified_wakes.entry(person.clone()).or_default();
+                cw.push_back((e.at, crate::wake_budget::classify_reason(reason)));
+                while cw.front().is_some_and(|(t, _)| *t < e.at - chrono::Duration::seconds(crate::wake_budget::DAY_SECS)) {
+                    cw.pop_front();
                 }
                 if reason.contains(" new in ") {
                     self.arrival_reviews.insert(person.clone(), e.at);
@@ -360,6 +369,11 @@ impl Inbox {
         self.wakes.get(person).into_iter().flatten()
     }
 
+    /// Classified wakes of the last day (`Owed`, `Ambient`, `Initiative`), oldest first.
+    pub fn classified_wakes_of(&self, person: &str) -> impl Iterator<Item = &(DateTime<Utc>, crate::wake_budget::WakeClass)> {
+        self.classified_wakes.get(person).into_iter().flatten()
+    }
+
     /// When the person's latest review of new items in their apps woke.
     pub fn arrival_review_of(&self, person: &str) -> Option<DateTime<Utc>> {
         self.arrival_reviews.get(person).copied()
@@ -378,6 +392,7 @@ impl Inbox {
             ("review_runs", format!("{:?}", self.review_runs)),
             ("wake_marks", format!("{:?}", self.wake_marks)),
             ("wakes", format!("{:?}", self.wakes)),
+            ("classified_wakes", format!("{:?}", self.classified_wakes)),
             ("arrival_reviews", format!("{:?}", self.arrival_reviews)),
         ]
     }

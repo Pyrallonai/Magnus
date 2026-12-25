@@ -256,22 +256,6 @@ impl Kernel {
         })
     }
 
-    /// Magnus's recent messages to the person in their other conversations
-    /// (behavior spec, Per-user relationship, "No repetition"), newest
-    /// first: those `recent_runs` selects, a result's task title recalled
-    /// for them through their wall.
-    pub(crate) async fn recent_to(&self, person: &str, except: Option<&str>, before: DateTime<Utc>) -> Result<Vec<(DateTime<Utc>, String)>> {
-        let picked = self.read(|s| recent_runs(s, person, except, before, crate::relationship::BUDGET));
-        let w = self.words(picked.iter().filter(|r| !r.turn).map(|r| (person.to_string(), r.task.seq))).await?;
-        Ok(picked
-            .into_iter()
-            .map(|r| {
-                let said = if r.turn { r.summary } else { format!("Result of the task \"{}\" ({}): {}", crate::api::title_of(&r.task, r.run.as_ref(), &w), r.status, r.summary) };
-                (r.at, said)
-            })
-            .collect())
-    }
-
     /// The thread as the model reads it in the next turn: who said what.
     pub(crate) async fn conversation(&self, person: &str, thread: &str) -> Result<Vec<Value>> {
         Ok(Self::transcript_of(&self.thread_entries(person, thread).await?.unwrap_or_default()))
@@ -484,6 +468,8 @@ pub(crate) fn card_kind(d: &Value, state: &str) -> &'static str {
 }
 
 /// A message of Magnus's a run may see among its recent ones.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) struct RecentRun {
     pub at: DateTime<Utc>,
     pub task: Task,
@@ -505,6 +491,7 @@ pub(crate) struct RecentRun {
 /// conversation: one carrying untrusted or private content would bring its
 /// taint into every later run of theirs. It stops once their text fills
 /// `budget`.
+#[cfg(test)]
 pub(crate) fn recent_runs(s: &crate::state::State, person: &str, except: Option<&str>, before: DateTime<Utc>, budget: usize) -> Vec<RecentRun> {
     let shown = |thread: &str, id: String| !s.thread_extras.hidden(thread).is_some_and(|h| h.contains(&id)) && !s.trash.contains(&id);
     let mut eligible: Vec<(DateTime<Utc>, &Task, &Run)> = s

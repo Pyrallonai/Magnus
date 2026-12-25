@@ -460,27 +460,18 @@ impl Kernel {
                         self.emit("kernel", Ev::Notice { run: run_id.into(), step: step + 1, text }).await?;
                         return Ok(Flow::Continue);
                     }
-                    // A chat turn ends with its answer: no contract, no Done
-                    // check. What it did on the way went through execute().
+                    // A chat turn ends with its answer; non-chat runs also end inference
+                    // cleanly on a plain text response without clerical nagging (Revision 2 §1).
                     if !has_call && chat {
-                        // Where the work stands is said before it ends (open_work.rs).
-                        if let Some(text) = self.open_work_nudge(&run) {
-                            self.emit("kernel", Ev::Notice { run: run_id.into(), step: step + 1, text }).await?;
-                            return Ok(Flow::Continue);
-                        }
                         self.end_chat_turn(&run, answer).await?;
                         return Ok(Flow::Stop);
                     }
                     if !has_call {
-                        self.emit(
-                            "kernel",
-                            Ev::Notice {
-                                run: run_id.into(),
-                                step: step + 1,
-                                text: "Your reply called no tool, so nothing happened. Every reply must call at least one tool: continue the work, or call task_complete or task_fail.".into(),
-                            },
-                        )
-                        .await?;
+                        let ev = Ev::Completed { run: run_id.into(), summary: answer, view: run.shown(), spoken: None };
+                        self.emit("kernel", ev).await?;
+                        self.on_stop(run_id, true).await;
+                        self.after_end(run_id);
+                        return Ok(Flow::Stop);
                     }
                     return Ok(Flow::Continue);
                 }

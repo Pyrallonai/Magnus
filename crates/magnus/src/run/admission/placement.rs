@@ -115,13 +115,11 @@ mod tests {
         assert_eq!(placement(&RunKind::SubAgent(Box::new(RunKind::ChatTurn)), "task_complete"), None, "a chat turn's sub-agent is a task");
     }
 
-    /// The instructions a turn runs under tell it to do the work, not to
-    /// hand it to a task.
+    /// Chat runs may use sub-agents and direct work tools without read-only restriction.
     #[test]
-    fn the_chat_instructions_say_to_do_the_work() {
-        let p = crate::run::CHAT_INSTRUCTIONS;
-        assert!(!p.contains("may only read"), "chat is still told it may only read");
-        assert!(p.contains("start_sub_agent"), "chat is not told it can start sub-agents");
-        assert!(p.contains("Do the work yourself"), "chat is not told to do the work itself");
+    fn chat_placement_allows_direct_work_and_sub_agents() {
+        assert_eq!(placement(&CHAT, "start_sub_agent"), None);
+        assert_eq!(placement(&CHAT, "create_task"), None);
+        assert!(!crate::run::CHAT_INSTRUCTIONS.contains("may only read"));
     }
 }

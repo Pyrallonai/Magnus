@@ -136,6 +136,8 @@ const Server = (() => {
       list: () => get("/v1/staged"),
       /** Resolve a staged item. @param {Id} id @param {{outcome: "sent"|"discarded"|"edited"|"sent_externally"|"deleted_externally", scope?: "once"|"recipient"|"domain"}} body */
       resolve: (id, body) => post(`/v1/staged/${enc(id)}`, body),
+      /** Execute a checked command on a conditional planned send. @param {Id} id @param {{command_id: string, expected_revision: number, operation: "approve"|"renew_verification"|"authorize_unconditional"|"cancel"}} body */
+      condition: (id, body) => post(`/v1/staged/${enc(id)}/condition`, body),
     },
 
     /** Apps the agent made, drawn in the conversation, and the elements they may use. */

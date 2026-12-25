@@ -183,11 +183,11 @@ fn a_task_is_offered_the_schedule_actions_it_may_take() {
     })
 }
 
-/// `find_tools` carries inline schemas needed by `use_tool` for the rest of
-/// the run, so compaction must keep `find_tools` results whole even when
-/// ordinary read results around them are compacted.
+/// Old `find_tools` schema dumps compact like any other early tool result so
+/// long runs do not leak unbounded schema bytes (tools stay re-searchable on
+/// demand; Revision 2 §1).
 #[test]
-fn compaction_preserves_find_tools_schemas() {
+fn compaction_compacts_old_find_tools_results() {
     on_big_stacks(async {
         let s = booted().await;
         run_of_mos(&s, "r_find_keep").await;
@@ -208,7 +208,7 @@ fn compaction_preserves_find_tools_schemas() {
         }
         let (_, msgs) = context(&s, "r_find_keep").await;
         let found = result_of(&msgs, "c0");
-        assert_eq!(found, find_body, "find_tools schema was compacted away");
+        assert!(found.contains("left your context"), "old find_tools result escaped compaction: {found}");
         assert!(result_of(&msgs, "c1").contains("left your context"), "ordinary early read was not compacted");
     })
 }

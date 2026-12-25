@@ -72,10 +72,12 @@ pub(crate) struct Card {
     /// When it was proposed.
     pub at: DateTime<Utc>,
     /// The run that proposed it read content from outside the conversation.
+    #[allow(dead_code)]
     pub tainted: bool,
     pub answer: Option<CardState>,
 }
 
+#[cfg(test)]
 impl Card {
     fn title(&self) -> String {
         let t = self.data["title"].as_str().map(str::trim).filter(|t| !t.is_empty());
@@ -111,6 +113,7 @@ pub(crate) fn cards_of(s: &Projection, person: &str) -> Vec<Card> {
 /// newest first, with its id and the answer given before then. A card from
 /// a run that read content from outside the conversation is named without
 /// its words, which would bring its taint into every later run.
+#[cfg(test)]
 pub(crate) fn ledger(s: &Projection, person: &str, before: DateTime<Utc>) -> Vec<(DateTime<Utc>, String)> {
     let mut out: Vec<(DateTime<Utc>, String)> = cards_of(s, person)
         .into_iter()
@@ -159,6 +162,7 @@ pub(crate) fn ledger(s: &Projection, person: &str, before: DateTime<Utc>) -> Vec
 
 /// A suggestion from a run that read content from outside the conversation
 /// is named without its words, which would bring its taint into every run.
+#[cfg(test)]
 const HIDDEN: &str = "(its words are not shown: the run that proposed it read content from outside the conversation)";
 
 /// The section a run's system context carries, after the reactions: the

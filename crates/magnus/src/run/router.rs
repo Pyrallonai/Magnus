@@ -1,6 +1,6 @@
 //! Multi-tier model routing with per-endpoint circuit breaking.
 //!
-//! Maps internal workload classes (`AutoReasoning`, `AmbientTriage`,
+//! Maps internal workload classes (`AutoReasoning`, `NanoWorkflow`,
 //! `AutoReview`, `MemoryPass`, `SubAgent`, etc.) onto configured `[model]`
 //! tiers (`nano` -> `fast` -> `primary`), while preserving strict safety
 //! invariants: when `[safety] reviewer_model` or `monitor_model` is set,
@@ -26,7 +26,7 @@ pub(crate) enum TaskClass {
     SubAgent,
     AutoReasoning,
     AutoReview,
-    AmbientTriage,
+    NanoWorkflow,
     MemoryPass,
     EnvelopeExtract,
     KnowledgeExtract,
@@ -142,7 +142,7 @@ impl ModelRouter {
         let tiers: &[ModelTier] = match class {
             TaskClass::InteractiveTurn => &[],
             TaskClass::SubAgent | TaskClass::AutoReview | TaskClass::KnowledgeExtract | TaskClass::SpokenScript => &[ModelTier::Fast, ModelTier::Local],
-            TaskClass::AutoReasoning | TaskClass::AmbientTriage | TaskClass::MemoryPass | TaskClass::EnvelopeExtract => &[ModelTier::Nano, ModelTier::Fast, ModelTier::Local],
+            TaskClass::AutoReasoning | TaskClass::NanoWorkflow | TaskClass::MemoryPass | TaskClass::EnvelopeExtract => &[ModelTier::Nano, ModelTier::Fast, ModelTier::Local],
         };
         for tier in tiers {
             if let Some((a, m)) = cfg.model.tier_model(*tier) {
@@ -217,7 +217,7 @@ mod tests {
         let interactive = router.resolve(&cfg, &off, TaskClass::InteractiveTurn, primary);
         assert_eq!((interactive.adapter.as_str(), interactive.model.as_str(), interactive.servers_model), ("anthropic", "claude-opus-4-6", false));
 
-        let nano = router.resolve(&cfg, &off, TaskClass::AmbientTriage, primary);
+        let nano = router.resolve(&cfg, &off, TaskClass::NanoWorkflow, primary);
         assert_eq!((nano.adapter.as_str(), nano.model.as_str(), nano.servers_model), ("gemini", "gemini-2.5-flash-lite", true));
 
         let sub = router.resolve(&cfg, &off, TaskClass::SubAgent, primary);

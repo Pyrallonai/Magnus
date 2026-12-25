@@ -154,7 +154,7 @@ fn resolve_llm_prompt(template: &str, ctx: &EvalContext<'_>) -> Result<String, S
 
 fn task_class_for_tier(tier: Option<&str>) -> TaskClass {
     match tier {
-        Some("nano" | "cheap") => TaskClass::AmbientTriage,
+        Some("nano" | "cheap") => TaskClass::NanoWorkflow,
         Some("fast") => TaskClass::SubAgent,
         _ => TaskClass::InteractiveTurn,
     }

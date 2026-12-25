@@ -277,6 +277,139 @@ fn interruptions_per_day() -> u32 {
 /// preferences; `on` is the deployment kill switch. A wake spends from the
 /// per-task `[budget]` like any task (spec rev 133); the retired
 /// `wake_max_usd` key is ignored where a config still sets it.
+/// Transitional rolling background execution capacity limits (Revision 2 §3.1–§3.2).
+/// `owed_day_reserve` / `owed_hour_reserve` are protected floors for owed work,
+/// never ceilings: owed work may consume any remaining background start.
+#[derive(Deserialize, serde::Serialize, Clone, Debug, PartialEq)]
+pub struct ProactiveCapacity {
+    #[serde(default = "default_rolling_hour_starts")]
+    pub rolling_hour_starts: usize,
+    #[serde(default = "default_rolling_day_starts")]
+    pub rolling_day_starts: usize,
+    #[serde(default = "default_owed_hour_reserve")]
+    pub owed_hour_reserve: usize,
+    #[serde(default = "default_owed_day_reserve")]
+    pub owed_day_reserve: usize,
+    #[serde(default = "default_ambient_hour_max")]
+    pub ambient_hour_max: usize,
+    #[serde(default = "default_ambient_day_max")]
+    pub ambient_day_max: usize,
+    #[serde(default = "default_initiative_hour_max")]
+    pub initiative_hour_max: usize,
+    #[serde(default = "default_initiative_day_max")]
+    pub initiative_day_max: usize,
+    #[serde(default = "default_empty_window_max_intervals")]
+    pub empty_window_max_intervals: u32,
+    #[serde(default)]
+    pub ambient_day_max_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub ambient_day_max_output_tokens: Option<u64>,
+    #[serde(default)]
+    pub ambient_day_max_usd: Option<f64>,
+    #[serde(default)]
+    pub initiative_day_max_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub initiative_day_max_output_tokens: Option<u64>,
+    #[serde(default)]
+    pub initiative_day_max_usd: Option<f64>,
+    #[serde(default)]
+    pub owed_day_max_input_tokens: Option<u64>,
+    #[serde(default)]
+    pub owed_day_max_output_tokens: Option<u64>,
+    #[serde(default)]
+    pub owed_day_max_usd: Option<f64>,
+    #[serde(default)]
+    pub total_day_max_usd: Option<f64>,
+}
+
+fn default_rolling_hour_starts() -> usize {
+    10
+}
+fn default_rolling_day_starts() -> usize {
+    50
+}
+fn default_owed_hour_reserve() -> usize {
+    4
+}
+fn default_owed_day_reserve() -> usize {
+    20
+}
+fn default_ambient_hour_max() -> usize {
+    5
+}
+fn default_ambient_day_max() -> usize {
+    24
+}
+fn default_initiative_hour_max() -> usize {
+    1
+}
+fn default_initiative_day_max() -> usize {
+    6
+}
+fn default_empty_window_max_intervals() -> u32 {
+    4
+}
+
+impl Default for ProactiveCapacity {
+    fn default() -> Self {
+        Self {
+            rolling_hour_starts: default_rolling_hour_starts(),
+            rolling_day_starts: default_rolling_day_starts(),
+            owed_hour_reserve: default_owed_hour_reserve(),
+            owed_day_reserve: default_owed_day_reserve(),
+            ambient_hour_max: default_ambient_hour_max(),
+            ambient_day_max: default_ambient_day_max(),
+            initiative_hour_max: default_initiative_hour_max(),
+            initiative_day_max: default_initiative_day_max(),
+            empty_window_max_intervals: default_empty_window_max_intervals(),
+            ambient_day_max_input_tokens: None,
+            ambient_day_max_output_tokens: None,
+            ambient_day_max_usd: None,
+            initiative_day_max_input_tokens: None,
+            initiative_day_max_output_tokens: None,
+            initiative_day_max_usd: None,
+            owed_day_max_input_tokens: None,
+            owed_day_max_output_tokens: None,
+            owed_day_max_usd: None,
+            total_day_max_usd: None,
+        }
+    }
+}
+
+impl ProactiveCapacity {
+    /// Validate consistent non-negative bounds while preserving configured zeroes.
+    pub fn validate(&self) -> Result<(), String> {
+        if self.owed_hour_reserve > self.rolling_hour_starts {
+            return Err("proactive.capacity.owed_hour_reserve exceeds rolling_hour_starts".into());
+        }
+        if self.owed_day_reserve > self.rolling_day_starts {
+            return Err("proactive.capacity.owed_day_reserve exceeds rolling_day_starts".into());
+        }
+        if self.ambient_hour_max > self.rolling_hour_starts || self.initiative_hour_max > self.rolling_hour_starts {
+            return Err("proactive.capacity hourly class max exceeds rolling_hour_starts".into());
+        }
+        if self.ambient_day_max > self.rolling_day_starts || self.initiative_day_max > self.rolling_day_starts {
+            return Err("proactive.capacity daily class max exceeds rolling_day_starts".into());
+        }
+        if self.rolling_day_starts > 0 && self.rolling_hour_starts > self.rolling_day_starts {
+            return Err("proactive.capacity.rolling_hour_starts exceeds rolling_day_starts".into());
+        }
+        for (name, v) in [
+            ("ambient_day_max_usd", self.ambient_day_max_usd),
+            ("initiative_day_max_usd", self.initiative_day_max_usd),
+            ("owed_day_max_usd", self.owed_day_max_usd),
+            ("total_day_max_usd", self.total_day_max_usd),
+        ] {
+            if let Some(x) = v {
+                if !x.is_finite() || x < 0.0 {
+                    return Err(format!("proactive.capacity.{name} must be finite and non-negative"));
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Deserialize, serde::Serialize, Clone, Debug)]
 pub struct Proactive {
     #[serde(default = "proactive_on")]
@@ -288,11 +421,19 @@ pub struct Proactive {
     /// How long new items gather before one review reads them (`wake_budget::ARRIVAL_GATHER_MINUTES` unless set).
     #[serde(default)]
     pub arrival_gather_minutes: Option<u32>,
+    #[serde(default)]
+    pub capacity: ProactiveCapacity,
 }
 
 impl Default for Proactive {
     fn default() -> Self {
-        Proactive { on: proactive_on(), review_every_minutes: review_every_minutes(), interruptions_per_day: interruptions_per_day(), arrival_gather_minutes: None }
+        Proactive {
+            on: proactive_on(),
+            review_every_minutes: review_every_minutes(),
+            interruptions_per_day: interruptions_per_day(),
+            arrival_gather_minutes: None,
+            capacity: ProactiveCapacity::default(),
+        }
     }
 }
 

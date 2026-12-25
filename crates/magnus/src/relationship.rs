@@ -226,36 +226,20 @@ impl Kernel {
         })
     }
 
-    /// What a run's system context carries for its person beyond the
-    /// instructions (`section`), and the notes' version, which each model
-    /// call logs. The notes are those in force when it started, as its
-    /// recent messages are those that ended before it started, outside
-    /// its own conversation, so its context is the same at every call.
+    /// Scoped personal context for a run: explicit user-controlled notes,
+    /// remembered facts, active grants (in chat), open commitments, open work,
+    /// and file deletions. Unrelated assistant answers (`recent_to`), reactions,
+    /// disagreements, and suggestion ledgers are no longer replayed automatically
+    /// into every run (Revision 2 §1, §6).
     pub(crate) async fn person_context(&self, run: &Run) -> anyhow::Result<(String, Option<u32>)> {
-        // Their notes, as they stood when it started (#259).
         let (notes, version) = self.relationship_at(&run.person, run.created_at).await?;
-        let thread = self.read(|s| s.tasks.get(&run.task).and_then(|t| t.chat.as_ref().map(|c| c.thread.clone())));
-        let recent = self.recent_to(&run.person, thread.as_deref(), run.created_at).await?;
-        // Their reactions and open disagreements, as they stood when it started (#233).
-        let (reactions, open) = self.read(|s| (crate::reactions::reactions_before(s, &run.person, run.created_at), crate::reactions::open_before(s, &run.person, run.created_at)));
-        // Their suggestion ledger, as it stood when it started (#253).
-        let ledger = self.read(|s| crate::suggestions::ledger(s, &run.person, run.created_at));
-        // In a conversation, their grants, so work that fits one starts under it (#235).
         let chat = self.run_kind(&run.id).is_chat_turn();
         let grants = if chat { self.grant_section(run).await? } else { String::new() };
-        // Their open commitments, as they stood when it started (#236).
         let commitments = self.commitment_section(run).await?;
-        // The work Magnus has open for them (open_work.rs).
         let open_work = self.open_work_section(run).await?;
         let deleted = self.read(|s| format!("{}{}", s.computers.deletion_section(&run.person, run.created_at), s.local.files.deletion_section(&run.person, run.created_at)));
-        // What they told Magnus to remember, as it stood when it started.
         let memory = self.memory_section(run).await?;
-        let sections = format!(
-            "{}{memory}{}{}{grants}{commitments}{open_work}{deleted}",
-            section(&notes, &recent),
-            crate::reactions::section(&reactions, &open),
-            crate::suggestions::section(&ledger)
-        );
+        let sections = format!("{}{memory}{grants}{commitments}{open_work}{deleted}", section(&notes, &[]));
         Ok((sections, (!notes.is_empty()).then_some(version)))
     }
 

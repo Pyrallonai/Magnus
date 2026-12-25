@@ -515,6 +515,25 @@ function wirePanel() {
       return;
     }
     if (typeof BriefingCard !== "undefined" && await BriefingCard.resolveStagedClick(e, el)) return;
+    const condBtn = e.target.closest("button[data-cond-op]");
+    if (condBtn) {
+      const stId = condBtn.dataset.id;
+      const op = condBtn.dataset.condOp;
+      const expectedRevision = Number(condBtn.dataset.rev || "0");
+      const commandId = (typeof crypto !== "undefined" && crypto.randomUUID) ? crypto.randomUUID() : `cmd_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+      condBtn.disabled = true;
+      try {
+        const res = await Server.staged.condition(stId, { command_id: commandId, expected_revision: expectedRevision, operation: op });
+        const msg = op === "approve" ? "Approved. Held until verified."
+          : op === "renew_verification" ? "Verification renewed."
+          : op === "authorize_unconditional" ? (res?.sent ? "Sent unconditionally." : (res?.why || "Authorized unconditionally."))
+          : res?.reconciliation_required ? "Cancelled pending retries; reconciliation in progress."
+          : "Cancelled.";
+        toast(msg);
+        await refresh();
+      } catch (err) { toast(err.message); condBtn.disabled = false; }
+      return;
+    }
     const stagedBtn = e.target.closest("button[data-staged-act]");
     if (stagedBtn) {
       const stId = stagedBtn.dataset.id;
