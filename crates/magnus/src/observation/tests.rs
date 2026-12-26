@@ -392,3 +392,19 @@ fn r16_continuation_ref_persists_until_complete_and_fifo_seen_eviction() {
     assert!(!ledger.has_seen_revision("feed_r16", "zzz_first", "1"), "FIFO eviction must drop oldest inserted key");
     assert!(ledger.has_seen_revision("feed_r16", "aaa_second", "1"), "newer lexicographically smaller key must be retained");
 }
+
+/// Regression: committing a watch read must not emit a second `WatchPolled` at
+/// finish time, otherwise `last_polled` jumps forward and swallows push hints
+/// that arrived while the read was in flight.
+#[tokio::test]
+async fn commit_watch_matches_preserves_poll_start_timestamp() {
+    let s = server_with("", |_| axum::Router::new()).await;
+    s.k.emit("person:mo", crate::events::Ev::WatchPolled { person: "mo".into(), app: "gmail".into(), tool: "list_messages".into() }).await.unwrap();
+    let poll_start = s.k.read(|st| st.watch.last_polled("mo", "gmail", "list_messages")).expect("WatchPolled sets last_polled");
+
+    tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    s.k.commit_watch_matches_atomic("mo", "gmail", "list_messages", vec!["m1".into()], &[], &[], true, poll_start).await.unwrap();
+
+    let recorded = s.k.read(|st| st.watch.last_polled("mo", "gmail", "list_messages"));
+    assert_eq!(recorded, Some(poll_start), "watch commit must not advance last_polled past poll start");
+}

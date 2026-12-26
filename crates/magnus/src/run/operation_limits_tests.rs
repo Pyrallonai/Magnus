@@ -96,11 +96,26 @@ fn r07_unchanged_reads_return_cached_receipt_and_alternating_or_failing_ops_neve
             assert_eq!(receipt.code, "unchanged_read_receipt");
             assert_eq!(receipt.attempt_count, 4);
             assert_eq!(prior_text, "same body");
+            // Recording the 5th cached receipt (with its footer) must NOT break caching on the 6th call.
+            let cached_text = format!("{prior_text}\n[cached receipt: unchanged read attempt 4; evidence=call:c3]");
+            push_call(&mut r1, 4, "c4", "web_fetch", json!({ "url": "https://a.test" }), &cached_text, false);
+            r1.results.get_mut("c4").unwrap().data = Some(json!({ "limit_receipt": receipt.to_value() }));
         }
         other => panic!("expected ReturnCachedReceipt, got {other:?}"),
     }
+    let repeat_read_6 =
+        Action { run: "r_lim".into(), call_id: "c5".into(), step_id: "s5.0".into(), tool: "web_fetch".into(), input: json!({ "url": "https://a.test" }), issuer: Issuer::Model };
+    match evaluate_operation_limit(&r1, &repeat_read_6, Risk::Read, now) {
+        OperationLimitDecision::ReturnCachedReceipt { receipt, prior_text, .. } => {
+            assert_eq!(receipt.code, "unchanged_read_receipt");
+            assert_eq!(receipt.attempt_count, 5);
+            assert_eq!(prior_text, "same body");
+            assert_eq!(receipt.evidence_ref.as_deref(), Some("call:c3"));
+        }
+        other => panic!("6th identical read must stay cached, got {other:?}"),
+    }
     let other_read =
-        Action { run: "r_lim".into(), call_id: "c5".into(), step_id: "s4.1".into(), tool: "web_fetch".into(), input: json!({ "url": "https://b.test" }), issuer: Issuer::Model };
+        Action { run: "r_lim".into(), call_id: "c6".into(), step_id: "s5.1".into(), tool: "web_fetch".into(), input: json!({ "url": "https://b.test" }), issuer: Issuer::Model };
     assert!(matches!(evaluate_operation_limit(&r1, &other_read, Risk::Read, now), OperationLimitDecision::Allow));
 
     // 2. 6 alternating unchanged calls limit ONLY A and B; unrelated C remains Allow.

@@ -199,7 +199,6 @@ impl Kernel {
                 }
 
                 if page_c.complete {
-                    evs.push((format!("person:{person_s}"), Ev::WatchPolled { person: person_s.clone(), app: key_c.connector.clone(), tool: remote_s.clone() }));
                     if let Some(ids) = seen_ids_if_complete.clone() {
                         evs.push((
                             format!("person:{person_s}"),
@@ -243,7 +242,7 @@ impl Kernel {
 
         let _ = self
             .try_emit_all::<(), ()>(move |state| {
-                let mut evs = vec![(format!("person:{person_s}"), Ev::WatchPolled { person: person_s.clone(), app: app_s.clone(), tool: remote_s.clone() })];
+                let mut evs = Vec::new();
                 if !news_c.is_empty() {
                     append_match_and_delivery_events(state, &person_s, &app_s, &binding_id, &news_c, &replies_c, !is_seed, before, now, &mut evs);
                 }

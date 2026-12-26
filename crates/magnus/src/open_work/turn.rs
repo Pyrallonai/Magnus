@@ -78,17 +78,40 @@ impl Kernel {
                 return false;
             }
         };
-        // In the same write as the turn, so it is a work turn from its start.
+        // In the same checked write as the turn, so it is a work turn from its start
+        // and no concurrent drain can claim the same delivery links twice.
+        let task_id = ready.task.clone();
         let run_id = ready.run.clone();
+        let work_id = id.to_string();
+        let claim_links: Option<Vec<String>> = claim.as_ref().map(|c| c.link_ids.clone());
         let turn = Ev::OpenWork(Change::TurnStarted { id: id.into(), person: person.into(), run: run_id.clone(), why });
         ready.after("kernel", turn);
         if let Some(c) = claim {
             ready.after("kernel", c.into_lease_event(Some(run_id)));
         }
-        if let Err(e) = self.go(ready).await {
-            tracing::warn!("open work {id} for {person}: its turn: {e:#}");
-            return false;
+        match self
+            .go_checked(ready, move |s| {
+                if s.tasks.contains_key(&task_id) {
+                    return false;
+                }
+                if !s.open_work.get(&work_id).is_some_and(|i| i.status.open() && !i.woken.contains(&why)) {
+                    return false;
+                }
+                if let Some(ref ids) = claim_links {
+                    if !ids.iter().all(|lid| s.attention.link(lid).is_some_and(|l| l.state == crate::attention::DeliveryState::Pending)) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .await
+        {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!("open work {id} for {person}: its turn: {e:#}");
+                false
+            }
         }
-        true
     }
 }

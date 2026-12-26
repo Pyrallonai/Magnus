@@ -187,6 +187,22 @@ impl Kernel {
         Ok((task, run))
     }
 
+    /// Write `ready` atomically only when `check(state)` passes under the
+    /// checked writer lock; wakes `run` only if committed. Prevents duplicate
+    /// leases or concurrent reviews when multiple callers drain the same item.
+    pub(crate) async fn go_checked(self: &Arc<Self>, ready: Ready, check: impl FnOnce(&crate::state::State) -> bool) -> Result<Option<(String, String)>> {
+        let (task, run) = (ready.task.clone(), ready.run.clone());
+        let evs = ready.events();
+        let out = self.try_emit_all::<(), ()>(move |s| if check(s) { crate::kernel::CheckedPlan::Emit(evs, ()) } else { crate::kernel::CheckedPlan::Conflict(()) }).await?;
+        match out {
+            crate::commit::WriteOutcome::Committed { .. } => {
+                self.wake(&run);
+                Ok(Some((task, run)))
+            }
+            crate::commit::WriteOutcome::Replayed(()) | crate::commit::WriteOutcome::Conflict(()) => Ok(None),
+        }
+    }
+
     /// Whether `s` may start, and the run it starts as. Whatever would
     /// refuse it (a switch or a pause, the person's model access, the
     /// month's spend limits) refuses here, before anything is written.

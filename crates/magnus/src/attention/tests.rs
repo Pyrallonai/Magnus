@@ -372,3 +372,44 @@ async fn open_work_emits_wait_changed_into_due_index_and_memory_watermark_surviv
     state_clone.forget_person("mo");
     assert!(!state_clone.memory_watermarks.contains_key("mo"), "forget_person must erase memory_watermarks");
 }
+
+#[tokio::test]
+async fn concurrent_drain_pending_deliveries_claims_each_link_at_most_once() {
+    let s = crate::admin_app::tests::server_with("[proactive]\non = true\narrival_gather_minutes = 0\n", |_| axum::Router::new()).await;
+    let now = Utc::now();
+    s.k.emit(
+        "kernel",
+        Ev::Attention(Change::DeliveryBatch {
+            v: 1,
+            batch_id: "dbatch_race".into(),
+            owner: "mo".into(),
+            audience: "private".into(),
+            binding_id: "legacy:mo:mail:list_inbox".into(),
+            cause: "ambient".into(),
+            eligible_at: now - Duration::seconds(1),
+            links: vec![DeliveryLink {
+                link_id: "dlink_race_1".into(),
+                source_id: "msg_race".into(),
+                source_revision: "rev_1".into(),
+                target_id: "ambient".into(),
+                wait_generation: 0,
+                target: Some(DeliveryTarget::Ambient { audience: "private".into() }),
+            }],
+            ambient_count: 1,
+            source_refs: vec!["msg_race".into()],
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Race two concurrent drains against the exact same pending link.
+    let k1 = s.k.clone();
+    let k2 = s.k.clone();
+    let ((), ()) = tokio::join!(k1.drain_pending_deliveries(now), k2.drain_pending_deliveries(now));
+
+    let events = s.k.log.load().await.unwrap();
+    let leases = events.iter().filter(|e| matches!(&e.ev, Ev::Attention(Change::DeliveryLease { state: LeaseState::Claimed, .. }))).count();
+    let wakes = events.iter().filter(|e| matches!(&e.ev, Ev::ReviewWoken { person, .. } if person == "mo")).count();
+    assert_eq!(leases, 1, "concurrent drains must emit strictly 1 DeliveryLease");
+    assert_eq!(wakes, 1, "concurrent drains must emit strictly 1 ReviewWoken");
+}

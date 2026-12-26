@@ -455,9 +455,7 @@ impl Ledger {
                     WorkOp::Create { .. } => {}
                     WorkOp::Amend { label } => {
                         i.label = i.label.join(*label);
-                        if !cmd.what.is_empty() {
-                            i.seqs.push(seq);
-                        }
+                        i.seqs.push(seq);
                     }
                     WorkOp::LinkEvidence { evidence_refs } => {
                         for r in evidence_refs {
@@ -520,9 +518,7 @@ impl Ledger {
                         i.blocks_all_branches = false;
                         i.woken.clear();
                         i.woken_runs.clear();
-                        if !cmd.what.is_empty() {
-                            i.seqs = vec![seq];
-                        }
+                        i.seqs.push(seq);
                         i.recompute_open_status();
                     }
                     WorkOp::SetWaiting { waiting_app, waiting_thread, by, active_waits } => {
@@ -530,9 +526,7 @@ impl Ledger {
                         i.waiting_thread = waiting_thread.clone();
                         i.by = by.clone();
                         i.active_waits = *active_waits;
-                        if !cmd.waiting_from.is_empty() || !cmd.what.is_empty() {
-                            i.seqs.push(seq);
-                        }
+                        i.seqs.push(seq);
                         i.woken.clear();
                         i.recompute_open_status();
                     }

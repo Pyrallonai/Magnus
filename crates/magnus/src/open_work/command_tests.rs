@@ -189,3 +189,46 @@ async fn r04_r05_http_patch_idempotency_conflict_404_and_take_over_cancel_waits(
     assert_eq!(item.status, Status::Done);
     assert_eq!(item.owner_control.as_deref(), Some("taken_over"));
 }
+
+#[tokio::test]
+async fn set_waiting_and_amend_record_seqs_for_stripped_content_recall() {
+    let srv = crate::admin_app::tests::server_with("", |_| axum::Router::new()).await;
+    setup_run(&srv, "mo", "t3", "r3").await;
+    let create = Action {
+        run: "r3".into(),
+        call_id: "c1".into(),
+        step_id: "s0.0".into(),
+        tool: "work".into(),
+        input: json!({ "action": "create", "what": "Initial title" }),
+        issuer: Issuer::Model,
+    };
+    let wid = srv.k.work_tool(&create, "k_seq1").await.unwrap().2.unwrap()["id"].as_str().unwrap().to_string();
+
+    let amend = Action {
+        run: "r3".into(),
+        call_id: "c2".into(),
+        step_id: "s0.1".into(),
+        tool: "work".into(),
+        input: json!({ "action": "amend", "id": wid, "what": "Amended title" }),
+        issuer: Issuer::Model,
+    };
+    let (_, failed, _) = srv.k.work_tool(&amend, "k_seq2").await.unwrap();
+    assert!(!failed);
+
+    let wait = Action {
+        run: "r3".into(),
+        call_id: "c3".into(),
+        step_id: "s0.2".into(),
+        tool: "attention".into(),
+        input: json!({ "action": "register", "work_id": wid, "source": { "app": "mail", "from": "dana@corp.example" } }),
+        issuer: Issuer::Model,
+    };
+    let (_, failed, _) = srv.k.attention_tool(&wait, "k_seq3").await.unwrap();
+    assert!(!failed);
+
+    let item = srv.k.read(|s| s.open_work.get(&wid).cloned()).unwrap();
+    let words = srv.k.open_work_words("mo", std::slice::from_ref(&item)).await.unwrap();
+    let w = words.get(&wid).expect("words recalled");
+    assert_eq!(w.what, "Amended title", "amended what must survive stripped content");
+    assert_eq!(w.waiting_from, "dana@corp.example", "waiting_from must survive stripped content");
+}

@@ -147,9 +147,13 @@ pub(crate) fn evaluate_operation_limit(run: &Run, action: &Action, risk: Risk, n
     if risk == Risk::Read {
         let same_reads: Vec<&RecordedCall> = calls.iter().rev().take_while(|c| !c.is_error && repeat_key_eq(&c.tool, &c.input, &action.tool, &action.input)).collect();
         if same_reads.len() >= MAX_UNCHANGED_READ_REPEAT_COUNT {
-            let newest = same_reads[0];
-            let unchanged = same_reads.iter().take(MAX_UNCHANGED_READ_REPEAT_COUNT).all(|c| c.result_text == newest.result_text);
+            fn base_text(c: &RecordedCall) -> &str {
+                c.result_text.split("\n[cached receipt: ").next().unwrap_or(&c.result_text)
+            }
+            let newest_base = base_text(same_reads[0]);
+            let unchanged = same_reads.iter().take(MAX_UNCHANGED_READ_REPEAT_COUNT).all(|c| base_text(c) == newest_base);
             if unchanged {
+                let real_source = same_reads.iter().find(|c| c.result_data.as_ref().and_then(|d| d.get("limit_receipt")).is_none()).copied().unwrap_or(same_reads[0]);
                 let receipt = OperationLimitReceipt {
                     operation_id: op_id,
                     code: "unchanged_read_receipt".into(),
@@ -158,9 +162,9 @@ pub(crate) fn evaluate_operation_limit(run: &Run, action: &Action, risk: Risk, n
                     retry_at: None,
                     attempt_count: same_reads.len(),
                     rule_ref: "operation_limits.max_unchanged_read_repeats".into(),
-                    evidence_ref: Some(format!("call:{}", newest.call_id)),
+                    evidence_ref: Some(format!("call:{}", real_source.call_id)),
                 };
-                return OperationLimitDecision::ReturnCachedReceipt { receipt, prior_text: newest.result_text.clone(), prior_data: newest.result_data.clone() };
+                return OperationLimitDecision::ReturnCachedReceipt { receipt, prior_text: base_text(real_source).to_string(), prior_data: real_source.result_data.clone() };
             }
         }
     }

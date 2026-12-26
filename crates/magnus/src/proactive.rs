@@ -372,8 +372,11 @@ impl crate::kernel::Kernel {
                 return false;
             }
         };
-        // Counted against the wake budget and leased in the same atomic write.
+        // Counted against the wake budget and leased in the same atomic checked write.
         let (task, run) = (ready.task.clone(), ready.run.clone());
+        let claim_links: Option<Vec<String>> = claim.as_ref().map(|c| c.link_ids.clone());
+        let open_check = open.clone();
+        let person_check = person.to_string();
         ready.after("kernel", Ev::ReviewWoken { run: run.clone(), task, person: person.into(), reason });
         if let Some((id, why)) = open {
             ready.after("kernel", Ev::OpenWork(crate::open_work::Change::Woken { id, run: run.clone(), why }));
@@ -381,11 +384,32 @@ impl crate::kernel::Kernel {
         if let Some(c) = claim {
             ready.after("kernel", c.into_lease_event(Some(run)));
         }
-        if let Err(e) = self.go(ready).await {
-            tracing::warn!("review wake for {person}: {e:#}");
-            return false;
+        match self
+            .go_checked(ready, move |s| {
+                if s.reviewing(&person_check) {
+                    return false;
+                }
+                if let Some((ref oid, why)) = open_check {
+                    if !s.open_work.get(oid).is_some_and(|i| i.status.open() && !i.woken.contains(&why)) {
+                        return false;
+                    }
+                }
+                if let Some(ref ids) = claim_links {
+                    if !ids.iter().all(|id| s.attention.link(id).is_some_and(|l| l.state == crate::attention::DeliveryState::Pending)) {
+                        return false;
+                    }
+                }
+                true
+            })
+            .await
+        {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!("review wake for {person}: {e:#}");
+                false
+            }
         }
-        true
     }
 
     /// The review's context: the ended task that woke it, if any, then
