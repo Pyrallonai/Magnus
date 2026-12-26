@@ -155,14 +155,14 @@ async fn s13_duplicate_approval_and_resubmitted_edit_never_dispatch_or_mutate_dr
             let body = c.text();
             if body.contains("S13_PLAN_FIRST") {
                 return if c.turn() == 0 {
-                    tool("plan_send", json!({ "tool": "mail__send_draft", "input": { "draft_id": "d1" }, "at": at_first, "unless_reply": true }))
+                    tool("plan_send", json!({ "tool": "mail__send_draft", "input": { "draft_id": "d1" }, "at": at_first, "unless_reply": false }))
                 } else {
                     Reply::Text("Planned first.".into())
                 };
             }
             if body.contains("S13_PLAN_SECOND") {
                 return if c.turn() == 0 {
-                    tool("plan_send", json!({ "tool": "mail__send_draft", "input": { "draft_id": "d2" }, "at": at_second, "unless_reply": true }))
+                    tool("plan_send", json!({ "tool": "mail__send_draft", "input": { "draft_id": "d2" }, "at": at_second, "unless_reply": false }))
                 } else {
                     Reply::Text("Planned second.".into())
                 };

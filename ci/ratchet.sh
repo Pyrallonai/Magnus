@@ -149,15 +149,14 @@ for line in baseline_path.read_text().splitlines():
     limits[k] = int(v)
 
 snap = json.loads(pathlib.Path("crates/magnus/src/tool_specs.snapshot.json").read_text())
-always = (
+always = list(dict.fromkeys(
     snap["lists"]["builtin sandbox=false search=true browser=false computer=false"]
     + snap["lists"]["chat"]
     + snap["lists"]["find_tools"]
-)
+))
 measured = {
     "always_tools_bytes": sum(len(snap["specs"][k].encode("utf-8")) for k in always if k in snap["specs"]),
-    "chat_prompt_bytes": pathlib.Path("crates/magnus/instructions/identity.md").stat().st_size,
-    "agent_prompt_bytes": pathlib.Path("crates/magnus/instructions/identity.md").stat().st_size,
+    "identity_prompt_bytes": pathlib.Path("crates/magnus/instructions/identity.md").stat().st_size,
 }
 
 bad = False

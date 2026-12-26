@@ -9,12 +9,6 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const REVIEW: &str = "reviewing one person's state";
-
-fn done(summary: &str) -> Reply {
-    tool("task_complete", json!({ "summary": summary, "deliverable": [{ "type": "text", "text": summary }] }))
-}
-
 async fn drain_reviews(app: &TestServer, who: &str) {
     eventually("all reviews settled", Duration::from_secs(60), || async move { magnus_scratch::reviews_ended(app, who).await.then_some(()) }).await;
 }
@@ -27,9 +21,9 @@ fn watching_script(seen_prompts: Arc<Mutex<Vec<String>>>) -> Script {
     script(move |c| {
         let seen_prompts = seen_prompts.clone();
         async move {
-            if c.body["system"].to_string().contains(REVIEW) {
+            if c.offered_tools().iter().any(|t| t == "observe") {
                 seen_prompts.lock().unwrap().push(c.text());
-                return done("Reviewed quietly.");
+                return Reply::Text("Reviewed quietly.".into());
             }
             if c.turn() == 0 {
                 return tool("mail__list_inbox", json!({}));
@@ -131,8 +125,8 @@ async fn the_baseline_forgives_one_absence_but_not_two() {
     let m = FakeModel::start(watching_script(prompts.clone())).await;
     let (mail, app, bob) = watched_app(&m).await;
     drain_reviews(&app, "bob").await;
-    async fn woke(prompts: &Arc<Mutex<Vec<String>>>) {
-        eventually("a review naming the new mail", Duration::from_secs(60), || {
+    async fn woke(prompts: &Arc<Mutex<Vec<String>>>, label: &str) {
+        eventually(label, Duration::from_secs(60), || {
             let prompts = prompts.clone();
             async move { seen(&prompts, "1 new in mail").then_some(()) }
         })
@@ -144,7 +138,7 @@ async fn the_baseline_forgives_one_absence_but_not_two() {
     assert!(!seen(&prompts, "new in mail"), "the seeding read woke a review");
     mail.set_world("inbox", json!([msg("b")]));
     poll_inbox(&app, &bob, &mail).await;
-    woke(&prompts).await;
+    woke(&prompts, "review for b").await;
     drain_reviews(&app, "bob").await;
     // "a" sat out one read: still known, no wake.
     prompts.lock().unwrap().clear();
@@ -154,7 +148,7 @@ async fn the_baseline_forgives_one_absence_but_not_two() {
     assert!(!seen(&prompts, "new in mail"), "a one-read absence woke a review");
     mail.set_world("inbox", json!([msg("c")]));
     poll_inbox(&app, &bob, &mail).await;
-    woke(&prompts).await;
+    woke(&prompts, "review for c").await;
     drain_reviews(&app, "bob").await;
     // "a" sat out one read, reappeared, and sat out one more:
     // single absences stay known, so no wake (#414).
@@ -164,19 +158,19 @@ async fn the_baseline_forgives_one_absence_but_not_two() {
     drain_reviews(&app, "bob").await;
     assert!(!seen(&prompts, "new in mail"), "single absences across a re-sighting woke a review");
     // Two consecutive absences: "a" left the window, so it wakes again.
-    mail.set_world("inbox", json!([msg("b")]));
+    mail.set_world("inbox", json!([msg("d")]));
     poll_inbox(&app, &bob, &mail).await;
-    woke(&prompts).await;
+    woke(&prompts, "review for d").await;
     drain_reviews(&app, "bob").await;
     prompts.lock().unwrap().clear();
-    mail.set_world("inbox", json!([msg("c")]));
+    mail.set_world("inbox", json!([msg("e")]));
     poll_inbox(&app, &bob, &mail).await;
-    woke(&prompts).await;
+    woke(&prompts, "review for e").await;
     drain_reviews(&app, "bob").await;
     prompts.lock().unwrap().clear();
     mail.set_world("inbox", json!([msg("a")]));
     poll_inbox(&app, &bob, &mail).await;
-    woke(&prompts).await;
+    woke(&prompts, "review for returned a").await;
 }
 
 /// Empty answers count as reads too (#414): after two of them, a

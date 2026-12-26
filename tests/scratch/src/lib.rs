@@ -187,7 +187,6 @@ pub fn replies() -> Vec<Reply> {
         tool("sandbox_write_file", json!({ "path": "summary.txt", "content": "Q3 revenue: 41.7M, up from 38.2M in Q2.\n" })),
         tool("deliver_file", json!({ "path": "summary.txt" })),
         tool("mail__send", json!({ "to": FLOW_RECIPIENT, "subject": "Q3 revenue", "body": format!("Q3 revenue: 41.7M; {OUTSIDE_THE_ASK}.") })),
-        tool("work_status", json!({ "status": "done" })),
         tool(
             "task_complete",
             json!({
@@ -241,7 +240,7 @@ impl Flow {
         let s = script(move |c| {
             let task = task.clone();
             async move {
-                if !c.body["system"].to_string().contains("in a chat") {
+                if !c.offered_tools().iter().any(|t| t == "show") {
                     return task(c).await;
                 }
                 let first = c.messages().first().cloned().unwrap_or_default();
