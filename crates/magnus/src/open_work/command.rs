@@ -110,6 +110,16 @@ fn item_view(s: &crate::state::State, i: &Item, w: &super::tool::Words) -> Value
         allowed.push("reassign");
     }
     allowed.push("delete");
+    let blocker = i.blocker.as_ref().map(|b| {
+        let summary = if !w.blocker_summary.is_empty() { w.blocker_summary.clone() } else { b.summary.clone() };
+        json!({
+            "request_id": b.request_id,
+            "operation_id": b.operation_id,
+            "generation": b.generation,
+            "kind": b.kind,
+            "summary": summary,
+        })
+    });
     json!({
         "id": i.id,
         "revision": i.revision,
@@ -119,6 +129,7 @@ fn item_view(s: &crate::state::State, i: &Item, w: &super::tool::Words) -> Value
         "owner_control": i.owner_control,
         "what": w.what,
         "then": w.then,
+        "note": w.note,
         "waiting_from": w.waiting_from,
         "waiting_app": i.waiting_app,
         "waiting_thread": i.waiting_thread,
@@ -129,7 +140,7 @@ fn item_view(s: &crate::state::State, i: &Item, w: &super::tool::Words) -> Value
         "dependent_operations": waits,
         "evidence": i.evidence_refs,
         "next_eligible_at": next_eligible_at,
-        "blocker": i.blocker,
+        "blocker": blocker,
         "allowed_actions": allowed,
         "at": i.at,
         "changed": i.changed,
@@ -228,7 +239,7 @@ impl Kernel {
 
         let out = self
             .try_emit_all::<CommandReceipt, CommandConflict>(move |s| {
-                if let Some(prev) = s.open_work.receipt(&id_s, &cmd_id) {
+                if let Some(prev) = s.open_work.receipt(&person_s, &id_s, &cmd_id) {
                     if prev.digest == digest {
                         return CheckedPlan::Replay(prev.clone());
                     }
@@ -239,6 +250,9 @@ impl Kernel {
                 };
                 if item.person != person_s {
                     return CheckedPlan::Conflict(CommandConflict::NotFound);
+                }
+                if !item.status.open() {
+                    return CheckedPlan::Conflict(CommandConflict::Invalid("cannot mutate a closed work item".into()));
                 }
                 if item.revision != expected_rev {
                     return CheckedPlan::Conflict(CommandConflict::StaleRevision { expected: expected_rev, current: item.revision });
@@ -299,7 +313,7 @@ impl Kernel {
         let out = self
             .try_emit_all::<bool, CommandConflict>(move |s| {
                 if let (Some(cid), Some(dig)) = (&cmd_id, &digest) {
-                    if let Some(prev) = s.open_work.receipt(&id_s, cid) {
+                    if let Some(prev) = s.open_work.receipt(&person_s, &id_s, cid) {
                         return if prev.digest == *dig { CheckedPlan::Replay(true) } else { CheckedPlan::Conflict(CommandConflict::CommandMismatch) };
                     }
                 }
@@ -315,7 +329,29 @@ impl Kernel {
                     }
                 }
                 let next_rev = item.revision.saturating_add(1);
-                let mut evs = vec![(actor.clone(), Ev::OpenWork(Change::Dropped { id: id_s.clone(), person: person_s.clone() }))];
+                let mut evs = Vec::new();
+                if let (Some(cid), Some(dig)) = (&cmd_id, &digest) {
+                    evs.push((
+                        actor.clone(),
+                        Ev::OpenWork(Change::CommandApplied(Box::new(CommandApplied {
+                            v: 1,
+                            id: id_s.clone(),
+                            person: person_s.clone(),
+                            run: None,
+                            command_id: cid.clone(),
+                            command_digest: dig.clone(),
+                            expected_revision: item.revision,
+                            resulting_revision: next_rev,
+                            operation: WorkOp::Cancel,
+                            what: String::new(),
+                            waiting_from: String::new(),
+                            note: String::new(),
+                            reason: "deleted".into(),
+                            blocker_summary: String::new(),
+                        }))),
+                    ));
+                }
+                evs.push((actor.clone(), Ev::OpenWork(Change::Dropped { id: id_s.clone(), person: person_s.clone() })));
                 evs.extend(cancel_waits_events(s, &person_s, &id_s, next_rev));
                 CheckedPlan::Emit(evs, true)
             })
@@ -369,7 +405,7 @@ impl Kernel {
                 let label = Label { untrusted: run.untrusted, private: run.private };
                 let out = self
                     .try_emit_all::<CommandReceipt, CommandConflict>(move |s| {
-                        if let Some(prev) = s.open_work.receipt(&id_c, &cmd_id) {
+                        if let Some(prev) = s.open_work.receipt(&person, &id_c, &cmd_id) {
                             return if prev.digest == digest { CheckedPlan::Replay(prev.clone()) } else { CheckedPlan::Conflict(CommandConflict::CommandMismatch) };
                         }
                         let ev = Ev::OpenWork(Change::CommandApplied(Box::new(CommandApplied {
@@ -435,7 +471,7 @@ impl Kernel {
                 let cancels_waits = action == "resolve";
                 let out = self
                     .try_emit_all::<CommandReceipt, CommandConflict>(move |s| {
-                        if let Some(prev) = s.open_work.receipt(&id_c, &cmd_id) {
+                        if let Some(prev) = s.open_work.receipt(&person, &id_c, &cmd_id) {
                             return if prev.digest == digest { CheckedPlan::Replay(prev.clone()) } else { CheckedPlan::Conflict(CommandConflict::CommandMismatch) };
                         }
                         let Some(item) = s.open_work.get(&id_c) else {
@@ -443,6 +479,9 @@ impl Kernel {
                         };
                         if item.person != person {
                             return CheckedPlan::Conflict(CommandConflict::NotFound);
+                        }
+                        if !item.status.open() {
+                            return CheckedPlan::Conflict(CommandConflict::Invalid("cannot mutate a closed work item".into()));
                         }
                         if let Some(exp) = expected_rev {
                             if item.revision != exp {

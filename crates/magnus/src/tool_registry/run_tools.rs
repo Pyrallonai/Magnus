@@ -289,8 +289,8 @@ pub(super) static DECLS: &[Decl] = &[
         )
     }),
     // Addressable evidence handles (evidence_handles.rs): immutable revision & bounded read.
-    Decl::tool("evidence_locate", MEMORY, Exec::Core(Op::EvidenceLocate), ALWAYS, |_| obj(json!({ "query": { "type": "string" } }), &[])),
-    Decl::tool("evidence_read", MEMORY, Exec::Core(Op::EvidenceRead), ALWAYS, |_| {
+    Decl::tool("evidence_locate", mine("memory", Risk::Read), Exec::Core(Op::EvidenceLocate), ALWAYS, |_| obj(json!({ "query": { "type": "string" } }), &[])),
+    Decl::tool("evidence_read", mine("memory", Risk::Read), Exec::Core(Op::EvidenceRead), ALWAYS, |_| {
         obj(
             json!({
                 "handle": { "type": "string" },

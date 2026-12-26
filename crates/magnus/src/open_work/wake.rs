@@ -18,7 +18,7 @@ const THREAD_FIELDS: &[&str] = &["thread_id", "threadId", "conversation_id", "co
 pub(crate) fn due_to_wake(s: &State, person: &str, tz: Zone, now: DateTime<Utc>) -> Option<String> {
     s.open_work
         .open_of(person)
-        .find(|i| i.status == Status::Waiting && !i.woken.contains(&Why::Due) && i.by.as_deref().and_then(|b| due(b, tz)).is_some_and(|d| d <= now))
+        .find(|i| i.status == Status::Waiting && !i.paused && !i.woken.contains(&Why::Due) && i.by.as_deref().and_then(|b| due(b, tz)).is_some_and(|d| d <= now))
         .map(|i| i.id.clone())
 }
 
@@ -177,7 +177,7 @@ impl Kernel {
         let waiting: Vec<Item> = self.read(|s| {
             s.open_work
                 .open_of(person)
-                .filter(|i| i.status == Status::Waiting && same_app(i.waiting_app.as_deref(), app) && !i.woken.contains(&Why::Replied) && i.changed <= before)
+                .filter(|i| i.status == Status::Waiting && !i.paused && same_app(i.waiting_app.as_deref(), app) && !i.woken.contains(&Why::Replied) && i.changed <= before)
                 .cloned()
                 .collect()
         });

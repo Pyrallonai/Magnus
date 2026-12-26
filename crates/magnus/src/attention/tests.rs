@@ -413,3 +413,78 @@ async fn concurrent_drain_pending_deliveries_claims_each_link_at_most_once() {
     assert_eq!(leases, 1, "concurrent drains must emit strictly 1 DeliveryLease");
     assert_eq!(wakes, 1, "concurrent drains must emit strictly 1 ReviewWoken");
 }
+
+#[tokio::test]
+async fn overflow_reply_links_beyond_25_continue_draining_on_next_batch() {
+    let s = crate::admin_app::tests::server_with("[proactive]\non = true\narrival_gather_minutes = 0\n", |_| axum::Router::new()).await;
+    let now = Utc::now();
+    // Create an open work item.
+    s.k.emit(
+        "kernel",
+        Ev::OpenWork(crate::open_work::Change::CommandApplied(Box::new(crate::open_work::CommandApplied {
+            v: 1,
+            id: "work_ovf".into(),
+            person: "mo".into(),
+            run: None,
+            command_id: "cmd_ovf_create".into(),
+            command_digest: "dig_ovf".into(),
+            expected_revision: 0,
+            resulting_revision: 1,
+            operation: crate::open_work::WorkOp::Create { goal_ref: None, task: None, thread: None, label: crate::tools::Label::default() },
+            what: "Track 30 vendor replies".into(),
+            waiting_from: String::new(),
+            note: String::new(),
+            reason: String::new(),
+            blocker_summary: String::new(),
+        }))),
+    )
+    .await
+    .unwrap();
+
+    // Ingest 30 RegisteredReply links targeting `work_ovf`.
+    let links: Vec<DeliveryLink> = (0..30)
+        .map(|i| DeliveryLink {
+            link_id: format!("rlink_{i:02}"),
+            source_id: format!("msg_{i:02}"),
+            source_revision: "1".into(),
+            target_id: "work_ovf".into(),
+            wait_generation: 1,
+            target: Some(DeliveryTarget::Reply { objective_id: "work_ovf".into(), wait_id: "w_ovf".into(), wait_generation: 1 }),
+        })
+        .collect();
+    s.k.emit(
+        "kernel",
+        Ev::Attention(Change::DeliveryBatch {
+            v: 1,
+            batch_id: "dbatch_ovf".into(),
+            owner: "mo".into(),
+            audience: "private".into(),
+            binding_id: "legacy:mo:gmail:list_messages".into(),
+            cause: "reply".into(),
+            eligible_at: now - Duration::seconds(2),
+            links,
+            ambient_count: 0,
+            source_refs: vec![],
+        }),
+    )
+    .await
+    .unwrap();
+
+    // Batch 1 drains 25 links and marks `Why::Replied` on `work_ovf`.
+    s.k.drain_pending_deliveries(now).await;
+    let pending_after_1 = s.k.read(|st| st.attention.pending_for_owner("mo").len());
+    assert_eq!(pending_after_1, 5, "batch 1 must claim 25 links and leave 5 pending");
+
+    // Settle batch 1 and finish its review run so batch 2 can drain.
+    let run1 = s.k.read(|st| st.runs.values().find(|r| r.person == "mo").map(|r| r.id.clone())).expect("review run 1 started");
+    let settle_evs = s.k.read(|st| crate::run::disposition::build_atomic_settlement_events(st, &run1, true));
+    for (actor, ev) in settle_evs {
+        s.k.emit(&actor, ev).await.unwrap();
+    }
+    s.k.emit("kernel", Ev::Completed { run: run1, summary: "handled batch 1".into(), view: None, spoken: None }).await.unwrap();
+
+    // Batch 2 MUST drain the remaining 5 links instead of wedging on `Why::Replied`.
+    s.k.drain_pending_deliveries(now + Duration::seconds(1)).await;
+    let pending_after_2 = s.k.read(|st| st.attention.pending_for_owner("mo").len());
+    assert_eq!(pending_after_2, 0, "overflow reply links 26..30 must drain cleanly on batch 2");
+}

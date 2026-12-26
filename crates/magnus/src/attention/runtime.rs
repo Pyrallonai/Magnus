@@ -248,12 +248,15 @@ impl Kernel {
                         let Some(item) = s.attention.link(&entry.target) else { continue };
                         if item.state == DeliveryState::Pending {
                             let obj_id = item.reply_objective_id().unwrap_or(&item.target_id).to_string();
+                            if s.open_work.get(&obj_id).is_some_and(|i| i.paused || !i.status.open()) {
+                                continue;
+                            }
                             reply_map.entry((item.owner.clone(), obj_id)).or_default().push(item.clone());
                         }
                     }
                     DueKind::WaitDue => {
                         if let Some(w) = s.attention.wait(&entry.target).filter(|w| w.active && w.generation == entry.generation) {
-                            let not_woken = s.open_work.get(&w.objective_id).is_some_and(|i| i.status.open() && !i.woken.contains(&crate::open_work::Why::Due));
+                            let not_woken = s.open_work.get(&w.objective_id).is_some_and(|i| i.status.open() && !i.paused && !i.woken.contains(&crate::open_work::Why::Due));
                             if not_woken && !s.reviewing(&w.owner) {
                                 waits_due.push((w.owner.clone(), w.objective_id.clone()));
                             }

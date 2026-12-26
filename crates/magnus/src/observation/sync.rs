@@ -32,8 +32,12 @@ pub struct FeedState {
     pub definition_revision: String,
     pub cursor_ref: Option<String>,
     pub cursor_secret: Option<String>,
+    /// Event seq that stored `cursor_secret` in owner-scoped content (for recall after restart).
+    pub cursor_seq: Option<i64>,
     /// Persisted resumable pagination token for multi-slice syncs (>64 pages or restart mid-sync).
     pub continuation_ref: Option<String>,
+    /// Event seq that stored `continuation_ref` in owner-scoped content (for recall after restart).
+    pub continuation_seq: Option<i64>,
     /// Unresolved gaps accumulated on this binding (preserved across cursor resets).
     pub active_gaps: Vec<String>,
     pub last_complete_at: Option<DateTime<Utc>>,
@@ -64,7 +68,9 @@ impl Ledger {
             definition_revision: p.definition_revision.clone(),
             cursor_ref: None,
             cursor_secret: None,
+            cursor_seq: None,
             continuation_ref: None,
+            continuation_seq: None,
             active_gaps: Vec::new(),
             last_complete_at: None,
             last_read_start: None,
@@ -92,14 +98,17 @@ impl Ledger {
         if p.complete {
             if let Some(ref cur) = p.resulting_cursor_ref {
                 entry.cursor_ref = Some(cur.clone());
+                entry.cursor_seq = Some(seq);
             }
             if let Some(ref secret) = p.cursor_secret {
                 entry.cursor_secret = Some(secret.clone());
             }
             entry.continuation_ref = None;
+            entry.continuation_seq = None;
             entry.last_complete_at = Some(p.observed_finish);
         } else {
             entry.continuation_ref = p.continuation_ref.clone();
+            entry.continuation_seq = Some(seq);
         }
         entry.total_changes_committed = entry.total_changes_committed.saturating_add(p.change_count);
         for c in &p.changes {
@@ -164,6 +173,55 @@ impl Kernel {
         self.commit_observation_advance(key, expected_cursor_ref, round_id, page, &key.owner, "list_messages", true, None, &[], &[], Utc::now(), actor).await
     }
 
+    /// Recall `(cursor_ref, cursor_secret, continuation_ref)` from a projected
+    /// [`FeedState`], falling back to owner-scoped `public.content` whenever
+    /// `cursor_secret` or `continuation_ref` was stripped across a restart.
+    pub(crate) async fn recall_feed_tokens_for(&self, owner: &str, f: &FeedState) -> (Option<String>, Option<String>, Option<String>) {
+        let cursor_ref = f.cursor_ref.clone();
+        let mut cursor_secret = f.cursor_secret.clone();
+        let mut continuation_ref = f.continuation_ref.clone();
+        if !owner.starts_with("workspace:") {
+            let mut seqs = Vec::new();
+            if cursor_secret.is_none() && cursor_ref.is_some() {
+                if let Some(seq) = f.cursor_seq {
+                    seqs.push(seq);
+                }
+            }
+            if continuation_ref.is_none() {
+                if let Some(seq) = f.continuation_seq {
+                    if !seqs.contains(&seq) {
+                        seqs.push(seq);
+                    }
+                }
+            }
+            if !seqs.is_empty() {
+                if let Ok(content) = self.recall.content(owner, &seqs).await {
+                    if cursor_secret.is_none() {
+                        if let Some(seq) = f.cursor_seq {
+                            cursor_secret = content.get(&seq).and_then(|c| c["cursor_secret"].as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+                        }
+                    }
+                    if continuation_ref.is_none() {
+                        if let Some(seq) = f.continuation_seq {
+                            continuation_ref = content.get(&seq).and_then(|c| c["continuation_ref"].as_str()).filter(|s| !s.is_empty()).map(str::to_string);
+                        }
+                    }
+                }
+            }
+        }
+        (cursor_ref, cursor_secret, continuation_ref)
+    }
+
+    /// Load `(cursor_ref, cursor_secret, continuation_ref)` for a feed binding,
+    /// recalling `cursor_secret` and `continuation_ref` from owner-scoped
+    /// erasable content when stripped across a process restart.
+    pub(crate) async fn recall_feed_tokens(&self, owner: &str, binding_id: &str) -> (Option<String>, Option<String>, Option<String>) {
+        let Some(f) = self.read(|s| s.observation.get(binding_id).cloned()) else {
+            return (None, None, None);
+        };
+        self.recall_feed_tokens_for(owner, &f).await
+    }
+
     /// Execute one kernel-driven native observation round for a `Watch` that
     /// carries an [`crate::config::ObservationDescriptor`]. Never dispatches a
     /// duplicate legacy tool poll when native observation owns the feed.
@@ -189,8 +247,7 @@ impl Kernel {
         let subject_ref = conn.subject_ref.clone().ok_or("connection has no subject_ref")?;
         let key = FeedKey::from_descriptor(&owner, app, &slot, conn.generation, &subject_ref, desc);
         let binding_id = key.binding_id();
-        let (expected_cursor_ref, expected_cursor_secret, persisted_continuation) =
-            self.read(|s| s.observation.get(&binding_id).map(|f| (f.cursor_ref.clone(), f.cursor_secret.clone(), f.continuation_ref.clone())).unwrap_or((None, None, None)));
+        let (expected_cursor_ref, expected_cursor_secret, persisted_continuation) = self.recall_feed_tokens(&owner, &binding_id).await;
 
         let secret = self.connector_secret(&c, &account).await.map_err(|e| format!("{e:#}"))?.ok_or("no active credential")?;
         let host = self.connection_store(app, &account);

@@ -232,3 +232,134 @@ async fn set_waiting_and_amend_record_seqs_for_stripped_content_recall() {
     assert_eq!(w.what, "Amended title", "amended what must survive stripped content");
     assert_eq!(w.waiting_from, "dana@corp.example", "waiting_from must survive stripped content");
 }
+
+#[tokio::test]
+async fn paused_work_suppresses_wakes_and_reassign_blocker_note_closed_delete_behave_correctly() {
+    let srv = crate::admin_app::tests::server_with("[proactive]\non = true\n", |_| axum::Router::new()).await;
+    setup_run(&srv, "mo", "t_b356", "r_b356").await;
+    let mo = srv.token("mo").await;
+    let sam = srv.token("sam").await;
+    let app = router().with_state(srv.k.clone());
+
+    // 1. Create work item and register a due + reply wait.
+    let create = Action {
+        run: "r_b356".into(),
+        call_id: "c1".into(),
+        step_id: "s0.0".into(),
+        tool: "work".into(),
+        input: json!({ "action": "create", "what": "Follow up with vendor" }),
+        issuer: Issuer::Model,
+    };
+    let wid = srv.k.work_tool(&create, "k_b356_1").await.unwrap().2.unwrap()["id"].as_str().unwrap().to_string();
+    let past_due = (chrono::Utc::now() - chrono::Duration::minutes(5)).to_rfc3339();
+    let wait = Action {
+        run: "r_b356".into(),
+        call_id: "c2".into(),
+        step_id: "s0.1".into(),
+        tool: "attention".into(),
+        input: json!({ "action": "register", "work_id": wid, "by": past_due, "source": { "app": "gmail", "from": "vendor@corp.example" } }),
+        issuer: Issuer::Model,
+    };
+    let (_, failed, _) = srv.k.attention_tool(&wait, "k_b356_2").await.unwrap();
+    assert!(!failed);
+
+    // 2. Blocker 3: Pause item via PATCH -> neither due_to_wake nor open_work_replies matches while paused.
+    let cur_rev = srv.k.read(|s| s.open_work.get(&wid).unwrap().revision);
+    let patch = |tok: &str, body: Value| {
+        Request::builder()
+            .method(Method::PATCH)
+            .uri(format!("/v1/open-work/{wid}"))
+            .header("authorization", format!("Bearer {tok}"))
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    let resp = app.clone().oneshot(patch(&mo, json!({ "command_id": "c_pause", "expected_revision": cur_rev, "operation": "pause" }))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let now = chrono::Utc::now();
+    assert!(srv.k.read(|s| crate::open_work::due_to_wake(s, "mo", crate::cadence::Zone::Server, now)).is_none(), "paused item must not be due_to_wake");
+    let news = vec![("m1".into(), json!({ "from": "vendor@corp.example", "subject": "Re: quote" }))];
+    assert!(srv.k.open_work_replies("mo", "gmail", &news, Some(now)).await.unwrap().is_empty(), "paused item must not match open_work_replies");
+
+    // Resume -> due_to_wake and open_work_replies match again.
+    let resp = app.clone().oneshot(patch(&mo, json!({ "command_id": "c_resume", "expected_revision": cur_rev + 1, "operation": "resume" }))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let after_resume = chrono::Utc::now();
+    assert_eq!(srv.k.read(|s| crate::open_work::due_to_wake(s, "mo", crate::cadence::Zone::Server, after_resume)).as_deref(), Some(wid.as_str()));
+    assert_eq!(srv.k.open_work_replies("mo", "gmail", &news, Some(after_resume)).await.unwrap().len(), 1);
+
+    // 3. Blocker 5a + Minor Note 1: bind_work_blocker stores summary in content (empty in State) and GET /v1/open-work/{id} recalls it + note.
+    srv.k
+        .bind_work_blocker(crate::open_work::WorkBlockerSpec {
+            person: "mo",
+            work_id: &wid,
+            run_id: "r_b356",
+            request_id: "req_b5",
+            operation_id: Some("op_b5".into()),
+            kind: "question",
+            summary: "Confirm vendor PO limit",
+            blocks_all_branches: true,
+        })
+        .await
+        .unwrap();
+    assert!(srv.k.read(|s| s.open_work.get(&wid).unwrap().blocker.as_ref().unwrap().summary.is_empty()), "State must not retain raw blocker_summary");
+    let rev_after_blocker = srv.k.read(|s| s.open_work.get(&wid).unwrap().revision);
+    let resp = app
+        .clone()
+        .oneshot(patch(&mo, json!({ "command_id": "c_note", "expected_revision": rev_after_blocker, "operation": "amend", "note": "Keep budget under 5k" })))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+
+    let get_one =
+        |tok: &str| Request::builder().method(Method::GET).uri(format!("/v1/open-work/{wid}")).header("authorization", format!("Bearer {tok}")).body(Body::empty()).unwrap();
+    let g = app.clone().oneshot(get_one(&mo)).await.unwrap();
+    assert_eq!(g.status(), StatusCode::OK);
+    let gv: Value = serde_json::from_slice(&axum::body::to_bytes(g.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(gv["blocker"]["summary"].as_str(), Some("Confirm vendor PO limit"), "blocker summary must be recalled from owner content");
+    assert_eq!(gv["note"].as_str(), Some("Keep budget under 5k"), "amended note must be recalled in item_view");
+
+    // 4. Blocker 5b: Reassign to sam -> sam can read handoff what + note under RLS, and old mo seqs are not carried over.
+    let rev_before_reassign = srv.k.read(|s| s.open_work.get(&wid).unwrap().revision);
+    let resp = app
+        .clone()
+        .oneshot(patch(
+            &mo,
+            json!({
+                "command_id": "c_reassign",
+                "expected_revision": rev_before_reassign,
+                "operation": "reassign",
+                "to_person": "sam",
+                "what": "Sam takes vendor follow-up",
+                "note": "Handoff from Mo"
+            }),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(srv.k.read(|s| s.open_work.get(&wid).unwrap().seqs.len()), 1, "reassign must drop old owner's private seqs");
+    let g_sam = app.clone().oneshot(get_one(&sam)).await.unwrap();
+    assert_eq!(g_sam.status(), StatusCode::OK);
+    let g_sam_v: Value = serde_json::from_slice(&axum::body::to_bytes(g_sam.into_body(), 65536).await.unwrap()).unwrap();
+    assert_eq!(g_sam_v["what"].as_str(), Some("Sam takes vendor follow-up"), "new owner must recall handoff what under RLS");
+    assert_eq!(g_sam_v["note"].as_str(), Some("Handoff from Mo"), "new owner must recall handoff note under RLS");
+
+    // 5. Blocker 6a: Cancel closes the item; subsequent PATCH on Done item must be rejected (400) and leave status Done.
+    let rev_sam = srv.k.read(|s| s.open_work.get(&wid).unwrap().revision);
+    let resp = app.clone().oneshot(patch(&sam, json!({ "command_id": "c_cancel", "expected_revision": rev_sam, "operation": "cancel" }))).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp_closed = app.clone().oneshot(patch(&sam, json!({ "command_id": "c_after_close", "expected_revision": rev_sam + 1, "operation": "pause" }))).await.unwrap();
+    assert_eq!(resp_closed.status(), StatusCode::BAD_REQUEST, "PATCH on closed item must be rejected");
+    assert_eq!(srv.k.read(|s| s.open_work.get(&wid).unwrap().status), Status::Done);
+
+    // 6. Blocker 6b: DELETE with command_id is idempotent on identical retry and 409 on mismatched digest.
+    let del =
+        |q: &str| Request::builder().method(Method::DELETE).uri(format!("/v1/open-work/{wid}?{q}")).header("authorization", format!("Bearer {sam}")).body(Body::empty()).unwrap();
+    assert_eq!(app.clone().oneshot(del("command_id=del_1")).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(app.clone().oneshot(del("command_id=del_1")).await.unwrap().status(), StatusCode::OK, "identical DELETE retry must replay 200 OK");
+    assert_eq!(
+        app.oneshot(del("command_id=del_1&expected_revision=999")).await.unwrap().status(),
+        StatusCode::CONFLICT,
+        "DELETE command_id reuse with changed parameters must return 409 Conflict"
+    );
+}

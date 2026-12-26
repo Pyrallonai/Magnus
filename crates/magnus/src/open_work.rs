@@ -507,7 +507,7 @@ impl Ledger {
                         i.by = None;
                     }
                     WorkOp::Reassign { to_person } => {
-                        // Never carry private thread/wait/credential bindings across owners.
+                        // Never carry private thread/wait/credential/content bindings across owners.
                         i.person = to_person.clone();
                         i.thread = None;
                         i.waiting_app = None;
@@ -518,7 +518,7 @@ impl Ledger {
                         i.blocks_all_branches = false;
                         i.woken.clear();
                         i.woken_runs.clear();
-                        i.seqs.push(seq);
+                        i.seqs = vec![seq];
                         i.recompute_open_status();
                     }
                     WorkOp::SetWaiting { waiting_app, waiting_thread, by, active_waits } => {
@@ -531,13 +531,16 @@ impl Ledger {
                         i.recompute_open_status();
                     }
                     WorkOp::SetBlocker { request_id, operation_id, generation, kind, blocks_all_branches } => {
+                        // `blocker_summary` is stripped into owner-scoped `public.content` and
+                        // recalled via `i.seqs` so it survives restart and erasure cleanly.
                         i.blocker = Some(WorkBlocker {
                             request_id: request_id.clone(),
                             operation_id: operation_id.clone(),
                             generation: *generation,
                             kind: kind.clone(),
-                            summary: cmd.blocker_summary.clone(),
+                            summary: String::new(),
                         });
+                        i.seqs.push(seq);
                         i.blocks_all_branches = *blocks_all_branches;
                         i.recompute_open_status();
                     }
@@ -560,7 +563,7 @@ impl Ledger {
         if let Some(item) = self.items.get(&cmd.id) {
             let receipt =
                 CommandReceipt { command_id: cmd.command_id.clone(), digest: cmd.command_digest.clone(), revision: item.revision, status: item.status, outcome: "applied".into() };
-            self.receipts.insert((cmd.id.clone(), cmd.command_id.clone()), (item.person.clone(), receipt));
+            self.receipts.insert((cmd.id.clone(), cmd.command_id.clone()), (cmd.person.clone(), receipt));
         }
     }
 
@@ -568,8 +571,8 @@ impl Ledger {
         self.items.get(id)
     }
 
-    pub fn receipt(&self, id: &str, command_id: &str) -> Option<&CommandReceipt> {
-        self.receipts.get(&(id.to_string(), command_id.to_string())).map(|(_, r)| r)
+    pub fn receipt(&self, person: &str, id: &str, command_id: &str) -> Option<&CommandReceipt> {
+        self.receipts.get(&(id.to_string(), command_id.to_string())).filter(|(owner, _)| owner == person).map(|(_, r)| r)
     }
 
     /// The person's open items, oldest first.

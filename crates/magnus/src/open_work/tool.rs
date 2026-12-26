@@ -15,6 +15,8 @@ pub(crate) struct Words {
     pub what: String,
     pub then: String,
     pub waiting_from: String,
+    pub note: String,
+    pub blocker_summary: String,
 }
 
 fn words_of(seqs: &[i64], content: &HashMap<i64, Value>) -> Words {
@@ -29,6 +31,12 @@ fn words_of(seqs: &[i64], content: &HashMap<i64, Value>) -> Words {
             }
             if let Some(s) = c["waiting_from"].as_str().filter(|s| !s.is_empty()) {
                 w.waiting_from = s.to_string();
+            }
+            if let Some(s) = c["note"].as_str().filter(|s| !s.is_empty()) {
+                w.note = s.to_string();
+            }
+            if let Some(s) = c["blocker_summary"].as_str().filter(|s| !s.is_empty()) {
+                w.blocker_summary = s.to_string();
             }
         }
     }

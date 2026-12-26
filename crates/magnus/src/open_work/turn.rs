@@ -94,7 +94,8 @@ impl Kernel {
                 if s.tasks.contains_key(&task_id) {
                     return false;
                 }
-                if !s.open_work.get(&work_id).is_some_and(|i| i.status.open() && !i.woken.contains(&why)) {
+                let check_woken = claim_links.is_none();
+                if !s.open_work.get(&work_id).is_some_and(|i| i.status.open() && !i.paused && (!check_woken || !i.woken.contains(&why))) {
                     return false;
                 }
                 if let Some(ref ids) = claim_links {

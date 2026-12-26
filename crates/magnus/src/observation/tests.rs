@@ -408,3 +408,73 @@ async fn commit_watch_matches_preserves_poll_start_timestamp() {
     let recorded = s.k.read(|st| st.watch.last_polled("mo", "gmail", "list_messages"));
     assert_eq!(recorded, Some(poll_start), "watch commit must not advance last_polled past poll start");
 }
+
+/// Blocker 2 regression: `cursor_secret` and `continuation_ref` are stripped into
+/// owner-scoped `public.content` on write; `recall_feed_tokens` must restore them
+/// from `public.content` when absent from in-memory `FeedState` after a restart.
+#[tokio::test]
+async fn stripped_feed_tokens_are_recalled_from_owner_content_after_restart() {
+    let s = server_with(CFG, |_| axum::Router::new()).await;
+    let primary = AccountRef::primary("mo");
+    let head = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"alg":"none"}"#);
+    let claims = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(r#"{"iss":"https://accounts.google.com","sub":"sub-restart","email":"mo@work.com"}"#);
+    let ans = json!({ "access_token": "tok", "refresh_token": "rt", "expires_in": 3600, "id_token": format!("{head}.{claims}.") });
+    let client =
+        Client { token_endpoint: "http://127.0.0.1:9/t".into(), revocation_endpoint: None, client_id: "c".into(), client_secret: None, resource: String::new(), relay: None };
+    s.k.keep_sign_in("google", &primary, fresh_tokens(granted(&ans).unwrap(), client)).await.unwrap();
+    let rec = s.k.read(|st| st.connections.get("mo", "google", "primary").cloned()).unwrap();
+    let key = FeedKey::from_descriptor("mo", "google", "primary", rec.generation, rec.subject_ref.as_deref().unwrap(), &gmail_desc(json!({ "label_ids": ["INBOX"] })));
+    let binding_id = key.binding_id();
+
+    // 1) Incomplete slice commits continuation_ref -> simulate stripped restart by replaying stripped events into state.
+    let partial = ObservationPageV1 {
+        feed_ref: binding_id.clone(),
+        adapter_kind: ADAPTER_GMAIL_HISTORY_V1.into(),
+        observed_start: "2026-12-24T12:00:00Z".into(),
+        observed_finish: "2026-12-24T12:00:01Z".into(),
+        changes: vec![sample_change("m_p1", "10", "millisecond")],
+        continuation_ref: Some("seed:500:p65".into()),
+        terminal_cursor_ref: None,
+        gaps: vec![],
+        complete: false,
+        completeness_basis: "partial_slice".into(),
+        provider_sequence: None,
+    };
+    s.k.commit_observation_page(&key, None, "r_p1", &partial, "kernel").await.unwrap().unwrap();
+    // Replay ONLY the stripped event into a brand-new Ledger (exactly as restart does)
+    // and assert recall_feed_tokens_for restores continuation_ref from owner content.
+    let raw_events = s.k.log.load().await.unwrap();
+    let ev1 = raw_events.iter().rev().find(|e| matches!(e.ev, crate::events::Ev::FeedAdvanced(_))).unwrap();
+    let (stripped_val, _) = crate::log::split(serde_json::to_value(&ev1.ev).unwrap());
+    let crate::events::Ev::FeedAdvanced(p1_stripped) = serde_json::from_value(stripped_val).unwrap() else { unreachable!() };
+    assert!(p1_stripped.continuation_ref.is_none(), "content::split strips continuation_ref");
+    let mut replayed = Ledger::default();
+    replayed.apply(&p1_stripped, ev1.at, ev1.seq);
+    let f1 = replayed.get(&binding_id).unwrap();
+    assert!(f1.continuation_ref.is_none(), "replayed state has no inline continuation_ref");
+    let (_, _, recalled_cont) = s.k.recall_feed_tokens_for("mo", f1).await;
+    assert_eq!(recalled_cont.as_deref(), Some("seed:500:p65"));
+
+    // 2) Complete slice commits cursor_secret -> replay stripped event into fresh Ledger and recall cursor_secret.
+    let complete = ObservationPageV1 {
+        changes: vec![sample_change("m_p2", "11", "millisecond")],
+        continuation_ref: None,
+        terminal_cursor_ref: Some("hist-905".into()),
+        complete: true,
+        completeness_basis: "history_replay_complete".into(),
+        ..partial
+    };
+    s.k.commit_observation_page(&key, None, "r_p2", &complete, "kernel").await.unwrap().unwrap();
+    let raw_events2 = s.k.log.load().await.unwrap();
+    let ev2 = raw_events2.iter().rev().find(|e| matches!(e.ev, crate::events::Ev::FeedAdvanced(_))).unwrap();
+    let (stripped_val2, _) = crate::log::split(serde_json::to_value(&ev2.ev).unwrap());
+    let crate::events::Ev::FeedAdvanced(p2_stripped) = serde_json::from_value(stripped_val2).unwrap() else { unreachable!() };
+    assert!(p2_stripped.cursor_secret.is_none(), "content::split strips cursor_secret");
+    replayed.apply(&p2_stripped, ev2.at, ev2.seq);
+    let f2 = replayed.get(&binding_id).unwrap();
+    assert!(f2.cursor_secret.is_none(), "replayed state has no inline cursor_secret");
+    let (cur_ref, cur_secret, cont_after) = s.k.recall_feed_tokens_for("mo", f2).await;
+    assert!(cur_ref.is_some());
+    assert_eq!(cur_secret.as_deref(), Some("hist-905"));
+    assert!(cont_after.is_none(), "completed slice clears continuation_ref");
+}

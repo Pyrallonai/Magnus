@@ -448,12 +448,16 @@ impl Kernel {
                     if !has_call && self.cfg.safety.monitor_model.is_some() {
                         self.watch_answer(&run, &answer).await;
                     }
-                    // A block that cannot be drawn goes back to be fixed.
-                    let files: Vec<String> = run.outputs.iter().map(|(_, n, ..)| n.clone()).collect();
-                    if let Some(why) = crate::ui::docs::problems(&answer, &run.person, &files) {
-                        let text = format!("A block in your reply cannot be drawn: {why}. Write it again, or use ui_catalog to see how the element is written.");
-                        self.emit("kernel", Ev::Notice { run: run_id.into(), step: step + 1, text }).await?;
-                        return Ok(Flow::Continue);
+                    // A block that cannot be drawn goes back to be fixed, except when the
+                    // reply stopped due to truncation or refusal (handled by disposition).
+                    let stop_kind = magnus_adapter_proto::StopReason::normalize(&stop_raw);
+                    if !matches!(stop_kind, magnus_adapter_proto::StopReason::MaxTokens | magnus_adapter_proto::StopReason::Refusal) {
+                        let files: Vec<String> = run.outputs.iter().map(|(_, n, ..)| n.clone()).collect();
+                        if let Some(why) = crate::ui::docs::problems(&answer, &run.person, &files) {
+                            let text = format!("A block in your reply cannot be drawn: {why}. Write it again, or use ui_catalog to see how the element is written.");
+                            self.emit("kernel", Ev::Notice { run: run_id.into(), step: step + 1, text }).await?;
+                            return Ok(Flow::Continue);
+                        }
                     }
                     // Converge every model reply on the unified disposition reducer (Recovery §2).
                     let kind = self.run_kind(run_id);

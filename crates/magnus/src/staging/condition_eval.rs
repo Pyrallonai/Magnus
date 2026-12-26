@@ -78,6 +78,7 @@ fn verify_bound_condition_and_item<'a>(s: &'a State, b: &DispatchBinding, resend
 
 /// Final atomic boundary fence rechecked inside `try_emit_all` right before
 /// committing `Ev::Intent` and `Change::DispatchAttempted` (Revision 2 §1.3).
+#[cfg(test)]
 pub(crate) fn verify_dispatch_fence(s: &State, b: &DispatchBinding) -> std::result::Result<(), &'static str> {
     verify_bound_condition_and_item(s, b, false).map(|_| ())
 }

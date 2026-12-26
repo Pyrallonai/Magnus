@@ -348,7 +348,7 @@ impl crate::kernel::Kernel {
                 return Box::pin(self.start_work_turn_with_delivery(person, id, *why, thread, delivery_refs.as_deref(), claim)).await;
             }
         }
-        if open.as_ref().is_some_and(|(id, _)| self.read(|s| s.reviewing(person) || !s.open_work.get(id).is_some_and(|i| i.status.open()))) {
+        if open.as_ref().is_some_and(|(id, _)| self.read(|s| s.reviewing(person) || !s.open_work.get(id).is_some_and(|i| i.status.open() && !i.paused))) {
             return false;
         }
         let woke = match &open {
@@ -390,7 +390,11 @@ impl crate::kernel::Kernel {
                     return false;
                 }
                 if let Some((ref oid, why)) = open_check {
-                    if !s.open_work.get(oid).is_some_and(|i| i.status.open() && !i.woken.contains(&why)) {
+                    // When backed by durable `DeliveryLink` claims, each individual link is fenced
+                    // by `DeliveryState::Pending` below, so overflow batches (>25 replies) remain
+                    // eligible after batch 1 already recorded `Why::Replied`.
+                    let check_woken = claim_links.is_none();
+                    if !s.open_work.get(oid).is_some_and(|i| i.status.open() && !i.paused && (!check_woken || !i.woken.contains(&why))) {
                         return false;
                     }
                 }

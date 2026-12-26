@@ -641,3 +641,97 @@ async fn r21_no_gen1_wait_fallback_and_immediate_terminal_hold_without_waiting_6
     let held = srv.k.read(|s| s.staged.get(&sid).and_then(|i| i.plan.as_ref()).and_then(|p| p.hold.clone()));
     assert!(held.is_some(), "terminal UnknownReason must hold immediately instead of waiting 60 minutes");
 }
+
+#[tokio::test]
+async fn execute_with_binding_allows_crash_recovery_resend_and_advances_attempt_generation() {
+    use crate::apps::{AppTool, CallOutput};
+    use crate::boundary::{Action, DispatchBinding, Issuer};
+    use crate::events::{Ev, IntentPayload};
+    use crate::staging::Change;
+    use crate::transport::fake::Fake;
+    use crate::transport::Kind;
+
+    let fake = Fake {
+        tools: vec![AppTool { name: "send_message".into(), description: "send mail".into(), input_schema: json!({ "type": "object" }), annotations: json!({}) }],
+        ..Fake::new(Kind::Brokered)
+    };
+    fake.answers.lock().unwrap().push_back(Ok(CallOutput { text: "sent".into(), structured: None, is_error: false }));
+    let (url, fake) = fake.install();
+
+    let cfg = format!(
+        r#"
+[[connectors]]
+name = "gmail"
+url = "{url}"
+auth = "none"
+idempotency = "header"
+audience = "public"
+label = "private+untrusted"
+
+[connectors.tools.send_message]
+risk = "irreversible"
+"#
+    );
+    let srv = crate::admin_app::tests::server_with(&cfg, |_| axum::Router::new()).await;
+    let task_cfg = json!({
+        "adapter": "mock", "model": "mock", "max_retries": 0, "max_tokens": 64,
+        "budget": { "max_usd": 5.0, "max_actions": 10, "max_model_calls": 10 },
+        "verifier": false, "instructions": "test", "harness": "test"
+    });
+    let task_ev: Ev = serde_json::from_value(json!({
+        "kind": "task_created", "task": "t_b1", "run": "r_b1", "person": "mo", "text": "send", "config": task_cfg
+    }))
+    .unwrap();
+    srv.k.emit("person:mo", task_ev).await.unwrap();
+
+    let primary = crate::connectors::AccountRef::primary("mo");
+    let prep = srv.k.prepare_connection_generation("gmail", &primary, "person:mo").await.unwrap();
+    let id = crate::connectors::generation::extract_provider_identity(&json!({"sub": "sub_b1"}), None);
+    srv.k.activate_connection_generation("gmail", &primary, &prep, &id, "cred_b1", Some("mo@example.com".into()), "person:mo").await.unwrap().unwrap();
+
+    let sid = stage_conditional_item(&srv.k, Utc::now() + Duration::hours(1)).await;
+    srv.k
+        .emit(
+            "kernel",
+            Ev::Staged(Change::EffectReserved {
+                id: sid.clone(),
+                reservation_id: "resv_b1".into(),
+                operation_id: "op_b1".into(),
+                generation: 1,
+                approval_revision: 1,
+                by: "person:mo".into(),
+                reserved_at: Utc::now(),
+                unconditional: true,
+            }),
+        )
+        .await
+        .unwrap();
+    let binding = DispatchBinding::new(sid.clone(), "resv_b1".into(), "op_b1".into(), 1).with_account("primary".into(), Some(prep.generation));
+    let action = Action {
+        run: "r_b1".into(),
+        call_id: "call_b1".into(),
+        step_id: "step_b1".into(),
+        tool: "gmail__send_message".into(),
+        input: json!({ "to": "jaz@example.com", "body": "hi" }),
+        issuer: Issuer::Model,
+    };
+    let idem_key = crate::boundary::idempotency_key(&action.run, &action.step_id, &action.tool);
+    // Simulate crash right after Attempt 1 committed Ev::Intent + DispatchAttempted (resv.consumed = true, no ToolResult).
+    let intent_ev = Ev::Intent(IntentPayload {
+        run: action.run.clone(),
+        call_id: action.call_id.clone(),
+        step_id: action.step_id.clone(),
+        key: idem_key.clone(),
+        tool: action.tool.clone(),
+        input: action.input.clone(),
+        issuer: "model".into(),
+    });
+    let g1 = srv.k.commit_bound_dispatch_attempt(&binding, Some(intent_ev), &idem_key, false).await.unwrap().unwrap();
+    assert_eq!(g1, 1);
+
+    // Recovery re-enters execute_with_binding: Step 5 MUST allow the resend, Step 6 reconciles, Step 8 commits gen 2.
+    let res = srv.k.execute_with_binding(action, Some(binding)).await.unwrap();
+    assert!(matches!(res, crate::boundary::Verdict::Done { is_error: false, .. }), "recovery resend through execute_with_binding must succeed, got: {res:?}");
+    assert_eq!(fake.sent.lock().unwrap().len(), 1, "provider must be invoked once on recovery resend");
+    assert_eq!(srv.k.read(|s| s.staged.get(&sid).and_then(|i| i.dispatch_attempt.as_ref()).map(|a| a.attempt_generation)), Some(2));
+}

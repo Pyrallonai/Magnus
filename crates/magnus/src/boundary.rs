@@ -379,9 +379,13 @@ impl Kernel {
 
         // 5. The person's answer, one of the four asks, or Auto Review.
         // A kernel DispatchBinding authorizes this single operation via its
-        // active reservation without inserting a general Ev::Approval.
+        // active reservation (or consumed-but-uncancelled reservation on a crash
+        // recovery resend) without inserting a general Ev::Approval.
+        let key = idempotency_key(&a.run, &a.step_id, &a.tool);
+        let existing = self.read(|s| s.runs.get(&a.run).and_then(|r| r.intents.get(&key).cloned()));
+        let is_resend = matches!(existing, Some(Intent { result: None, .. }));
         if let Some(b) = binding {
-            if let Err(why) = self.read(|s| crate::staging::verify_dispatch_fence(s, b)) {
+            if let Err(why) = self.read(|s| crate::staging::verify_dispatch_fence_for_attempt(s, b, is_resend)) {
                 return self.deny(a, "reservation", why, false, None).await;
             }
         } else if let Gate::Stop(v) = Box::pin(self.settle(a, &run, &f, shown.as_ref(), asked)).await? {
@@ -389,8 +393,6 @@ impl Kernel {
         }
 
         // 6. Idempotency.
-        let key = idempotency_key(&a.run, &a.step_id, &a.tool);
-        let existing = self.read(|s| s.runs.get(&a.run).and_then(|r| r.intents.get(&key).cloned()));
         let resend = match existing {
             Some(Intent { input, result: Some(prev), .. }) => {
                 if input != a.input {
