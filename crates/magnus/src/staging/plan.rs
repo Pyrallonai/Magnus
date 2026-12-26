@@ -4,7 +4,7 @@
 //!
 //! The person's Approve is their approval of exactly that message. At its
 //! time the server reads where it goes again and sends it only if that is
-//! still what was staged (`send::send_staged`, through the gate as a staged
+//! still what was staged (`send::send_staged_authorized`, through the gate as a staged
 //! Send is). What stops a plan is a reply: the one its open work waits on,
 //! or one on its own thread or from one of its recipients. Such a plan goes
 //! only after a poll of every read its reply could come in began past its

@@ -29,6 +29,8 @@ pub struct WaitRecord {
     pub due_at: Option<DateTime<Utc>>,
     pub expires_at: Option<DateTime<Utc>>,
     pub active: bool,
+    pub seq: i64,
+    pub changed_at: DateTime<Utc>,
 }
 
 /// Projected state of one durable delivery link.
@@ -119,7 +121,12 @@ pub struct Ledger {
 }
 
 impl Ledger {
+    #[cfg(test)]
     pub fn apply(&mut self, c: &Change, at: DateTime<Utc>) {
+        self.apply_with_seq(c, at, 0);
+    }
+
+    pub fn apply_with_seq(&mut self, c: &Change, at: DateTime<Utc>, seq: i64) {
         match c {
             Change::WaitChanged { owner, objective_id, objective_revision, wait_id, generation, source_app, due_at, expires_at, active, .. } => {
                 // Generation fencing: ignore stale wait updates.
@@ -140,6 +147,8 @@ impl Ledger {
                         due_at: *due_at,
                         expires_at: *expires_at,
                         active: *active,
+                        seq,
+                        changed_at: at,
                     },
                 );
                 if !*active {

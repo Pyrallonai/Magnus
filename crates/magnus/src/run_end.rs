@@ -45,14 +45,19 @@ impl Kernel {
     }
 
     pub(crate) async fn cancel_trees_commit(&self, runs: &[String], mut evs: Vec<(&str, Ev)>) -> Result<Vec<String>> {
-        let below: Vec<String> = self.read(|s| {
+        let (below, lease_releases): (Vec<String>, Vec<Ev>) = self.read(|s| {
             let mut below: Vec<String> = runs.iter().flat_map(|r| going_below(s, r)).filter(|c| !runs.contains(c)).collect();
             below.sort();
             below.dedup();
-            below
+            let releases: Vec<Ev> =
+                runs.iter().chain(below.iter()).flat_map(|r| crate::run::disposition::build_atomic_settlement_events(s, r, false).into_iter().map(|(_, ev)| ev)).collect();
+            (below, releases)
         });
         for c in &below {
             evs.push(("kernel", cancelled(c)));
+        }
+        for ev in lease_releases {
+            evs.push(("kernel", ev));
         }
         self.emit_all(evs).await?;
         Ok(runs.iter().cloned().chain(below).collect())

@@ -119,6 +119,9 @@ impl Kernel {
             // Background work is not the person's to continue: it ends.
             if self.run_kind(&r.id).is_background() {
                 evs.push(("kernel", Ev::Failed { run: r.id.clone(), reason: "background work stopped by a kill switch".into(), by: "kernel".into() }));
+                for (_, sev) in self.read(|s| crate::run::disposition::build_atomic_settlement_events(s, &r.id, false)) {
+                    evs.push(("kernel", sev));
+                }
                 continue;
             }
             told += 1;

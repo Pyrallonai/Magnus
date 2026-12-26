@@ -1,0 +1,61 @@
+# Manual acceptance run on Strix Beta (KVM microVMs, Playwright Chromium, and
+# Strix Beta's test Postgres). Never a gate on pushes (`fast.yml` is that);
+# triggered manually on `main` via workflow_dispatch (AGENTS.md, "How work lands").
+name: acceptance
+
+on:
+  workflow_dispatch:
+    inputs:
+      suites:
+        description: "Space-separated suite names from ci/acceptance.sh (leave empty for all default suites)"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: acceptance-strix-beta
+  cancel-in-progress: false
+
+jobs:
+  acceptance:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: [self-hosted, linux, strix-build]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Pinned Node and browser deps
+        run: |
+          node_bin=$(sh ci/ensure-node.sh)
+          echo "$node_bin" >> "$GITHUB_PATH"
+          PATH="$node_bin:$PATH"
+          browser_lock=$(sha256sum browser/package-lock.json | cut -d' ' -f1)
+          if [ ! -d browser/node_modules ] || [ "$(cat browser/node_modules/.lock-sha 2>/dev/null || true)" != "$browser_lock" ]; then
+            npm ci --prefix browser --ignore-scripts --no-audit --no-fund
+            printf '%s\n' "$browser_lock" > browser/node_modules/.lock-sha
+          fi
+
+      - name: Build sandbox guest image
+        run: |
+          img=$(MAGNUS_SANDBOX_STORE="$HOME/magnus-teams-ci/sandbox-images" MAGNUS_SANDBOX_KEEP=4 sandbox/image.sh)
+          echo "sandbox image: $(basename "$img")"
+          echo "MAGNUS_GUEST_KERNEL=$img/vmlinux" >> "$GITHUB_ENV"
+          echo "MAGNUS_GUEST_ROOTFS=$img/rootfs.ext4" >> "$GITHUB_ENV"
+
+      - name: Run acceptance suites on Strix Beta
+        env:
+          MAGNUS_TEST_PG: postgres://postgres:magnus_dev@127.0.0.1:54361/postgres
+          CARGO_INCREMENTAL: "0"
+          CARGO_PROFILE_DEV_DEBUG: line-tables-only
+          CARGO_PROFILE_TEST_DEBUG: line-tables-only
+          SUITES: ${{ inputs.suites }}
+        run: |
+          # Word-split SUITES cleanly; ci/acceptance.sh validates every name against its allowlist.
+          # shellcheck disable=SC2086
+          sh ci/acceptance.sh $SUITES

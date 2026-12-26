@@ -309,7 +309,7 @@ impl Kernel {
             return Ok((format!("Recorded as {id}."), false, Some(json!({ "id": id }))));
         }
         let s = |k: &str| a.input[k].as_str().map(one_line).filter(|t| !t.is_empty());
-        // What Magnus itself takes on is open work (`work_status`).
+        // What Magnus itself takes on is open work (`work`).
         let who = "person".to_string();
         let Some(what) = s("what") else { return no("what is needed: what will be done, in a few words".into()) };
         let Some(quote) = s("quote").filter(|q| q.chars().count() >= MIN_QUOTE) else {

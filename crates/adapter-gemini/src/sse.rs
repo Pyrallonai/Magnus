@@ -128,6 +128,6 @@ impl Turn {
             }
             sink.send(&Event::State { state: Value::Object(state) }).await?;
         }
-        crate::finish(sink, settings, model, self.usage, self.served, self.stop.as_deref().unwrap_or("end_turn")).await
+        crate::finish(sink, settings, model, self.usage, self.served, self.stop.as_deref().unwrap_or("unknown")).await
     }
 }

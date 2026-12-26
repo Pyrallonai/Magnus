@@ -63,7 +63,7 @@ impl ResolveOutcome {
 impl Kernel {
     /// Resolve a staged item (sent, discarded, edited, or reconciled after
     /// external Gmail/Outlook draft send/delete). Sent performs the staged
-    /// action through the gate (`send::send_staged`), once.
+    /// action through the gate (`send::send_staged_authorized`), once.
     pub async fn resolve_staged(self: &Arc<Self>, id: &str, outcome: Resolution, by: &str, scope: Option<GrantScope>) -> Result<Value> {
         self.resolve_staged_with_edit(id, outcome, by, scope, None).await
     }
@@ -93,7 +93,7 @@ impl Kernel {
         }
         // Resolve the planned branch before any native draft edit or
         // immediate-send fallback (§1.3): an already-approved plan must never
-        // mutate a draft or fall through into `send_staged`.
+        // mutate a draft or fall through into `send_staged_authorized`.
         if let Some(plan) = item.plan.clone() {
             return Box::pin(self.resolve_planned_item(item, plan, outcome, by, scope, edited_input)).await;
         }

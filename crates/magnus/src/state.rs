@@ -448,7 +448,7 @@ impl State {
                 }
             }
             Ev::FeedAdvanced(p) => self.observation.apply(p, e.at, e.seq),
-            Ev::Attention(c) => self.attention.apply(c, e.at),
+            Ev::Attention(c) => self.attention.apply_with_seq(c, e.at, e.seq),
         }
         crate::outcomes::observe(self, e);
     }

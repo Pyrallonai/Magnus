@@ -124,6 +124,9 @@ impl Kernel {
                 // and the next wake starts fresh (owner, 2026-11-07).
                 if k.run_kind(&r.id).is_background() {
                     evs.push(("kernel", Ev::Failed { run: r.id.clone(), reason: "background work stopped by the kill switch".into(), by: "kernel".into() }));
+                    for (_, sev) in k.read(|s| crate::run::disposition::build_atomic_settlement_events(s, &r.id, false)) {
+                        evs.push(("kernel", sev));
+                    }
                     continue;
                 }
                 let title = k.title_of(r).await;

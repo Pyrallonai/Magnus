@@ -243,7 +243,7 @@ pub(super) static DECLS: &[Decl] = &[
     .person_only(),
     // The person's commitment ledger (#236): what they said they would
     // do, recorded from their words or what a run read; theirs. What
-    // Magnus takes on is open work (`work_status`).
+    // Magnus takes on is open work (`work`).
     Decl::tool("record_commitment", MEMORY, Exec::Core(Op::RecordCommitment), ALWAYS, |_| {
         obj(
             json!({

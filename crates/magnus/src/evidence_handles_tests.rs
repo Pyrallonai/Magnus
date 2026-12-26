@@ -162,4 +162,15 @@ async fn r12_evidence_locate_and_read_handle_markdown_docx_and_erasure_invalidat
     let (_, is_err, miss) = srv.k.evidence_read_tool(&missing).await.unwrap();
     assert!(is_err);
     assert_eq!(miss.unwrap()["state"], "unavailable");
+
+    // 5. Restart server from Postgres log: `att:` handles must still locate & read cleanly.
+    let srv2 = srv.restarted("").await;
+    let (_, is_err, loc2) = srv2.k.evidence_locate_tool(&loc_act).await.unwrap();
+    assert!(!is_err);
+    assert_eq!(loc2.unwrap()["handles"].as_array().unwrap().len(), 2, "att: handles must be located after restart");
+    let (_, is_err, d2) = srv2.k.evidence_read_tool(&read_docx).await.unwrap();
+    assert!(!is_err);
+    assert!(d2.unwrap()["content"].as_str().unwrap().contains("Quarterly Board Draft Paragraph One."));
+    srv2.done().await;
+    srv.done().await;
 }

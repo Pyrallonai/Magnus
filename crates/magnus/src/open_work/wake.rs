@@ -174,24 +174,47 @@ impl Kernel {
     /// One message can match multiple waits, and multiple messages can match one wait.
     pub(crate) async fn open_work_replies(&self, person: &str, app: &str, news: &[(String, Value)], before: Option<DateTime<Utc>>) -> anyhow::Result<Vec<(String, String)>> {
         let Some(before) = before else { return Ok(vec![]) };
-        let waiting: Vec<Item> = self.read(|s| {
-            s.open_work
+        let (waiting, standalone): (Vec<Item>, Vec<crate::attention::WaitRecord>) = self.read(|s| {
+            let items = s
+                .open_work
                 .open_of(person)
                 .filter(|i| i.status == Status::Waiting && !i.paused && same_app(i.waiting_app.as_deref(), app) && !i.woken.contains(&Why::Replied) && i.changed <= before)
                 .cloned()
-                .collect()
+                .collect();
+            let waits = s
+                .attention
+                .active_waits_for_owner(person)
+                .into_iter()
+                .filter(|w| s.open_work.get(&w.objective_id).is_none() && same_app(w.source_app.as_deref(), app) && w.changed_at <= before && w.seq > 0)
+                .cloned()
+                .collect();
+            (items, waits)
         });
-        if waiting.is_empty() {
-            return Ok(vec![]);
-        }
-        let words = self.open_work_words(person, &waiting).await?;
         let mut out = vec![];
-        for (id, new) in news {
-            for i in &waiting {
-                let from = words.get(&i.id).map(|w| w.waiting_from.as_str()).unwrap_or_default();
-                let pair = (i.id.clone(), id.clone());
-                if is_reply(new, i.waiting_thread.as_deref(), from) && !out.contains(&pair) {
-                    out.push(pair);
+        if !waiting.is_empty() {
+            let words = self.open_work_words(person, &waiting).await?;
+            for (id, new) in news {
+                for i in &waiting {
+                    let from = words.get(&i.id).map(|w| w.waiting_from.as_str()).unwrap_or_default();
+                    let pair = (i.id.clone(), id.clone());
+                    if is_reply(new, i.waiting_thread.as_deref(), from) && !out.contains(&pair) {
+                        out.push(pair);
+                    }
+                }
+            }
+        }
+        if !standalone.is_empty() {
+            let seqs: Vec<i64> = standalone.iter().map(|w| w.seq).collect();
+            let content = self.recall.fields(person, &seqs, &["selector"]).await?;
+            for (id, new) in news {
+                for w in &standalone {
+                    let Some(sel) = content.get(&w.seq).and_then(|c| c.get("selector")) else { continue };
+                    let thread = sel.get("thread").and_then(Value::as_str);
+                    let from = sel.get("from").and_then(Value::as_str).unwrap_or_default();
+                    let pair = (w.objective_id.clone(), id.clone());
+                    if is_reply(new, thread, from) && !out.contains(&pair) {
+                        out.push(pair);
+                    }
                 }
             }
         }

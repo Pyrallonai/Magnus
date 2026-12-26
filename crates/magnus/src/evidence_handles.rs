@@ -223,6 +223,23 @@ fn decode_bytes_to_text(name: &str, media: &str, bytes: &[u8]) -> std::result::R
 }
 
 impl Kernel {
+    /// Load a task's attachments from in-memory state, falling back to
+    /// owner-scoped `public.content` (via `task.seq`) after a server restart.
+    pub(crate) async fn task_attachments_for(&self, person: &str, task_id: &str) -> Vec<Value> {
+        let (in_mem, seq) = self.read(|s| (s.attachments.get(task_id).cloned(), s.tasks.get(task_id).map(|t| t.seq)));
+        if let Some(atts) = in_mem.filter(|v| !v.is_empty()) {
+            return atts;
+        }
+        let Some(seq) = seq else { return Vec::new() };
+        self.recall
+            .fields(person, &[seq], &["attachments"])
+            .await
+            .ok()
+            .and_then(|mut map| map.remove(&seq))
+            .and_then(|v| v.get("attachments").and_then(Value::as_array).cloned())
+            .unwrap_or_default()
+    }
+
     /// `evidence_locate`: enumerate addressable evidence handles accessible to
     /// the current run (attachments, library files, project files, recorded tool
     /// results) with immutable revision tokens and availability state.
@@ -232,8 +249,8 @@ impl Kernel {
         let matches_query = |hay: &str| query.as_ref().is_none_or(|q| hay.to_ascii_lowercase().contains(q));
 
         let mut handles: Vec<Value> = Vec::new();
-        let (attachments, file_ids, project_files) = self.read(|s| {
-            let atts = s.attachments.get(&run.task).cloned().unwrap_or_default();
+        let attachments = self.task_attachments_for(&run.person, &run.task).await;
+        let (file_ids, project_files) = self.read(|s| {
             let fids = s.tasks.get(&run.task).map(|t| t.files.clone()).unwrap_or_default();
             let pfiles: Vec<(String, String, usize)> = s
                 .tasks
@@ -252,7 +269,7 @@ impl Kernel {
                         .collect()
                 })
                 .unwrap_or_default();
-            (atts, fids, pfiles)
+            (fids, pfiles)
         });
 
         for (idx, att) in attachments.iter().enumerate() {
@@ -354,7 +371,7 @@ impl Kernel {
             let Ok(idx) = idx_str.parse::<usize>() else {
                 return unavailable("malformed attachment index".into());
             };
-            let att = self.read(|s| s.attachments.get(&run.task).and_then(|v| v.get(idx)).cloned());
+            let att = self.task_attachments_for(&run.person, &run.task).await.into_iter().nth(idx);
             let Some(att) = att else {
                 return unavailable("attachment is unavailable or erased".into());
             };

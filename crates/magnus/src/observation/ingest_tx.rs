@@ -62,7 +62,12 @@ fn append_match_and_delivery_events(
 ) {
     let mut replies: Vec<(String, String)> = precomputed_replies
         .iter()
-        .filter(|(work, _)| state.open_work.get(work).is_some_and(|i| i.status.open() && !i.woken.contains(&crate::open_work::Why::Replied)))
+        .filter(|(work, _)| {
+            state.open_work.get(work).map_or_else(
+                || !state.attention.active_waits_for_objective(work).is_empty(),
+                |i| i.status.open() && !i.paused && !i.woken.contains(&crate::open_work::Why::Replied),
+            )
+        })
         .cloned()
         .collect();
 

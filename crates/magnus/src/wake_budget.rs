@@ -35,7 +35,12 @@ pub enum WakeClass {
 pub fn classify_reason(reason: &str) -> WakeClass {
     if reason.contains(" new in ") {
         WakeClass::Ambient
-    } else if reason.starts_with("open ") || reason.starts_with("task ") || reason.starts_with("approval ") || reason.starts_with("schedule ") || reason.starts_with("commitment ")
+    } else if reason.starts_with("open ")
+        || reason.starts_with("attention ")
+        || reason.starts_with("task ")
+        || reason.starts_with("approval ")
+        || reason.starts_with("schedule ")
+        || reason.starts_with("commitment ")
     {
         WakeClass::Owed
     } else {

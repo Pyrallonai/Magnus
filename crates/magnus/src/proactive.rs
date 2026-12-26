@@ -416,6 +416,55 @@ impl crate::kernel::Kernel {
         }
     }
 
+    /// Wake a review once for a due standalone `attention` wait (registered
+    /// without a `work_id`), atomically deactivating that wait generation under
+    /// `go_checked` so it fires at most once.
+    pub(crate) async fn start_standalone_wait_wake(self: &Arc<Self>, w: &crate::attention::WaitRecord) -> bool {
+        let person = w.owner.as_str();
+        if self.read(|s| s.reviewing(person) || !s.attention.wait(&w.wait_id).is_some_and(|cur| cur.active && cur.generation == w.generation)) {
+            return false;
+        }
+        let reason = format!("attention wait {}", w.wait_id);
+        let context = self.review_context(person, None).await;
+        let text = format!("Observed update ({reason}).\n\n{context}");
+        let mut ready = match self.admit(Start::new(person, text, Origin::Background)).await {
+            Ok(ready) => ready,
+            Err(e) => {
+                tracing::warn!("standalone wait wake for {person}: {e:#}");
+                return false;
+            }
+        };
+        let (task, run) = (ready.task.clone(), ready.run.clone());
+        let person_check = person.to_string();
+        let wait_id = w.wait_id.clone();
+        let expected_gen = w.generation;
+        ready.after("kernel", Ev::ReviewWoken { run, task, person: person.into(), reason });
+        ready.after(
+            "kernel",
+            Ev::Attention(crate::attention::Change::WaitChanged {
+                v: 1,
+                owner: w.owner.clone(),
+                objective_id: w.objective_id.clone(),
+                objective_revision: w.objective_revision.saturating_add(1),
+                wait_id: w.wait_id.clone(),
+                generation: w.generation.saturating_add(1),
+                source_app: w.source_app.clone(),
+                selector: None,
+                due_at: w.due_at,
+                expires_at: w.expires_at,
+                active: false,
+            }),
+        );
+        match self.go_checked(ready, move |s| !s.reviewing(&person_check) && s.attention.wait(&wait_id).is_some_and(|cur| cur.active && cur.generation == expected_gen)).await {
+            Ok(Some(_)) => true,
+            Ok(None) => false,
+            Err(e) => {
+                tracing::warn!("standalone wait wake for {person}: {e:#}");
+                false
+            }
+        }
+    }
+
     /// The review's context: the ended task that woke it, if any, then
     /// unfinished work, schedules, approvals, open commitments, and
     /// attributable prior notification receipts as factual data.

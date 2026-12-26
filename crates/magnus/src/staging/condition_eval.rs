@@ -291,7 +291,7 @@ impl Kernel {
 
     /// Evaluate and execute one due approved conditional send (`unless_reply == true`)
     /// through [`evaluate`], persisting `Replied`, `Held`, or a checked one-use
-    /// `EffectReservation` + fenced `send_staged_with_binding`.
+    /// `EffectReservation` + fenced `send_staged_authorized`.
     pub(crate) async fn execute_conditional_plan(self: &Arc<Self>, item: &StagedItem, by: &str, now: DateTime<Utc>) {
         let Some(plan) = item.plan.as_ref() else { return };
         let apps = self.reply_apps(&item.person, &item.app, plan.work.as_deref());

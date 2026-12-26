@@ -595,6 +595,9 @@ impl Kernel {
                 evs.push((&actor, resolve(None)));
                 evs.push(("kernel", Ev::Workflow(crate::workflow::Change::RunFailed { run: run.clone(), error: reason.clone() })));
                 evs.push((&actor, Ev::Failed { run: run.clone(), reason, by: actor.clone() }));
+                for (_, sev) in self.read(|s| crate::run::disposition::build_atomic_settlement_events(s, &run, false)) {
+                    evs.push(("kernel", sev));
+                }
                 ended = true;
             }
             (kind, d) => return Ok(Answer::Invalid(format!("{d:?} is not a decision for a {kind} item"))),

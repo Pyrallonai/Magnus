@@ -514,7 +514,7 @@ impl Turn {
             return sink.error(ErrorClass::Malformed, "the response did not name its model").await;
         };
         sink.send(&Event::ServedModel { id: served }).await?;
-        sink.send(&Event::Done { stop: self.stop.unwrap_or_else(|| "end_turn".into()) }).await
+        sink.send(&Event::Done { stop: self.stop.unwrap_or_else(|| "unknown".into()) }).await
     }
 }
 

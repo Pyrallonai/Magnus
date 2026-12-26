@@ -3,7 +3,7 @@
 //! (Revision 2 §2.1–§2.4).
 
 use super::dispatch::DueKind;
-use super::state::{DeliveryItem, DeliveryState};
+use super::state::{DeliveryItem, DeliveryState, WaitRecord};
 use super::{Change, LeaseState};
 use crate::events::Ev;
 use crate::kernel::{new_id, Kernel};
@@ -238,9 +238,16 @@ impl Kernel {
         let gather = self.cfg.proactive.arrival_gather_minutes.unwrap_or(crate::wake_budget::ARRIVAL_GATHER_MINUTES);
         let idx = self.due_index_snapshot();
         let due = idx.due_at(now);
-        let (reply_groups, wait_due, ambient_groups): (Vec<ReplyGroup>, Vec<(String, String)>, Vec<AmbientGroup>) = self.read(|s| {
+        struct DrainPlan {
+            replies: Vec<ReplyGroup>,
+            waits_due: Vec<(String, String)>,
+            standalone_due: Vec<WaitRecord>,
+            ambient: Vec<AmbientGroup>,
+        }
+        let plan = self.read(|s| {
             let mut reply_map: BTreeMap<(String, String), Vec<DeliveryItem>> = BTreeMap::new();
             let mut waits_due: Vec<(String, String)> = Vec::new();
+            let mut standalone_due: Vec<WaitRecord> = Vec::new();
             let mut ambient_owners: BTreeSet<String> = BTreeSet::new();
             for entry in due {
                 match entry.kind {
@@ -256,9 +263,12 @@ impl Kernel {
                     }
                     DueKind::WaitDue => {
                         if let Some(w) = s.attention.wait(&entry.target).filter(|w| w.active && w.generation == entry.generation) {
-                            let not_woken = s.open_work.get(&w.objective_id).is_some_and(|i| i.status.open() && !i.paused && !i.woken.contains(&crate::open_work::Why::Due));
-                            if not_woken && !s.reviewing(&w.owner) {
-                                waits_due.push((w.owner.clone(), w.objective_id.clone()));
+                            if let Some(i) = s.open_work.get(&w.objective_id) {
+                                if i.status.open() && !i.paused && !i.woken.contains(&crate::open_work::Why::Due) && !s.reviewing(&w.owner) {
+                                    waits_due.push((w.owner.clone(), w.objective_id.clone()));
+                                }
+                            } else if !s.reviewing(&w.owner) {
+                                standalone_due.push(w.clone());
                             }
                         }
                     }
@@ -289,25 +299,34 @@ impl Kernel {
                     ambient.push((owner, items));
                 }
             }
-            (replies, waits_due, ambient)
+            DrainPlan { replies, waits_due, standalone_due, ambient }
         });
 
-        for (owner, work_id, items) in reply_groups {
+        for (owner, work_id, items) in plan.replies {
             let total = items.len();
             let claimed_items: Vec<DeliveryItem> = items.into_iter().take(MAX_VISIBLE_REFS_PER_CLAIM).collect();
             let remaining = total.saturating_sub(claimed_items.len());
             let refs = format_delivery_refs(&claimed_items, remaining);
             let claim = build_claim(&owner, &claimed_items, now);
-            let why = crate::open_work::Why::Replied;
-            let _ = self.start_review_with_delivery(&owner, crate::open_work::reason(&work_id, why), None, Some((work_id, why)), Some(refs), Some(claim)).await;
+            let has_work = self.read(|s| s.open_work.get(&work_id).is_some());
+            if has_work {
+                let why = crate::open_work::Why::Replied;
+                let _ = self.start_review_with_delivery(&owner, crate::open_work::reason(&work_id, why), None, Some((work_id, why)), Some(refs), Some(claim)).await;
+            } else {
+                let _ = self.start_review_with_delivery(&owner, format!("attention reply {work_id}"), None, None, Some(refs), Some(claim)).await;
+            }
         }
 
-        for (owner, work_id) in wait_due {
+        for (owner, work_id) in plan.waits_due {
             let why = crate::open_work::Why::Due;
             let _ = self.start_review_with_delivery(&owner, crate::open_work::reason(&work_id, why), None, Some((work_id, why)), None, None).await;
         }
 
-        for (owner, items) in ambient_groups {
+        for w in plan.standalone_due {
+            let _ = self.start_standalone_wait_wake(&w).await;
+        }
+
+        for (owner, items) in plan.ambient {
             let total = items.len();
             let claimed_items: Vec<DeliveryItem> = items.into_iter().take(MAX_VISIBLE_REFS_PER_CLAIM).collect();
             let remaining = total.saturating_sub(claimed_items.len());

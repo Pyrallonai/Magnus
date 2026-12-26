@@ -488,3 +488,68 @@ async fn overflow_reply_links_beyond_25_continue_draining_on_next_batch() {
     let pending_after_2 = s.k.read(|st| st.attention.pending_for_owner("mo").len());
     assert_eq!(pending_after_2, 0, "overflow reply links 26..30 must drain cleanly on batch 2");
 }
+
+#[tokio::test]
+async fn standalone_attention_waits_wake_on_timer_and_reply_and_external_cancel_releases_lease() {
+    let s = crate::admin_app::tests::server_with("[proactive]\non = true\narrival_gather_minutes = 0\n", |_| axum::Router::new()).await;
+    let cfg = json!({
+        "adapter": "mock", "model": "mock", "max_retries": 0, "max_tokens": 64,
+        "budget": { "max_usd": 5.0, "max_actions": 10, "max_model_calls": 10 },
+        "verifier": false, "instructions": "test", "harness": "test"
+    });
+    let task_ev: Ev = serde_json::from_value(json!({
+        "kind": "task_created", "task": "t_sa", "run": "r_sa", "person": "mo", "text": "standalone wait test", "config": cfg
+    }))
+    .unwrap();
+    s.k.emit("person:mo", task_ev).await.unwrap();
+
+    // 1. Standalone timer wait (no work_id) wakes once when due and deactivates itself.
+    let due_str = (Utc::now() - Duration::minutes(1)).to_rfc3339();
+    let timer_act = crate::boundary::Action {
+        run: "r_sa".into(),
+        call_id: "c_sa1".into(),
+        step_id: "s_sa1".into(),
+        tool: "attention".into(),
+        input: json!({ "action": "register", "by": due_str }),
+        issuer: crate::boundary::Issuer::Model,
+    };
+    let (_, is_err, tdata) = s.k.attention_tool(&timer_act, "k_sa_timer").await.unwrap();
+    assert!(!is_err);
+    let timer_wait_id = tdata.unwrap()["wait_id"].as_str().unwrap().to_string();
+    assert!(s.k.read(|st| st.open_work.get(&timer_wait_id).is_none()), "standalone wait has no open_work item");
+
+    s.k.drain_pending_deliveries(Utc::now()).await;
+    assert!(!s.k.read(|st| st.attention.wait(&timer_wait_id).unwrap().active), "standalone timer wait must deactivate after firing once");
+    let wake_run = s.k.read(|st| st.runs.values().find(|r| r.id != "r_sa" && r.person == "mo").map(|r| r.id.clone())).expect("standalone timer wait must start a review run");
+    s.k.emit("kernel", Ev::Completed { run: wake_run, summary: "done".into(), view: None, spoken: None }).await.unwrap();
+
+    // 2. Standalone reply wait (no work_id) matches inbound mail via recalled selector and drains a reply wake.
+    let reply_act = crate::boundary::Action {
+        run: "r_sa".into(),
+        call_id: "c_sa2".into(),
+        step_id: "s_sa2".into(),
+        tool: "attention".into(),
+        input: json!({ "action": "register", "source": { "app": "gmail", "from": "vip@partner.example" } }),
+        issuer: crate::boundary::Issuer::Model,
+    };
+    let (_, is_err, rdata) = s.k.attention_tool(&reply_act, "k_sa_reply").await.unwrap();
+    assert!(!is_err);
+    let reply_wait_id = rdata.unwrap()["wait_id"].as_str().unwrap().to_string();
+
+    let after_reg = Utc::now() + Duration::seconds(1);
+    let news = vec![("msg_vip_1".into(), json!({ "from": "vip@partner.example", "subject": "Urgent" }))];
+    let matched = s.k.open_work_replies("mo", "gmail", &news, Some(after_reg)).await.unwrap();
+    assert_eq!(matched, vec![(reply_wait_id.clone(), "msg_vip_1".into())], "standalone reply wait must match inbound mail");
+    s.k.commit_watch_matches_atomic("mo", "gmail", "list_messages", vec!["msg_vip_1".into()], &news, &matched, false, after_reg).await.unwrap();
+    s.k.drain_pending_deliveries(after_reg).await;
+    let claimed_run = s.k.read(|st| st.attention.pending_for_owner("mo").len());
+    assert_eq!(claimed_run, 0, "standalone reply link must be claimed by a review wake");
+
+    // 3. External run cancellation (`cancel_tree`) immediately releases the claimed DeliveryLease back to Pending (not waiting 900s TTL).
+    let active_review =
+        s.k.read(|st| st.runs.values().find(|r| r.person == "mo" && r.status == crate::state::Status::Running && r.id != "r_sa").map(|r| r.id.clone()))
+            .expect("claimed review run is running");
+    s.k.cancel_tree(&active_review, vec![("person:mo", Ev::Cancelled { run: active_review.clone(), source: Some("button".into()), turn: None })]).await.unwrap();
+    let pending_after_cancel = s.k.read(|st| st.attention.pending_for_owner("mo").len());
+    assert_eq!(pending_after_cancel, 1, "external cancellation must immediately release active DeliveryLease back to Pending");
+}
