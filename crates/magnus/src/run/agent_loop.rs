@@ -179,7 +179,7 @@ impl Kernel {
             return Box::pin(self.drive_workflow(run)).await;
         }
         loop {
-            match self.step(run).await? {
+            match Box::pin(self.step(run)).await? {
                 Flow::Continue => continue,
                 Flow::Stop => return Ok(()),
             }
@@ -465,7 +465,7 @@ impl Kernel {
                     let unproductive = crate::run::disposition::consecutive_unproductive_responses(&updated);
                     let max_unproductive = self.cfg.outcomes.max_consecutive_unproductive_responses;
                     let disp = crate::run::disposition::classify_model_reply(kind, &stop_raw, has_call, answer, unproductive, max_unproductive);
-                    return self.commit_disposition(&updated, disp, None).await;
+                    return Box::pin(self.commit_disposition(&updated, disp, None)).await;
                 }
                 Err(e) => {
                     self.router.record_failure(&active_adapter, &active_model, e.class);

@@ -213,13 +213,14 @@ async fn an_app_no_one_signs_in_to_has_its_watched_reads_read() {
     items(&fake, 2);
     let w = c.watch[0].clone();
     s.k.poll_read("mo", "board", &w, chrono::Utc::now()).await.unwrap();
-    assert!(polled(&s, "board", "list_items"), "the poll's answer was not noted");
+    assert!(s.k.read(|st| st.watch.window("mo", "board", "list_items").is_some()), "the poll's answer was not noted");
 
     let s2 = server_with(&cfg, |_| Router::new()).await;
     run(&s2, "person:mo", "r1").await;
     let a = Action { run: "r1".into(), call_id: "c1".into(), step_id: "c1".into(), tool: "board__list_items".into(), input: json!({}), issuer: Issuer::Model };
     assert!(matches!(s2.k.execute(a).await.unwrap(), Verdict::Done { is_error: false, .. }));
-    assert!(!polled(&s2, "board", "list_items"), "an interactive call must not mutate watch state");
+    assert!(!polled(&s2, "board", "list_items"), "an interactive call must not mutate watch poll clock");
+    assert!(s2.k.read(|st| st.watch.window("mo", "board", "list_items").is_none()), "an interactive call must not mutate watch seen window");
     s.done().await;
     s2.done().await;
 }

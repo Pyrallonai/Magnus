@@ -305,7 +305,7 @@ impl Kernel {
             return self.deny(a, "identify", &format!("{} is not a tool this server can use (it is unknown or the owner has not classified it)", a.tool), false, None).await;
         };
         if binding.is_none() {
-            if let Some(v) = self.check_operation_limit(&run, a, &f).await? {
+            if let Some(v) = Box::pin(self.check_operation_limit(&run, a, &f)).await? {
                 return Ok(v);
             }
         }
@@ -460,7 +460,7 @@ impl Kernel {
             })
         });
         if let Some(b) = binding {
-            if let Err(why) = self.commit_bound_dispatch_attempt(b, intent, &key, resend).await? {
+            if let Err(why) = Box::pin(self.commit_bound_dispatch_attempt(b, intent, &key, resend)).await? {
                 return self.deny(a, "reservation", why, false, None).await;
             }
         } else if let Some(ev) = intent {

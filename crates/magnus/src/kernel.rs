@@ -444,7 +444,7 @@ impl Kernel {
         let run = run.to_string();
         tokio::spawn(async move {
             let r = match k.set_inputs(&run).await {
-                Ok(()) => k.clone().drive(&run).await,
+                Ok(()) => Box::pin(k.clone().drive(&run)).await,
                 Err(e) => Err(e),
             };
             k.drivers.lock().unwrap_or_else(|e| e.into_inner()).remove(&run);
