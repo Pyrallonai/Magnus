@@ -380,13 +380,27 @@ impl Kernel {
             // 147): whatever the answer, the run goes on without one.
             ("contract_change", _) => {
                 evs.push((&actor, resolve(None)));
-                evs.extend(reply(&run, &call_id, crate::run::CONTRACT_RETIRED, true, Label::PRINCIPAL));
+                evs.extend(reply(&run, &call_id, "Historical contract change closed.", true, Label::PRINCIPAL));
                 evs.extend(self.resume_on(&run, &item));
             }
             ("question", "answer") => {
                 evs.push((&actor, resolve(None)));
-                evs.extend(reply(&run, &call_id, format!("The person answered: {}", text.clone().unwrap_or_default()), false, Label::PRINCIPAL));
-                evs.extend(self.resume_on(&run, &item));
+                let answer_text = format!("The person answered: {}", text.clone().unwrap_or_default());
+                let non_blocking = item.details["non_blocking"].as_bool().unwrap_or(false);
+                if non_blocking {
+                    if !run.is_empty() {
+                        let step = self.read(|s| s.runs.get(&run).map_or(0, |r| r.replies.len() as u32));
+                        evs.push(("kernel", Ev::Notice { run: run.clone(), step, text: format!("Answer to question {}: {answer_text}", item.id) }));
+                    }
+                } else {
+                    evs.extend(reply(&run, &call_id, answer_text, false, Label::PRINCIPAL));
+                    evs.extend(self.resume_on(&run, &item));
+                }
+                if let Some(work_id) = item.details["work_id"].as_str().filter(|s| !s.is_empty()) {
+                    if let Some((_, clear_ev)) = self.read(|s| Kernel::clear_work_blocker_event(s, &item.person, work_id, &item.id)) {
+                        evs.push(("kernel", clear_ev));
+                    }
+                }
             }
             ("policy_proposal", "accept") => {
                 let layer = item.details["layer"].as_str().unwrap_or_default().to_string();

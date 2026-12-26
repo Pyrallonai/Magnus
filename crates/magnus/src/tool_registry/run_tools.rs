@@ -148,7 +148,17 @@ pub(super) static DECLS: &[Decl] = &[
     }),
     Decl::record("task_complete", ALWAYS, task_complete).doing("Finishing up"),
     Decl::record("task_fail", ALWAYS, |_| obj(json!({ "reason": { "type": "string" } }), &["reason"])),
-    Decl::record("ask_principal", ALWAYS, |_| obj(json!({ "question": { "type": "string" }, "options": { "type": "array", "items": { "type": "string" } } }), &["question"])),
+    Decl::record("ask_principal", ALWAYS, |_| {
+        obj(
+            json!({
+                "question": { "type": "string" },
+                "options": { "type": "array", "items": { "type": "string" } },
+                "operation_id": { "type": "string" },
+                "work_id": { "type": "string" }
+            }),
+            &["question"],
+        )
+    }),
     Decl::record("propose_policy", ALWAYS, |_| obj(json!({ "layer": { "type": "string" }, "cedar": { "type": "string" }, "rationale": { "type": "string" } }), &["layer", "cedar", "rationale"])),
     Decl::record("end_schedule", ALWAYS, |_| obj(json!({ "reason": { "type": "string" } }), &["reason"])),
     Decl::record("wait_until", ALWAYS, |_| obj(json!({ "at": { "type": "string" }, "reason": { "type": "string" } }), &["at", "reason"])),
@@ -243,25 +253,39 @@ pub(super) static DECLS: &[Decl] = &[
             &["what", "quote"],
         )
     }),
-    // Open work (open_work.rs): where the run's work stands when it ends.
-    Decl::tool("work_status", MEMORY, Exec::Core(Op::WorkStatus), ALWAYS, |_| {
+    // Continuing work (open_work/command.rs): read, create, amend, link evidence, resolve.
+    Decl::tool("work", MEMORY, Exec::Core(Op::Work), ALWAYS, |_| {
         obj(
             json!({
-                "status": { "type": "string", "enum": ["done", "waiting", "needs_you", "handed_back"] },
-                "id": { "type": "string", "description": "an open item's id, to move it on; leave out for new work" },
-                "what": { "type": "string", "description": "what the work is for, in a few words" },
-                "waiting_on": {
+                "action": { "type": "string", "enum": ["read", "create", "amend", "link_evidence", "resolve"] },
+                "id": { "type": "string" },
+                "expected_revision": { "type": "integer" },
+                "what": { "type": "string" },
+                "goal_ref": { "type": "string" },
+                "note": { "type": "string" },
+                "evidence_refs": { "type": "array", "items": { "type": "string" } }
+            }),
+            &["action"],
+        )
+    }),
+    // Registered dependencies (open_work/command.rs + attention): event, instant, or alternatives.
+    Decl::tool("attention", MEMORY, Exec::Core(Op::Attention), ALWAYS, |_| {
+        obj(
+            json!({
+                "action": { "type": "string", "enum": ["read", "register", "amend", "cancel"] },
+                "work_id": { "type": "string" },
+                "wait_id": { "type": "string" },
+                "source": {
                     "type": "object",
                     "properties": {
-                        "app": { "type": "string", "description": "the app the reply comes in, as its tools start (gmail, outlook)" },
-                        "thread": { "type": "string", "description": "the thread or conversation id the reply comes on" },
-                        "from": { "type": "string", "description": "the sender's address" }
+                        "app": { "type": "string" },
+                        "thread": { "type": "string" },
+                        "from": { "type": "string" }
                     }
                 },
-                "by": { "type": "string", "description": "when to come back to it if nothing arrives: a date YYYY-MM-DD, a time in RFC 3339, or today or tomorrow at a time" },
-                "then": { "type": "string", "description": "what you will do when that time comes with no reply" }
+                "by": { "type": "string" }
             }),
-            &["status"],
+            &["action"],
         )
     }),
     // Approved plans (staging/plan.rs): a send staged to go later, once

@@ -214,11 +214,15 @@ impl Kernel {
         let rid = run.id.clone();
         let op_key = OperationKey::new(&run.person, &run.task, call_id.unwrap_or(&run.id));
         match disp {
-            Disposition::Progress { .. } => Ok(Flow::Continue),
+            Disposition::Progress { retain_prefix } => {
+                if retain_prefix {
+                    tracing::debug!(run = %rid, op = %op_key.canonical(), "retaining truncated reply prefix for continuation");
+                }
+                Ok(Flow::Continue)
+            }
 
             Disposition::TurnEnded { answer } => {
                 let latest = self.read(|s| s.runs.get(&rid).cloned()).unwrap_or_else(|| run.clone());
-                let answer = crate::open_work::chat_answer(&latest, answer);
                 let unfinished = self.unfinished_chat_actions(&latest);
                 let server_turn = self.run_kind(&rid).server_turn();
                 let notice = if !unfinished.is_empty() && !server_turn {

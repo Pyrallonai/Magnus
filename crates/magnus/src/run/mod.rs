@@ -49,8 +49,6 @@ const RESULT_TAIL_BYTES: usize = 4_000;
 const MAX_IMAGES_IN_CONTEXT: usize = 2;
 /// How many older screenshots accumulate before the prune line advances.
 const IMAGE_PRUNE_BATCH_COUNT: usize = 4;
-/// What a call of the retired task_contract tells the agent.
-pub(crate) const CONTRACT_RETIRED: &str = "Task contracts are retired: nothing needs recording before acting. task_complete records the finished work.";
 
 /// Chat turns share the same static identity and authority boundary.
 pub const CHAT_INSTRUCTIONS: &str = crate::context::render::STATIC_SYSTEM_PREFIX;

@@ -45,6 +45,7 @@ event shared::Change::RoutineSkipped # retired
 event shared::Change::RoutineStopped # retired
 event shared::Change::TeamAdmin # retired
 event shared::Change::TeamAdminsSeeded # retired
+event open_work::Change::Set # retired
 event staging::Change::Unplanned # retired
 
 # Existing library helpers called by external integration suites (tests/)

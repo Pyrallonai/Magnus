@@ -218,7 +218,7 @@ impl Kernel {
             (None, Some(t)) => format!(" It came from task {t}."),
             _ => String::new(),
         };
-        format!("The open work that woke this {into}:\n{}{happened}. Its id for work_status is {id}.{stopped}{from}\n\n", super::tool::line(&i, words.get(&i.id)))
+        format!("The continuing work item that woke this {into} (id {id}):\n{}{happened}.{stopped}{from}\n\n", super::tool::line(&i, words.get(&i.id)))
     }
 }
 

@@ -242,34 +242,45 @@ async fn open_work_emits_wait_changed_into_due_index_and_memory_watermark_surviv
     .unwrap();
     s.k.emit("person:mo", task_ev).await.unwrap();
     let due_str = (Utc::now() + Duration::minutes(10)).to_rfc3339();
-    let action = crate::boundary::Action {
+    let create_action = crate::boundary::Action {
         run: run_id.clone(),
         call_id: "c_ws1".into(),
         step_id: "s_ws1".into(),
-        tool: "work_status".into(),
-        input: json!({
-            "status": "waiting",
-            "what": "await vendor quote",
-            "then": "follow up",
-            "by": due_str,
-            "waiting_on": { "app": "gmail", "thread": "thr_w1" }
-        }),
+        tool: "work".into(),
+        input: json!({ "action": "create", "what": "await vendor quote" }),
         issuer: crate::boundary::Issuer::Model,
     };
-    let (_, is_err, data) = s.k.work_status_tool(&action, "k_ws1").await.unwrap();
+    let (_, is_err, data) = s.k.work_tool(&create_action, "k_ws1").await.unwrap();
     assert!(!is_err);
     let work_id = data.unwrap()["id"].as_str().unwrap().to_string();
 
+    let wait_action = crate::boundary::Action {
+        run: run_id.clone(),
+        call_id: "c_att1".into(),
+        step_id: "s_att1".into(),
+        tool: "attention".into(),
+        input: json!({
+            "action": "register",
+            "work_id": work_id,
+            "by": due_str,
+            "source": { "app": "gmail", "thread": "thr_w1" }
+        }),
+        issuer: crate::boundary::Issuer::Model,
+    };
+    let (_, is_err, wdata) = s.k.attention_tool(&wait_action, "k_att1").await.unwrap();
+    assert!(!is_err);
+    let wait_id = wdata.unwrap()["wait_id"].as_str().unwrap().to_string();
+
     // WaitChanged must be projected into s.attention AND indexed as DueKind::WaitDue.
-    let wait = s.k.read(|st| st.attention.wait(&work_id).cloned()).expect("WaitChanged must be emitted by work_status_tool");
+    let wait = s.k.read(|st| st.attention.wait(&wait_id).cloned()).expect("WaitChanged must be emitted by attention_tool");
     assert!(wait.active && wait.generation == 1);
     let idx = s.k.due_index_snapshot();
-    assert!(idx.due_at(Utc::now() + Duration::hours(1)).iter().any(|e| e.kind == DueKind::WaitDue && e.target == work_id));
+    assert!(idx.due_at(Utc::now() + Duration::hours(1)).iter().any(|e| e.kind == DueKind::WaitDue && e.target == wait_id));
     assert!(idx.due_at(Utc::now() + Duration::hours(24)).iter().any(|e| e.kind == DueKind::Initiative && e.owner == "mo"));
 
     // Dropping open work cancels the active wait and advances its generation.
     assert!(s.k.drop_open_work("mo", &work_id).await.unwrap());
-    let wait2 = s.k.read(|st| st.attention.wait(&work_id).cloned()).unwrap();
+    let wait2 = s.k.read(|st| st.attention.wait(&wait_id).cloned()).unwrap();
     assert!(!wait2.active && wait2.generation == 2);
 
     // Durable Ev::MemoryWatermark projects monotonically into State and erases on forget.

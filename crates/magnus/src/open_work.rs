@@ -1,20 +1,17 @@
-//! Open work (decisions/2026-11-29-open-work-and-approved-plans.md): work
-//! Magnus took on that is not finished when its run ends, kept by the
-//! kernel until it is done, handed back or dropped.
+//! Open work (decisions/2026-11-29-open-work-and-approved-plans.md, evolved
+//! under Autonomous execution and recovery §3): work Magnus owns across runs,
+//! turns, and waits.
 //!
-//! A run says where its work stands with `work_status` (`tool.rs`): done,
-//! waiting (on a reply in a watched app, by a time, and what Magnus does
-//! then), needs the person, or handed back. A run that changed something,
-//! or that runs where an item is open, is asked once to say so before it
-//! ends (`Kernel::open_work_nudge`). A waited-for reply, or the time, wakes
-//! a review that names the item (`wake.rs`), or, for work that came from a
-//! conversation, a turn in it (`turn.rs`). The person sees the open
-//! items in the app and can drop one.
+//! All mutations — authenticated HTTP routes (`GET/PATCH/DELETE /v1/open-work`),
+//! desktop controls, and the model's `work` and `attention` capabilities —
+//! converge on `open_work/command.rs`.
 //!
-//! The ledger keeps no words: what an item is for, what Magnus does then
-//! and the sender it waits on are content of its `set` events, recalled
-//! through the person's wall like a commitment's.
+//! Historical `Change::Set` (including legacy `Status::HandedBack`) remains
+//! decodable for replay; new writes use `Change::CommandApplied` and never
+//! expose `Status::HandedBack` or arbitrary model status overrides.
 
+mod attention_tool;
+mod command;
 mod tool;
 mod turn;
 mod wake;
@@ -22,47 +19,45 @@ mod wake;
 use crate::tools::Label;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::BTreeMap;
 
-pub(crate) use tool::chat_answer;
-pub use tool::router;
+pub use command::router;
 pub(crate) use turn::{turn_reply_shows, turn_thread};
 pub(crate) use wake::{due_to_wake, is_reply, news, of_reason, reason, same_app};
 
-/// Where a piece of work stands.
+fn schema_v1() -> u32 {
+    1
+}
+
+/// Where a piece of continuing work stands.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
-    /// Magnus waits on the world: a reply, or a time.
+    /// Active continuing work with at least one runnable branch.
+    Active,
+    /// All remaining branches depend on registered events or timers.
     Waiting,
-    /// Magnus waits on the person: a decision or something only they have.
+    /// Derived only when a concrete outstanding personal decision blocks all remaining branches.
     NeedsYou,
+    /// Resolved, cancelled, or taken over by the owner.
     Done,
-    /// The person takes it from here.
+    /// Historical replay only (retired from writable model states).
     HandedBack,
 }
 
 impl Status {
     pub fn open(self) -> bool {
-        matches!(self, Status::Waiting | Status::NeedsYou)
+        matches!(self, Status::Active | Status::Waiting | Status::NeedsYou)
     }
 
     pub fn word(self) -> &'static str {
         match self {
+            Status::Active => "active",
             Status::Waiting => "waiting",
             Status::NeedsYou => "needs you",
             Status::Done => "done",
             Status::HandedBack => "handed back",
-        }
-    }
-
-    pub fn parse(s: &str) -> Option<Status> {
-        match s {
-            "waiting" => Some(Status::Waiting),
-            "needs_you" => Some(Status::NeedsYou),
-            "done" => Some(Status::Done),
-            "handed_back" => Some(Status::HandedBack),
-            _ => None,
         }
     }
 }
@@ -86,7 +81,113 @@ impl Why {
     }
 }
 
-/// One item's `set`: where it stands, with its words in full.
+/// Concrete personal decision blocking a specific operation on an item.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct WorkBlocker {
+    pub request_id: String,
+    #[serde(default)]
+    pub operation_id: Option<String>,
+    pub generation: u64,
+    pub kind: String,
+    #[serde(default)]
+    pub summary: String,
+}
+
+/// Stored idempotent command receipt for `(item_id, command_id)`.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct CommandReceipt {
+    pub command_id: String,
+    pub digest: String,
+    pub revision: u64,
+    pub status: Status,
+    pub outcome: String,
+}
+
+/// Versioned domain operation applied to an `open_work::Item`.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum WorkOp {
+    Create {
+        #[serde(default)]
+        goal_ref: Option<String>,
+        #[serde(default)]
+        task: Option<String>,
+        #[serde(default)]
+        thread: Option<String>,
+        #[serde(default)]
+        label: Label,
+    },
+    Amend {
+        #[serde(default)]
+        label: Label,
+    },
+    LinkEvidence {
+        #[serde(default)]
+        evidence_refs: Vec<String>,
+    },
+    Resolve {
+        #[serde(default)]
+        evidence_refs: Vec<String>,
+    },
+    Pause,
+    Resume,
+    Cancel,
+    TakeOver,
+    Reassign {
+        to_person: String,
+    },
+    SetWaiting {
+        #[serde(default)]
+        waiting_app: Option<String>,
+        #[serde(default)]
+        waiting_thread: Option<String>,
+        #[serde(default)]
+        by: Option<String>,
+        #[serde(default)]
+        active_waits: u32,
+    },
+    SetBlocker {
+        request_id: String,
+        #[serde(default)]
+        operation_id: Option<String>,
+        generation: u64,
+        kind: String,
+        blocks_all_branches: bool,
+    },
+    ClearBlocker {
+        request_id: String,
+    },
+}
+
+/// Checked, idempotent mutation event on an `open_work::Item`.
+/// Free-text fields (`what`, `waiting_from`, `note`, `reason`, `blocker_summary`)
+/// are top-level so `events_content.rs` splits them into erasable owner content.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CommandApplied {
+    #[serde(default = "schema_v1")]
+    pub v: u32,
+    pub id: String,
+    pub person: String,
+    #[serde(default)]
+    pub run: Option<String>,
+    pub command_id: String,
+    pub command_digest: String,
+    pub expected_revision: u64,
+    pub resulting_revision: u64,
+    pub operation: WorkOp,
+    #[serde(default)]
+    pub what: String,
+    #[serde(default)]
+    pub waiting_from: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub blocker_summary: String,
+}
+
+/// Historical `set` event payload (preserved for log replay).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Set {
     pub id: String,
@@ -125,9 +226,10 @@ pub struct Set {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(tag = "change", rename_all = "snake_case")]
 pub enum Change {
-    /// An item recorded, or where it stands now. Each set carries the
-    /// item's words in full as they stand.
+    /// Historical item record (kept for replay of prior logs).
     Set(Box<Set>),
+    /// Versioned checked command mutation (`open_work/command.rs`).
+    CommandApplied(Box<CommandApplied>),
     /// A review started for it.
     Woken { id: String, run: String, why: Why },
     /// A turn started for it in the conversation it came from (`turn.rs`).
@@ -140,13 +242,14 @@ impl Change {
     pub fn run(&self) -> Option<&str> {
         match self {
             Change::Set(set) => Some(&set.run),
+            Change::CommandApplied(cmd) => cmd.run.as_deref(),
             Change::Woken { run, .. } | Change::TurnStarted { run, .. } => Some(run),
             Change::Dropped { .. } => None,
         }
     }
 }
 
-/// One item as it stands.
+/// One continuing work item as it stands.
 #[derive(Serialize, Clone, Debug)]
 pub struct Item {
     pub id: String,
@@ -154,13 +257,21 @@ pub struct Item {
     pub run: String,
     pub task: Option<String>,
     pub thread: Option<String>,
+    pub goal_ref: Option<String>,
+    pub revision: u64,
     pub status: Status,
+    pub paused: bool,
+    pub owner_control: Option<String>,
     pub waiting_app: Option<String>,
     pub waiting_thread: Option<String>,
     pub by: Option<String>,
-    /// Every set's taint, joined.
+    pub active_waits: u32,
+    pub blocker: Option<WorkBlocker>,
+    pub blocks_all_branches: bool,
+    pub evidence_refs: Vec<String>,
+    /// Every mutation's taint, joined.
     pub label: Label,
-    /// Its set events, whose content holds its words.
+    /// Events whose content holds its words (recalled through the person's wall).
     pub seqs: Vec<i64>,
     pub at: DateTime<Utc>,
     pub changed: DateTime<Utc>,
@@ -171,15 +282,32 @@ pub struct Item {
 }
 
 impl Item {
-    /// Whether `run` is working on it: the run that set it, one in its
-    /// conversation or task, or one woken for it.
+    /// Whether `run` is working on it: the run that created/updated it, one in
+    /// its conversation or task, or one woken for it.
     pub fn concerns(&self, run: &str, task: &str, thread: Option<&str>) -> bool {
         self.run == run || self.task.as_deref() == Some(task) || (thread.is_some() && self.thread.as_deref() == thread) || self.woken_runs.iter().any(|r| r == run)
+    }
+
+    /// Derive projected status from concrete operational facts:
+    /// - `needs_you` ONLY when a concrete personal blocker blocks ALL branches;
+    /// - `waiting` when all remaining branches depend on registered waits;
+    /// - `active` while any branch can run.
+    pub(crate) fn recompute_open_status(&mut self) {
+        if !self.status.open() {
+            return;
+        }
+        self.status = if self.blocker.is_some() && self.blocks_all_branches {
+            Status::NeedsYou
+        } else if self.active_waits > 0 && self.blocker.is_none() {
+            Status::Waiting
+        } else {
+            Status::Active
+        };
     }
 }
 
 /// A turn started in an item's conversation: the item, its person, when,
-/// and where the turn left the item, once it said.
+/// and where the turn left the item, once it updated it.
 #[derive(Clone, Debug)]
 pub struct Turn {
     pub item: String,
@@ -188,13 +316,14 @@ pub struct Turn {
     pub left: Option<Status>,
 }
 
-/// Every person's items, open or closed. A dropped one leaves; the turns
-/// woken for it stay, so a turn's text still reads as the server's.
+/// Every person's items, open or closed, plus idempotent command receipts.
 #[derive(Default, Clone, Debug)]
 pub struct Ledger {
     items: BTreeMap<String, Item>,
     /// Turns by their run.
     turns: BTreeMap<String, Turn>,
+    /// Idempotent command receipts keyed by `(item_id, command_id)`.
+    receipts: BTreeMap<(String, String), (String, CommandReceipt)>,
 }
 
 /// Their items, which say what they are working on.
@@ -202,6 +331,7 @@ impl crate::forget::Forget for Ledger {
     fn forget(&mut self, who: &crate::forget::Erased) {
         self.items.retain(|_, i| !who.is(&i.person));
         self.turns.retain(|_, t| !who.is(&t.person));
+        self.receipts.retain(|_, (owner, _)| !who.is(owner));
     }
 }
 
@@ -219,10 +349,18 @@ impl Ledger {
                     run: run.clone(),
                     task: task.clone(),
                     thread: thread.clone(),
+                    goal_ref: task.clone().or_else(|| thread.clone()),
+                    revision: 0,
                     status: *status,
+                    paused: false,
+                    owner_control: None,
                     waiting_app: None,
                     waiting_thread: None,
                     by: None,
+                    active_waits: 0,
+                    blocker: None,
+                    blocks_all_branches: false,
+                    evidence_refs: vec![],
                     label: Label::default(),
                     seqs: vec![],
                     at,
@@ -233,6 +371,7 @@ impl Ledger {
                 if &i.person != person {
                     return;
                 }
+                i.revision = i.revision.saturating_add(1);
                 i.run = run.clone();
                 i.task = i.task.take().or_else(|| task.clone());
                 i.thread = i.thread.take().or_else(|| thread.clone());
@@ -240,10 +379,14 @@ impl Ledger {
                 i.waiting_app = waiting_app.clone();
                 i.waiting_thread = waiting_thread.clone();
                 i.by = by.clone();
+                i.active_waits = if *status == Status::Waiting { 1 } else { 0 };
                 i.label = i.label.join(*label);
                 i.seqs.push(seq);
                 i.changed = at;
                 i.woken.clear();
+            }
+            Change::CommandApplied(cmd) => {
+                self.apply_command(seq, at, cmd);
             }
             Change::Woken { id, run, why } => {
                 if let Some(i) = self.items.get_mut(id) {
@@ -265,8 +408,173 @@ impl Ledger {
         }
     }
 
+    fn apply_command(&mut self, seq: i64, at: DateTime<Utc>, cmd: &CommandApplied) {
+        match &cmd.operation {
+            WorkOp::Create { goal_ref, task, thread, label } => {
+                if self.items.contains_key(&cmd.id) {
+                    return;
+                }
+                let item = Item {
+                    id: cmd.id.clone(),
+                    person: cmd.person.clone(),
+                    run: cmd.run.clone().unwrap_or_default(),
+                    task: task.clone(),
+                    thread: thread.clone(),
+                    goal_ref: goal_ref.clone().or_else(|| task.clone()).or_else(|| thread.clone()),
+                    revision: cmd.resulting_revision.max(1),
+                    status: Status::Active,
+                    paused: false,
+                    owner_control: None,
+                    waiting_app: None,
+                    waiting_thread: None,
+                    by: None,
+                    active_waits: 0,
+                    blocker: None,
+                    blocks_all_branches: false,
+                    evidence_refs: vec![],
+                    label: *label,
+                    seqs: vec![seq],
+                    at,
+                    changed: at,
+                    woken: vec![],
+                    woken_runs: vec![],
+                };
+                self.items.insert(cmd.id.clone(), item);
+            }
+            op => {
+                let Some(i) = self.items.get_mut(&cmd.id) else { return };
+                if i.person != cmd.person {
+                    return;
+                }
+                i.revision = cmd.resulting_revision.max(i.revision.saturating_add(1));
+                if let Some(run) = &cmd.run {
+                    i.run = run.clone();
+                }
+                match op {
+                    WorkOp::Create { .. } => {}
+                    WorkOp::Amend { label } => {
+                        i.label = i.label.join(*label);
+                        if !cmd.what.is_empty() {
+                            i.seqs.push(seq);
+                        }
+                    }
+                    WorkOp::LinkEvidence { evidence_refs } => {
+                        for r in evidence_refs {
+                            if !i.evidence_refs.contains(r) {
+                                i.evidence_refs.push(r.clone());
+                            }
+                        }
+                    }
+                    WorkOp::Resolve { evidence_refs } => {
+                        for r in evidence_refs {
+                            if !i.evidence_refs.contains(r) {
+                                i.evidence_refs.push(r.clone());
+                            }
+                        }
+                        i.status = Status::Done;
+                        i.blocker = None;
+                        i.blocks_all_branches = false;
+                        i.active_waits = 0;
+                        i.waiting_app = None;
+                        i.waiting_thread = None;
+                        i.by = None;
+                    }
+                    WorkOp::Pause => {
+                        i.paused = true;
+                    }
+                    WorkOp::Resume => {
+                        i.paused = false;
+                    }
+                    WorkOp::Cancel => {
+                        i.status = Status::Done;
+                        i.paused = false;
+                        i.owner_control = Some("cancelled".into());
+                        i.blocker = None;
+                        i.blocks_all_branches = false;
+                        i.active_waits = 0;
+                        i.waiting_app = None;
+                        i.waiting_thread = None;
+                        i.by = None;
+                    }
+                    WorkOp::TakeOver => {
+                        i.status = Status::Done;
+                        i.paused = false;
+                        i.owner_control = Some("taken_over".into());
+                        i.blocker = None;
+                        i.blocks_all_branches = false;
+                        i.active_waits = 0;
+                        i.waiting_app = None;
+                        i.waiting_thread = None;
+                        i.by = None;
+                    }
+                    WorkOp::Reassign { to_person } => {
+                        // Never carry private thread/wait/credential bindings across owners.
+                        i.person = to_person.clone();
+                        i.thread = None;
+                        i.waiting_app = None;
+                        i.waiting_thread = None;
+                        i.by = None;
+                        i.active_waits = 0;
+                        i.blocker = None;
+                        i.blocks_all_branches = false;
+                        i.woken.clear();
+                        i.woken_runs.clear();
+                        if !cmd.what.is_empty() {
+                            i.seqs = vec![seq];
+                        }
+                        i.recompute_open_status();
+                    }
+                    WorkOp::SetWaiting { waiting_app, waiting_thread, by, active_waits } => {
+                        i.waiting_app = waiting_app.clone();
+                        i.waiting_thread = waiting_thread.clone();
+                        i.by = by.clone();
+                        i.active_waits = *active_waits;
+                        if !cmd.waiting_from.is_empty() || !cmd.what.is_empty() {
+                            i.seqs.push(seq);
+                        }
+                        i.woken.clear();
+                        i.recompute_open_status();
+                    }
+                    WorkOp::SetBlocker { request_id, operation_id, generation, kind, blocks_all_branches } => {
+                        i.blocker = Some(WorkBlocker {
+                            request_id: request_id.clone(),
+                            operation_id: operation_id.clone(),
+                            generation: *generation,
+                            kind: kind.clone(),
+                            summary: cmd.blocker_summary.clone(),
+                        });
+                        i.blocks_all_branches = *blocks_all_branches;
+                        i.recompute_open_status();
+                    }
+                    WorkOp::ClearBlocker { request_id } => {
+                        if i.blocker.as_ref().is_some_and(|b| b.request_id == *request_id) {
+                            i.blocker = None;
+                            i.blocks_all_branches = false;
+                            i.recompute_open_status();
+                        }
+                    }
+                }
+                i.changed = at;
+                if let Some(run) = &cmd.run {
+                    if let Some(t) = self.turns.get_mut(run).filter(|t| t.item == cmd.id && t.person == i.person) {
+                        t.left = Some(i.status);
+                    }
+                }
+            }
+        }
+        if let Some(item) = self.items.get(&cmd.id) {
+            let receipt =
+                CommandReceipt { command_id: cmd.command_id.clone(), digest: cmd.command_digest.clone(), revision: item.revision, status: item.status, outcome: "applied".into() };
+            self.receipts.insert((cmd.id.clone(), cmd.command_id.clone()), (item.person.clone(), receipt));
+        }
+    }
+
     pub fn get(&self, id: &str) -> Option<&Item> {
         self.items.get(id)
+    }
+
+    pub fn receipt(&self, id: &str, command_id: &str) -> Option<&CommandReceipt> {
+        self.receipts.get(&(id.to_string(), command_id.to_string())).map(|(_, r)| r)
     }
 
     /// The person's open items, oldest first.
@@ -290,6 +598,28 @@ impl Ledger {
     pub fn of<'a>(&'a self, person: &'a str) -> impl Iterator<Item = &'a Item> + 'a {
         self.items.values().filter(move |i| i.person == person)
     }
+}
+
+/// Read an item's status word from a JSON value when rendering historical payloads.
+pub(crate) fn status_str(status: Status) -> &'static str {
+    match status {
+        Status::Active => "active",
+        Status::Waiting => "waiting",
+        Status::NeedsYou => "needs_you",
+        Status::Done => "done",
+        Status::HandedBack => "handed_back",
+    }
+}
+
+/// Optional JSON helper for tests and routes.
+pub(crate) fn receipt_json(id: &str, r: &CommandReceipt) -> Value {
+    serde_json::json!({
+        "id": id,
+        "command_id": r.command_id,
+        "revision": r.revision,
+        "status": status_str(r.status),
+        "outcome": r.outcome,
+    })
 }
 
 #[cfg(test)]
@@ -331,9 +661,6 @@ mod tests {
         assert_eq!(l.of("sam").count(), 1);
     }
 
-    /// A turn woken for an item is known by its run, keeps where it left
-    /// the item, counts for its person's wake budget, and stays known once
-    /// the item is dropped, so its text still reads as the server's.
     #[test]
     fn a_turn_for_an_item_keeps_where_it_left_it() {
         let mut l = Ledger::default();

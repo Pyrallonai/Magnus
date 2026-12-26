@@ -2,7 +2,7 @@
 //! waits, observations and interrupts) that the loop writes to the log
 //! itself (K21). Run records grant nothing.
 
-use super::{admission, Flow, CONTRACT_RETIRED};
+use super::{admission, Flow};
 use crate::events::Ev;
 use crate::kernel::{new_id, Kernel};
 use crate::state::Run;
@@ -93,8 +93,6 @@ impl Kernel {
             return flow;
         }
         match name {
-            // Retired by spec rev 147: no contract is recorded, and none is needed.
-            "task_contract" => self.result(rid, call_id, CONTRACT_RETIRED, false).await?,
             "task_plan" => match validate_plan(input) {
                 Ok(()) => {
                     let version = run.plan_version + 1;
@@ -111,7 +109,55 @@ impl Kernel {
             }
             "ask_principal" => {
                 let q = input["question"].as_str().unwrap_or_default().to_string();
-                let (item, ev) = self.item_event(run, "question", q.clone(), json!({ "call_id": call_id, "question": q, "options": input["options"] }));
+                let op_id = input["operation_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+                let work_id = input["work_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+                let has_sibling_calls = run.pending_calls().iter().any(|(_, c)| c.id != call_id);
+                let (item, ev) = self.item_event(
+                    run,
+                    "question",
+                    q.clone(),
+                    json!({
+                        "call_id": call_id,
+                        "question": q,
+                        "options": input["options"],
+                        "operation_id": op_id,
+                        "work_id": work_id,
+                        "non_blocking": has_sibling_calls,
+                    }),
+                );
+                if let Some(ref wid) = work_id {
+                    let _ = self.bind_work_blocker(&run.person, rid, wid, &item, op_id.clone(), "question", &q, !has_sibling_calls).await;
+                }
+                if has_sibling_calls {
+                    // Sibling independent calls exist in this reply: record the question card
+                    // without suspending the whole run so unrelated branches continue.
+                    if let Some(ev) = ev {
+                        self.emit("kernel", ev).await?;
+                    }
+                    let receipt = json!({
+                        "request_id": item,
+                        "operation_id": op_id,
+                        "work_id": work_id,
+                        "status": "waiting_for_principal",
+                    });
+                    self.emit(
+                        "kernel",
+                        Ev::ToolResult {
+                            run: rid.into(),
+                            call_id: call_id.into(),
+                            key: None,
+                            status: "waiting_for_principal".into(),
+                            text: format!("Question {item} sent to the person for the blocked operation; remaining calls proceed."),
+                            is_error: false,
+                            label: crate::tools::Label::PRINCIPAL,
+                            data: Some(receipt),
+                            sources: vec![],
+                            check: false,
+                        },
+                    )
+                    .await?;
+                    return Ok(Flow::Continue);
+                }
                 self.suspend_on(rid, "question", item, ev).await?;
                 return Ok(Flow::Stop);
             }

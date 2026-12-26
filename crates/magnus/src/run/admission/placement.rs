@@ -68,7 +68,7 @@ mod tests {
         for t in ["sandbox_exec", "sandbox_write_file", "deliver_file", "browser_click", "browser_type", "computer_click", "start_sub_agent", "knowledge_add", "web_fetch"] {
             assert_eq!(placement(&CHAT, t), None, "{t} is not offered in chat");
         }
-        for t in ["task_contract", "task_plan", "task_complete", "task_fail"] {
+        for t in ["task_plan", "task_complete", "task_fail"] {
             assert!(placement(&CHAT, t).is_some(), "{t}, a task's record, was offered in chat");
         }
     }

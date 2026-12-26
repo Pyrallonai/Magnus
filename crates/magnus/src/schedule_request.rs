@@ -244,7 +244,7 @@ mod tests {
     /// of the retired tool is told to get on with the work.
     #[test]
     fn no_contract_is_put_to_the_person() {
-        assert!(crate::run::CONTRACT_RETIRED.contains("retired") && crate::run::CONTRACT_RETIRED.contains("task_complete"));
-        assert!(!crate::run::INSTRUCTIONS.contains("task_contract"), "agent.md still asks for a contract");
+        assert!(!crate::tools::RECORDS.contains(&"task_contract"), "task_contract must not be in live RECORDS");
+        assert!(!crate::run::INSTRUCTIONS.contains("task_contract"), "identity still references task_contract");
     }
 }

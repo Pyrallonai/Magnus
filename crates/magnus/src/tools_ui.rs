@@ -24,9 +24,6 @@ pub const RECORDS: &[&str] = &[
     crate::artifact::VIEW,
 ];
 
-/// A task's contract, retired at rev 147: its stored calls still read as a record.
-pub const RETIRED_CONTRACT: &str = "task_contract";
-
 const CATALOG: &str = "Rich, composable answers with zero extra round-trips. Use clean Markdown (headings, bold, tables, callouts `> [!TIP]`, code blocks) and embed compact ```magnus-ui fenced blocks whenever showing metrics, charts, comparisons, timelines, or research sources (each block is ~40 tokens and streams live): `stat label=Revenue value=41.7 unit=M delta=\"+18%\"` (consecutive stats auto-group into a KPI strip), `bar_chart title=\"...\" labels=A,B values=10,20 unit=M`, `line_chart title=\"...\" labels=Jan,Feb` + indented `series Name values=1,2`, `comparison options=A,B` + indented `aspect Speed values=1,2 best=0`, `timeline` + indented `event when=2026 label=\"...\"`, `callout tone=tip title=\"Takeaway\" text=\"...\"`, `sources` + indented `source title=\"...\" url=\"https://...\"`. For bespoke interactive widgets or SVG diagrams that the catalog cannot express, write a ```magnus-html block (sandboxed, auto-sized, theme CSS vars injected). Call this tool only if you need docs for other elements (card, deck, form, gallery, map, table, action).";
 const SCREENSHOT: &str = "See how a named magnus-html block you wrote looks, as the person will see it.";
 const IMAGE: &str = "Make a picture. You get a placeholder at once and carry on: write `image placeholder=ID` in a spec and it appears when ready. quality is fast by default; use premium only when asked. Diagrams are SVG in magnus-html and charts are specs, not pictures.";

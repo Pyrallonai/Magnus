@@ -120,10 +120,8 @@ impl Audience {
 }
 
 /// Run records the loop writes to the log itself, outside execute() (K21):
-/// the registry's, the rich-answer tools', and the retired `task_contract`,
-/// whose stored calls still read as a record.
-pub static RECORDS: std::sync::LazyLock<Vec<&'static str>> =
-    std::sync::LazyLock::new(|| crate::tool_registry::records().chain(crate::tools_ui::RECORDS.iter().copied()).chain([crate::tools_ui::RETIRED_CONTRACT]).collect());
+/// the registry's and the rich-answer tools'.
+pub static RECORDS: std::sync::LazyLock<Vec<&'static str>> = std::sync::LazyLock::new(|| crate::tool_registry::records().chain(crate::tools_ui::RECORDS.iter().copied()).collect());
 
 /// Built-in actions that pass the boundary like app tools.
 pub struct Builtin {

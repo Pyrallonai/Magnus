@@ -256,6 +256,10 @@ impl Ledger {
         self.waits.values().filter(|w| w.active && w.objective_id == objective_id).collect()
     }
 
+    pub fn active_waits_for_owner(&self, owner: &str) -> Vec<&WaitRecord> {
+        self.waits.values().filter(|w| w.active && w.owner == owner).collect()
+    }
+
     pub fn link(&self, link_id: &str) -> Option<&DeliveryItem> {
         self.links.get(link_id)
     }
