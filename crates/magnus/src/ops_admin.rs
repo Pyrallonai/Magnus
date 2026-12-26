@@ -44,13 +44,12 @@ impl Kernel {
     /// default model, whether an admin set it, and how often it acted.
     pub fn admin_modules(&self) -> Vec<Value> {
         let (a, m) = self.default_model();
-        let (on, to) = self.modules_for(&a, &m);
+        let (on, _) = self.modules_for(&a, &m);
         let set = self.read(|s| s.org.module_settings().clone());
         let acted = self.read(|s| {
             let mut n: std::collections::HashMap<&str, usize> = Default::default();
             for r in s.runs.values() {
-                *n.entry("lost_reset").or_default() += r.cuts.len();
-                *n.entry("escalation").or_default() += r.escalated.is_some() as usize;
+                *n.entry("reviewer").or_default() += r.reviewed as usize;
             }
             n.into_iter().map(|(k, v)| (k.to_string(), v)).collect::<std::collections::HashMap<String, usize>>()
         });
@@ -60,7 +59,6 @@ impl Kernel {
                 json!({
                     "name": md.name, "version": crate::update::version(), "provides": md.compensates,
                     "on": on.get(md.name).copied().unwrap_or(false), "set_by_admin": set.contains_key(md.name),
-                    "escalate_to": (md.name == "escalation").then(|| to.clone()).flatten(),
                     "acted": acted.get(md.name).copied().unwrap_or(0), "ablation": md.ablation_suite,
                 })
             })

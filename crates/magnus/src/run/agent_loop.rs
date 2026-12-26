@@ -325,11 +325,6 @@ impl Kernel {
             }
         }
 
-        // A removable module: a run going in circles is reset, escalated, or stopped.
-        if let Some(flow) = self.when_lost(&run).await? {
-            return Ok(flow);
-        }
-
         // Ask the model for the next step.
         if self.may_ask_model(run_id).await?.is_none() {
             return Ok(Flow::Stop);

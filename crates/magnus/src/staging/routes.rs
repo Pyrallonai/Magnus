@@ -164,7 +164,7 @@ impl Kernel {
         }
         let mut grant_id = None;
         if should_send {
-            match self.send_staged(&item, by).await? {
+            match self.send_staged_authorized(&item, by, super::StagedAuth::OrdinaryApproved).await? {
                 Sent::Done => {}
                 Sent::Changed(again) => {
                     self.emit("kernel", Ev::Staged(Change::Resolved { id: id.to_string(), outcome: Resolution::Edited, by: by.to_string(), grant_id: None })).await?;

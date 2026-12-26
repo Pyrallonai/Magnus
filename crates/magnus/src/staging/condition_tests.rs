@@ -577,3 +577,45 @@ async fn legacy_unplanned_is_quarantined_and_before_dispatch_builds_before_dispa
         "unknown dispatch outcome must remain unresolved and block retry/cancellation"
     );
 }
+
+#[tokio::test]
+async fn r09_bound_recovery_resend_requires_checked_attempt_generation_and_blocks_after_cancel() {
+    use crate::boundary::DispatchBinding;
+    use crate::events::Ev;
+    use crate::staging::Change;
+    let srv = crate::admin_app::tests::server_with("", |_| axum::Router::new()).await;
+    let at = Utc::now() + Duration::hours(1);
+    let sid = stage_conditional_item(&srv.k, at).await;
+
+    // Issue an unconditional scoped reservation so we can test initial + recovery resend generations.
+    srv.k
+        .emit(
+            "kernel",
+            Ev::Staged(Change::EffectReserved {
+                id: sid.clone(),
+                reservation_id: "resv_r09".into(),
+                operation_id: "op_r09".into(),
+                generation: 1,
+                approval_revision: 1,
+                by: "person:mo".into(),
+                reserved_at: Utc::now(),
+                unconditional: true,
+            }),
+        )
+        .await
+        .unwrap();
+    let binding = DispatchBinding::new(sid.clone(), "resv_r09".into(), "op_r09".into(), 1);
+
+    // Initial attempt commits generation 1.
+    let g1 = srv.k.commit_bound_dispatch_attempt(&binding, None, "k_r09", false).await.unwrap().expect("initial attempt must pass");
+    assert_eq!(g1, 1);
+
+    // Recovery resend must also pass the checked writer and advance attempt_generation to 2.
+    let g2 = srv.k.commit_bound_dispatch_attempt(&binding, None, "k_r09", true).await.unwrap().expect("authorized resend must commit fresh attempt generation");
+    assert_eq!(g2, 2);
+    assert_eq!(srv.k.read(|s| s.staged.get(&sid).and_then(|i| i.dispatch_attempt.as_ref()).map(|a| a.attempt_generation)), Some(2));
+
+    // Once cancelled/resolved, a recovery resend MUST be rejected before any network I/O.
+    srv.k.emit("kernel", Ev::Staged(Change::ReservationCancelled { id: sid.clone(), reservation_id: "resv_r09".into(), reason: "replied".into() })).await.unwrap();
+    assert!(srv.k.commit_bound_dispatch_attempt(&binding, None, "k_r09", true).await.unwrap().is_err(), "cancelled reservation must reject recovery resend");
+}

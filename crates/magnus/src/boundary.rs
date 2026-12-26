@@ -304,6 +304,11 @@ impl Kernel {
         let Some(f) = facts(self, &a.tool) else {
             return self.deny(a, "identify", &format!("{} is not a tool this server can use (it is unknown or the owner has not classified it)", a.tool), false, None).await;
         };
+        if binding.is_none() {
+            if let Some(v) = self.check_operation_limit(&run, a, &f).await? {
+                return Ok(v);
+            }
+        }
         // A quarantined run's opaque handles: refused where they would say
         // where this goes, and their text put in here, in what leaves.
         let expanded = match self.expand_handles(a, f.risk.changes_state() && f.audience != Audience::Private) {
@@ -399,7 +404,7 @@ impl Kernel {
                     return self.deny(a, "idempotency", "this step was already used for a different request", false, None).await;
                 }
                 // A crash left this intent without a result.
-                match self.reconcile(a, &f, &key).await? {
+                match self.reconcile(a, &f, &key, binding).await? {
                     Gate::Pass => true,
                     Gate::Stop(v) => return Ok(v),
                 }
@@ -438,10 +443,11 @@ impl Kernel {
             None => None,
         };
 
-        // 8. Execute: intent first, then the call, then the result. After an
-        // irreversible action the server reads the world back (spec rev 147).
-        if !resend {
-            let intent = Ev::Intent(crate::events::IntentPayload {
+        // 8. Execute: intent first, then the call, then the result. Every
+        // bound transmission (initial AND recovery resend) commits a checked
+        // DispatchAttempted generation before network I/O (Recovery §3).
+        let intent = (!resend).then(|| {
+            Ev::Intent(crate::events::IntentPayload {
                 run: a.run.clone(),
                 call_id: a.call_id.clone(),
                 step_id: a.step_id.clone(),
@@ -449,31 +455,14 @@ impl Kernel {
                 tool: a.tool.clone(),
                 input: a.input.clone(),
                 issuer: a.issuer.as_str().into(),
-            });
-            if let Some(b) = binding {
-                let committed_at = chrono::Utc::now();
-                let res = self
-                    .try_emit_all::<(), &'static str>(|s| {
-                        if let Err(why) = crate::staging::verify_dispatch_fence(s, b) {
-                            return crate::kernel::CheckedPlan::Conflict(why);
-                        }
-                        let attempt = Ev::Staged(crate::staging::Change::DispatchAttempted {
-                            id: b.staged_id.clone(),
-                            reservation_id: b.reservation_id.clone(),
-                            operation_id: b.operation_id.clone(),
-                            attempt_generation: b.generation,
-                            intent_key: key.clone(),
-                            at: committed_at,
-                        });
-                        crate::kernel::CheckedPlan::Emit(vec![("kernel".into(), intent.clone()), ("kernel".into(), attempt)], ())
-                    })
-                    .await?;
-                if let crate::commit::WriteOutcome::Conflict(why) = res {
-                    return self.deny(a, "reservation", why, false, None).await;
-                }
-            } else {
-                self.emit("kernel", intent).await?;
+            })
+        });
+        if let Some(b) = binding {
+            if let Err(why) = self.commit_bound_dispatch_attempt(b, intent, &key, resend).await? {
+                return self.deny(a, "reservation", why, false, None).await;
             }
+        } else if let Some(ev) = intent {
+            self.emit("kernel", ev).await?;
         }
         // memory_search returns content with the taint it was written under
         // (M1), taken from the same entries it returns: a second lookup could
@@ -522,7 +511,7 @@ impl Kernel {
             Err(CallFailure::Unknown(m)) => {
                 // The request may have reached the app. Resolve as after a crash.
                 tracing::warn!("{}: outcome unknown: {m}", a.tool);
-                match self.reconcile(a, &f, &key).await? {
+                match self.reconcile(a, &f, &key, binding).await? {
                     Gate::Pass if binding.is_some() => {
                         // Revision 2 §1.3: disable implicit write retries on bound sends.
                         let text = err_text(&format!("{}: the outcome is unknown ({}); held for reconciliation.", a.tool, clean(&m)), false);
@@ -722,7 +711,7 @@ impl Kernel {
     /// Resolve an intent that has no result (B7): resend when the app honors
     /// idempotency keys or the call cannot have external effect; otherwise mark
     /// it unknown and ask the person.
-    async fn reconcile(&self, a: &Action, f: &Facts, key: &str) -> Result<Gate> {
+    async fn reconcile(&self, a: &Action, f: &Facts, key: &str, binding: Option<&DispatchBinding>) -> Result<Gate> {
         if f.app == "sandbox" {
             let text = err_text(&format!("{} was interrupted by a restart; its outcome is unknown. Check the workspace before doing it again.", a.tool), false);
             return Ok(Gate::Stop(self.record(a, Some(key.into()), Record { status: "unknown", text, is_error: true, label: f.label, data: None }).await?));
@@ -744,6 +733,12 @@ impl Kernel {
             return Ok(Gate::Pass);
         }
         if f.connector.as_ref().is_some_and(|c| c.idempotency == "header") {
+            if let Some(b) = binding {
+                if let Err(why) = self.read(|s| crate::staging::verify_dispatch_fence_for_attempt(s, b, true)) {
+                    self.decision(a, "deny", "reservation", why, None).await?;
+                    return Ok(Gate::Stop(self.deny(a, "reservation", why, false, None).await?));
+                }
+            }
             self.decision(a, "allow", "idempotency", "resending with the same idempotency key", None).await?;
             return Ok(Gate::Pass);
         }

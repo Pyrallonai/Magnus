@@ -73,6 +73,67 @@ pub(crate) fn verify_dispatch_fence(s: &State, b: &DispatchBinding) -> std::resu
     Ok(())
 }
 
+/// Checked fence for EVERY bound transmission (initial send AND recovery resend).
+/// Returns the `attempt_generation` to persist in `Change::DispatchAttempted`:
+/// - initial (`!resend`): `b.generation`
+/// - recovery (`resend`): `prev.attempt_generation + 1`, ONLY if reservation,
+///   connection generations, coverage, and unresolved state remain valid.
+pub(crate) fn verify_dispatch_fence_for_attempt(s: &State, b: &DispatchBinding, resend: bool) -> std::result::Result<u64, &'static str> {
+    verify_dispatch_fence(s, b)?;
+    let Some(item) = s.staged.get(&b.staged_id) else {
+        return Err("staged item no longer exists");
+    };
+    if !resend {
+        return Ok(b.generation);
+    }
+    let next_gen = item.dispatch_attempt.as_ref().map_or(b.generation, |prev| prev.attempt_generation.saturating_add(1));
+    Ok(next_gen)
+}
+
+impl Kernel {
+    /// Atomically verify the dispatch fence and commit `Change::DispatchAttempted`
+    /// (plus `Ev::Intent` on initial transmission) for EVERY bound transmission,
+    /// including recovery resends (Recovery §3 / Change 3).
+    pub(crate) async fn commit_bound_dispatch_attempt(
+        &self,
+        b: &DispatchBinding,
+        intent: Option<Ev>,
+        intent_key: &str,
+        resend: bool,
+    ) -> anyhow::Result<std::result::Result<u64, &'static str>> {
+        let committed_at = Utc::now();
+        let key_s = intent_key.to_string();
+        let res = self
+            .try_emit_all::<u64, &'static str>(move |s| {
+                let attempt_gen = match verify_dispatch_fence_for_attempt(s, b, resend) {
+                    Ok(g) => g,
+                    Err(why) => return CheckedPlan::Conflict(why),
+                };
+                let mut evs: Vec<(String, Ev)> = Vec::new();
+                if let Some(ev) = intent.clone() {
+                    evs.push(("kernel".into(), ev));
+                }
+                evs.push((
+                    "kernel".into(),
+                    Ev::Staged(Change::DispatchAttempted {
+                        id: b.staged_id.clone(),
+                        reservation_id: b.reservation_id.clone(),
+                        operation_id: b.operation_id.clone(),
+                        attempt_generation: attempt_gen,
+                        intent_key: key_s.clone(),
+                        at: committed_at,
+                    }),
+                ));
+                CheckedPlan::Emit(evs, attempt_gen)
+            })
+            .await?;
+        Ok(match res {
+            WriteOutcome::Committed { receipt, .. } | WriteOutcome::Replayed(receipt) => Ok(receipt),
+            WriteOutcome::Conflict(why) => Err(why),
+        })
+    }
+}
+
 impl Kernel {
     /// Resolve concrete [`BoundSource`] entries from live connector config and
     /// versioned connection state for a conditional staged send.
@@ -378,7 +439,7 @@ impl Kernel {
         };
 
         let binding = self.bind_staged_dispatch_account(&fresh_item, DispatchBinding::new(fresh_item.id.clone(), reservation_id.clone(), operation_id, generation));
-        let outcome = match Box::pin(self.send_staged_with_binding(&fresh_item, by, binding)).await {
+        let outcome = match Box::pin(self.send_staged_authorized(&fresh_item, by, super::StagedAuth::ScopedReservation(binding))).await {
             Ok(Sent::Done) => Some(Resolution::Sent),
             Ok(Sent::Changed(_)) => Some(Resolution::Edited),
             Ok(Sent::NotDone(why)) => {

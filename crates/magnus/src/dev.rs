@@ -106,8 +106,6 @@ async fn modules(AxState(k): K, Developer(p): Developer) -> ApiResult {
     let acted = k.read(|s| {
         let mut n: HashMap<&str, usize> = HashMap::new();
         for r in s.runs.values().filter(|r| lens.sight(&r.person) != Sight::Hidden) {
-            *n.entry("lost_reset").or_default() += r.cuts.len();
-            *n.entry("escalation").or_default() += r.escalated.is_some() as usize;
             *n.entry("reviewer").or_default() += r.reviewed as usize;
         }
         n.into_iter().map(|(k, v)| (k.to_string(), v)).collect::<HashMap<String, usize>>()
@@ -119,15 +117,14 @@ async fn modules(AxState(k): K, Developer(p): Developer) -> ApiResult {
                 .iter()
                 .map(|key| {
                     let (a, m) = key.split_once('/').unwrap_or((key, ""));
-                    let (on, to) = k.modules_for(a, m);
-                    let v = if md.name == "escalation" { json!({ "on": on[md.name], "escalate_to": to }) } else { json!({ "on": on[md.name] }) };
-                    (key.clone(), v)
+                    let (on, _) = k.modules_for(a, m);
+                    (key.clone(), json!({ "on": on.get(md.name).copied().unwrap_or(false) }))
                 })
                 .collect();
             json!({ "name": md.name, "compensates": md.compensates, "ablation_suite": md.ablation_suite, "models": on, "acted": acted.get(md.name).copied().unwrap_or(0) })
         })
         .collect();
-    Ok(Json(json!({ "modules": list, "lost_thresholds": k.cfg.modules.lost })).into_response())
+    Ok(Json(json!({ "modules": list })).into_response())
 }
 
 /// Each removable module on or off for a run, as pinned at its start.
@@ -136,16 +133,6 @@ pub(super) fn modules_of(r: &Run) -> Value {
 }
 
 pub const MODULES: &[Module] = &[
-    Module {
-        name: "lost_reset",
-        compensates: "models that repeat a failing step instead of changing approach",
-        ablation_suite: "tests/scratch/tests/modules.rs: a_looping_run_is_reset_and_recovers_and_without_the_module_runs_to_its_budget",
-    },
-    Module {
-        name: "escalation",
-        compensates: "models too weak for a task they keep failing at",
-        ablation_suite: "tests/scratch/tests/modules.rs: a_run_lost_again_escalates_to_the_stronger_model",
-    },
     Module {
         name: "memory_pass",
         compensates: "models that rarely choose to write down what they learn about the person",

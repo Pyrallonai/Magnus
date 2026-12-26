@@ -259,32 +259,24 @@ pub struct ModelModules {
 }
 
 impl Config {
-    /// Each removable module on or off for a model, and where it escalates:
-    /// per-model settings over the defaults. Lost-reset and escalation are
-    /// on unless turned off: they act only on a run that is lost.
+    /// Active run modules for a model (per-model settings over defaults).
+    /// Retired `lost_reset` and `escalation` fields remain decodable in config
+    /// files for backward compatibility only and are never enabled.
     pub fn modules_for(&self, adapter: &str, model: &str) -> (std::collections::BTreeMap<String, bool>, Option<String>) {
         let key = format!("{adapter}/{model}");
         let per = self.modules.model.iter().find(|m| m.model == key);
         let pick = |name: &str, default: bool| {
             let p = per.and_then(|m| match name {
                 "verifier" => m.verifier,
-                "lost_reset" => m.lost_reset,
                 "memory_pass" => m.memory_pass,
                 "reviewer" => m.reviewer,
-                _ => m.escalation,
+                _ => None,
             });
             (name.to_string(), p.unwrap_or(default))
         };
-        let on = [
-            pick("verifier", self.verifier.enabled),
-            pick("lost_reset", self.modules.lost_reset.unwrap_or(true)),
-            pick("escalation", self.modules.escalation.unwrap_or(true)),
-            pick("memory_pass", self.modules.memory_pass.unwrap_or(true)),
-            pick("reviewer", self.reviewer.enabled),
-        ]
-        .into_iter()
-        .collect();
-        (on, per.and_then(|m| m.escalate_to.clone()))
+        let on =
+            [pick("verifier", self.verifier.enabled), pick("memory_pass", self.modules.memory_pass.unwrap_or(true)), pick("reviewer", self.reviewer.enabled)].into_iter().collect();
+        (on, None)
     }
 }
 

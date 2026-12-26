@@ -273,7 +273,7 @@ impl Kernel {
                 .filter(|i| i.resolution.is_none() && i.plan.as_ref().is_some_and(|p| p.approved_by.is_some() && p.hold.is_none() && !p.unless_reply));
             let Some(item) = still else { continue };
             let id = item.id.clone();
-            let change = match Box::pin(self.send_staged(&item, &by)).await {
+            let change = match Box::pin(self.send_staged_authorized(&item, &by, super::StagedAuth::OrdinaryApproved)).await {
                 Ok(Sent::Done) => Change::Resolved { id, outcome: Resolution::Sent, by: by.clone(), grant_id: None },
                 Ok(Sent::Changed(_)) => Change::Resolved { id, outcome: Resolution::Edited, by: "kernel".into(), grant_id: None },
                 Ok(Sent::NotDone(why)) => {

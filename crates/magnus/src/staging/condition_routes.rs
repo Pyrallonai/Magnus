@@ -298,7 +298,7 @@ impl Kernel {
             | WriteOutcome::Replayed(AfterCommit::DispatchUnconditional { item, reservation_id, operation_id, generation }) => {
                 let binding =
                     self.bind_staged_dispatch_account(&item, crate::boundary::DispatchBinding::new(item.id.clone(), reservation_id.clone(), operation_id.clone(), generation));
-                let send_res = Box::pin(self.send_staged_with_binding(&item, &by, binding)).await;
+                let send_res = Box::pin(self.send_staged_authorized(&item, &by, super::StagedAuth::ScopedReservation(binding))).await;
                 let cancel_if_unexecuted = |sid: String, rid: String| async move {
                     let _ = self
                         .try_emit_all::<(), ()>(|s| {

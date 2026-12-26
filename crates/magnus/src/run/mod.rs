@@ -14,6 +14,7 @@ pub mod kind;
 mod loop_calls;
 pub mod lost;
 mod memory;
+pub(crate) mod operation_limits;
 mod records;
 #[cfg(test)]
 mod unresolved_calls_tests;

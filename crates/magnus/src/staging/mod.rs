@@ -26,10 +26,11 @@ pub use condition::{
     evaluate as evaluate_condition, BoundSource, CommandReceipt, ConditionCommandBody, ConditionDecision, ConditionOp, ConditionSnapshot, CoverageProofV1, CutoffRule,
     DispatchAttempt, EffectReservation, PositiveReply, ReplyConditionV1, SourceObservation, UnknownReason,
 };
-pub(crate) use condition_eval::verify_dispatch_fence;
+pub(crate) use condition_eval::{verify_dispatch_fence, verify_dispatch_fence_for_attempt};
 pub use condition_routes::condition_route;
 pub use plan::{plan_words, Plan, PlanHold};
 pub use routes::{list_route, resolve_route, ResolveBody};
+pub(crate) use send::StagedAuth;
 
 mod condition;
 mod condition_eval;
