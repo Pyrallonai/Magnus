@@ -168,7 +168,7 @@ async fn catalog(http: &reqwest::Client, settings: &Value, credential: Option<St
         .into_iter()
         .flatten()
         .filter_map(|m| m["id"].as_str())
-        .map(|id| ModelInfo { id: id.into(), fixed_version: !id.ends_with("-latest"), context_window: None })
+        .map(|id| ModelInfo { id: id.into(), fixed_version: !id.ends_with("-latest"), context_window: None, native_adaptive_reasoning: None })
         .collect();
     sink.send(&Event::Catalog { models }).await
 }
@@ -490,10 +490,11 @@ impl Turn {
     }
 
     async fn finish(self, model: &str, settings: &Value, sink: &mut Sink) -> anyhow::Result<()> {
+        let truncated_or_refused = matches!(self.stop.as_deref(), Some("max_tokens" | "refusal"));
         let mut thinking = vec![];
         for b in &self.blocks {
             match b["type"].as_str().unwrap_or_default() {
-                "tool_use" => {
+                "tool_use" if !truncated_or_refused => {
                     sink.send(&Event::ToolCall {
                         id: b["id"].as_str().unwrap_or_default().into(),
                         name: b["name"].as_str().unwrap_or_default().into(),

@@ -41,6 +41,7 @@ pub struct Reply {
     pub seq: i64,
     pub blocks: Vec<Block>,
     pub state: Option<Value>,
+    pub stop: String,
 }
 
 impl Reply {
@@ -341,10 +342,10 @@ pub(super) fn fold_run(runs: &mut HashMap<String, Run>, e: &Event) {
             r.model_calls += 1;
             r.personal |= context.carried_person();
         }
-        Ev::ModelReply(crate::events::ModelReplyPayload { step, blocks, state, usage, .. }) => {
+        Ev::ModelReply(crate::events::ModelReplyPayload { step, blocks, state, usage, stop, .. }) => {
             r.usd += usage.cost_usd;
             r.tokens.add(usage);
-            r.replies.push(Reply { step: *step, seq: e.seq, blocks: blocks.clone(), state: state.clone() });
+            r.replies.push(Reply { step: *step, seq: e.seq, blocks: blocks.clone(), state: state.clone(), stop: stop.clone() });
         }
         Ev::VerifierReply(crate::events::VerifierReplyPayload { usage, .. })
         | Ev::ReviewerReply(crate::events::ReviewerReplyPayload { usage, .. })

@@ -8,6 +8,7 @@ pub(crate) mod auto_reasoning;
 pub(crate) mod compaction;
 #[cfg(test)]
 mod context_cost_tests;
+pub(crate) mod disposition;
 mod finding;
 pub mod kind;
 mod loop_calls;

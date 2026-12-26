@@ -159,7 +159,7 @@ fn the_tool_list_stays_the_same_when_a_run_finds_tools() {
 #[test]
 fn a_use_tool_call_is_the_call_of_the_tool_it_names() {
     let input = json!({ "name": "google__gmail_search_threads", "input": { "query": "from:bank" } });
-    let reply = crate::state::Reply { step: 0, seq: 0, blocks: vec![Block::ToolCall { id: "c1".into(), name: "use_tool".into(), input }], state: None };
+    let reply = crate::state::Reply { step: 0, seq: 0, blocks: vec![Block::ToolCall { id: "c1".into(), name: "use_tool".into(), input }], state: None, stop: "tool_use".into() };
     let calls: Vec<_> = reply.calls().into_iter().filter_map(crate::tool_registry::Call::into_tool).collect();
     assert_eq!(calls, vec![("c1".to_string(), "google__gmail_search_threads".to_string(), json!({ "query": "from:bank" }))]);
 }

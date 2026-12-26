@@ -212,6 +212,46 @@ impl Usage {
     }
 }
 
+/// Normalized provider stop classification (raw stop string is preserved on `Event::Done`).
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StopReason {
+    EndTurn,
+    ToolUse,
+    MaxTokens,
+    Refusal,
+    TransportFailure,
+    Cancelled,
+    Unknown,
+}
+
+impl StopReason {
+    /// Classify a raw or adapter-normalized stop string without erasing the original value.
+    pub fn normalize(raw: &str) -> Self {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "end_turn" | "stop" | "stop_sequence" | "completed" => Self::EndTurn,
+            "tool_use" | "tool_calls" | "function_call" => Self::ToolUse,
+            "max_tokens" | "length" | "max_output_tokens" | "incomplete" => Self::MaxTokens,
+            "refusal" | "content_filter" | "safety" | "recitation" | "prohibited_content" | "spii" => Self::Refusal,
+            "transport_failure" | "stream_error" | "network_error" => Self::TransportFailure,
+            "cancelled" | "canceled" => Self::Cancelled,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::EndTurn => "end_turn",
+            Self::ToolUse => "tool_use",
+            Self::MaxTokens => "max_tokens",
+            Self::Refusal => "refusal",
+            Self::TransportFailure => "transport_failure",
+            Self::Cancelled => "cancelled",
+            Self::Unknown => "unknown",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone)]
 pub struct ModelInfo {
     pub id: String,
@@ -219,6 +259,10 @@ pub struct ModelInfo {
     pub fixed_version: bool,
     #[serde(default)]
     pub context_window: Option<u64>,
+    /// Verified native adaptive-reasoning support for this model/adapter build.
+    /// Defaults to `None` (unknown — never inferred from parameter omission).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub native_adaptive_reasoning: Option<bool>,
 }
 
 #[derive(Serialize, Deserialize, Clone)]

@@ -76,7 +76,7 @@ async fn a_timeline_call_says_what_it_did_in_plain_words() {
     let (_, run) = s.k.start(crate::start::Start::new("mo", "read the supplier's page", crate::start::Origin::Request { by: "mo".into() })).await.unwrap();
     let mut r = s.k.read(|st| st.runs[&run].clone());
     let call = magnus_adapter_proto::Block::ToolCall { id: "c1".into(), name: "web_fetch".into(), input: serde_json::json!({ "url": "https://example.com" }) };
-    r.replies.push(crate::state::work::Reply { step: 1, seq: 1, blocks: vec![call], state: None });
+    r.replies.push(crate::state::work::Reply { step: 1, seq: 1, blocks: vec![call], state: None, stop: "tool_use".into() });
     let view = super::timeline_of(&r, false);
     let doing = &view["steps"][0]["calls"][0]["doing"];
     assert_eq!(doing.as_str(), Some(crate::tool_registry::doing_words("web_fetch").as_str()), "a step names its tool and not what it did");

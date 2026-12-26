@@ -340,7 +340,6 @@ impl Kernel {
         // refuses, which the context's app index then says.
         let tools = self.tools_for(&run).await;
         let (system, messages, relationship, personal) = self.context_with(&run).await?;
-        let chat = self.run_kind(&run.id).is_chat_turn();
         let tools_hash = {
             use sha2::Digest;
             hex::encode(&sha2::Sha256::digest(serde_json::to_vec(&tools)?)[..16])
@@ -422,9 +421,10 @@ impl Kernel {
             match out {
                 Ok(t) => {
                     self.router.record_success(&active_adapter, &active_model);
-                    let has_call = t.blocks.iter().any(|b| matches!(b, magnus_adapter_proto::Block::ToolCall { .. }));
-                    let answer: String = t
-                        .blocks
+                    let stop_raw = t.stop.clone();
+                    let blocks = crate::run::disposition::sanitize_reply_blocks(t.blocks, &stop_raw);
+                    let has_call = blocks.iter().any(|b| matches!(b, magnus_adapter_proto::Block::ToolCall { .. }));
+                    let answer: String = blocks
                         .iter()
                         .filter_map(|b| match b {
                             magnus_adapter_proto::Block::Text { text } => Some(text.as_str()),
@@ -439,7 +439,7 @@ impl Kernel {
                         Ev::ModelReply(crate::events::ModelReplyPayload {
                             run: run_id.into(),
                             step,
-                            blocks: t.blocks,
+                            blocks,
                             state: t.state,
                             usage: t.usage,
                             served_model: t.served_model,
@@ -460,20 +460,13 @@ impl Kernel {
                         self.emit("kernel", Ev::Notice { run: run_id.into(), step: step + 1, text }).await?;
                         return Ok(Flow::Continue);
                     }
-                    // A chat turn ends with its answer; non-chat runs also end inference
-                    // cleanly on a plain text response without clerical nagging (Revision 2 §1).
-                    if !has_call && chat {
-                        self.end_chat_turn(&run, answer).await?;
-                        return Ok(Flow::Stop);
-                    }
-                    if !has_call {
-                        let ev = Ev::Completed { run: run_id.into(), summary: answer, view: run.shown(), spoken: None };
-                        self.emit("kernel", ev).await?;
-                        self.on_stop(run_id, true).await;
-                        self.after_end(run_id);
-                        return Ok(Flow::Stop);
-                    }
-                    return Ok(Flow::Continue);
+                    // Converge every model reply on the unified disposition reducer (Recovery §2).
+                    let kind = self.run_kind(run_id);
+                    let updated = self.read(|s| s.runs.get(run_id).cloned()).unwrap_or_else(|| run.clone());
+                    let unproductive = crate::run::disposition::consecutive_unproductive_responses(&updated);
+                    let max_unproductive = self.cfg.outcomes.max_consecutive_unproductive_responses;
+                    let disp = crate::run::disposition::classify_model_reply(kind, &stop_raw, has_call, answer, unproductive, max_unproductive);
+                    return self.commit_disposition(&updated, disp, None).await;
                 }
                 Err(e) => {
                     self.router.record_failure(&active_adapter, &active_model, e.class);

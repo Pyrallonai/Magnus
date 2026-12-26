@@ -74,8 +74,10 @@ impl Turn {
         };
         if let Some(reason) = cand["finishReason"].as_str() {
             self.stop = Some(match reason {
+                "STOP" => "end_turn".to_string(),
                 "MAX_TOKENS" => "max_tokens".to_string(),
-                _ => "end_turn".to_string(),
+                "SAFETY" | "RECITATION" | "PROHIBITED_CONTENT" | "SPII" => "refusal".to_string(),
+                other => other.to_ascii_lowercase(),
             });
         }
         for part in cand["content"]["parts"].as_array().into_iter().flatten() {
@@ -109,11 +111,12 @@ impl Turn {
     }
 
     pub async fn emit_end(mut self, sink: &mut Sink, settings: &Value, model: &str) -> anyhow::Result<()> {
-        if !self.calls.is_empty() && self.stop.as_deref() != Some("max_tokens") {
+        let truncated_or_refused = matches!(self.stop.as_deref(), Some("max_tokens" | "refusal"));
+        if !self.calls.is_empty() && !truncated_or_refused {
             self.stop = Some("tool_use".to_string());
-        }
-        for (id, name, input) in self.calls {
-            sink.send(&Event::ToolCall { id, name, input }).await?;
+            for (id, name, input) in self.calls {
+                sink.send(&Event::ToolCall { id, name, input }).await?;
+            }
         }
         if !self.thought_parts.is_empty() || !self.call_signatures.is_empty() {
             let mut state = serde_json::Map::new();

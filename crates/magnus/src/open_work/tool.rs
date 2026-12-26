@@ -330,7 +330,7 @@ mod answer_tests {
     use magnus_adapter_proto::Block;
 
     fn reply(step: u32, text: &str) -> Reply {
-        Reply { step, seq: step as i64, blocks: vec![Block::Text { text: text.into() }], state: None }
+        Reply { step, seq: step as i64, blocks: vec![Block::Text { text: text.into() }], state: None, stop: "end_turn".into() }
     }
 
     /// Production, 2026-12-02: a turn answered, was asked where its work

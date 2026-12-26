@@ -402,7 +402,7 @@ pub(crate) fn parse_catalog(v: &Value, settings: &Value) -> Vec<ModelInfo> {
     list.iter()
         .filter_map(|m| m["id"].as_str().or_else(|| m["slug"].as_str()).or_else(|| m["name"].as_str()).or_else(|| m.as_str()))
         .map(|id| id.strip_prefix("models/").unwrap_or(id))
-        .map(|id| ModelInfo { id: id.into(), fixed_version: fixed.iter().any(|f| f == id), context_window: None })
+        .map(|id| ModelInfo { id: id.into(), fixed_version: fixed.iter().any(|f| f == id), context_window: None, native_adaptive_reasoning: None })
         .collect()
 }
 

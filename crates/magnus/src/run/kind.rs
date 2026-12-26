@@ -25,6 +25,9 @@ pub enum RunKind {
     /// asked nothing in it, and it is Magnus's own initiative, as a review
     /// is.
     WorkTurn,
+    /// A task delegated from an autonomous/unattended turn (e.g. a woken work
+    /// turn): inherits unattended classification and loop policy.
+    AutonomousTask,
     /// Work the person asked for, from a conversation or elsewhere.
     Task,
     /// A schedule's run.
@@ -102,6 +105,8 @@ impl RunKind {
             RunKind::Poll
         } else if t.schedule.is_some() {
             RunKind::Scheduled
+        } else if t.chat.as_ref().and_then(|c| c.from_run.as_deref()).filter(|parent| *parent != run).is_some_and(|parent| Self::of(s, parent).unattended()) {
+            RunKind::AutonomousTask
         } else {
             RunKind::Task
         }
@@ -149,23 +154,20 @@ impl RunKind {
     }
 
     /// Work nobody watches as it runs, whose asks expire (`unattended`): a
-    /// work turn too, which starts while the person may be away.
+    /// work turn and any child task it delegates inherit this.
     pub fn unattended(&self) -> bool {
         match self {
-            RunKind::WorkTurn => true,
+            RunKind::WorkTurn | RunKind::AutonomousTask => true,
             RunKind::SubAgent(top) => top.unattended(),
             _ => self.under_schedule() || self.is_background(),
         }
     }
 
     /// Whether the loop policy (`suggest`, `interrupt`, `act`) governs it
-    /// (#368): a review or a schedule's run, or a sub-agent of one, as its
-    /// top run is (2026-11-13-loop-policy-through-the-chain). Work the
-    /// person directed is not the loop. A work turn is the review it
-    /// replaces, so it is governed as one.
+    /// (#368): a review, schedule, work turn, or autonomous child task.
     pub fn loop_governed(&self) -> bool {
         match self {
-            RunKind::Review | RunKind::Scheduled | RunKind::WorkTurn => true,
+            RunKind::Review | RunKind::Scheduled | RunKind::WorkTurn | RunKind::AutonomousTask => true,
             RunKind::SubAgent(top) => top.loop_governed(),
             _ => false,
         }

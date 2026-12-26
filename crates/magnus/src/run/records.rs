@@ -106,25 +106,8 @@ impl Kernel {
             "task_complete" => return self.complete(run, call_id, input).await,
             "task_fail" => {
                 let reason = input["reason"].as_str().unwrap_or("no reason given").to_string();
-                self.result(rid, call_id, "Recorded.", false).await?;
-                // A failure is never silent (K24): the person's inbox says so, with the evidence, in the same write.
-                // Background work's failure is told to the run inspector, not the person (owner, 2026-11-07).
-                let mut evs = vec![("model", Ev::Failed { run: rid.into(), reason: reason.clone(), by: "model".into() })];
-                // One whose outcome returns to its thread is told there by the agent (outcomes.rs).
-                if !self.run_kind(rid).is_background() && !self.read(|s| s.outcome_return(rid)).is_some_and(|o| o.replaces_notice()) {
-                    evs.push((
-                        "kernel",
-                        self.notice_of(
-                            run,
-                            format!("Failed: {}", self.title_of(run).await),
-                            json!({ "reason": "failed", "evidence": { "reason": reason, "last_results": self.last_results(run) } }),
-                        ),
-                    ));
-                }
-                self.emit_all(evs).await?;
-                self.on_stop(rid, true).await;
-                self.after_end(rid);
-                return Ok(Flow::Stop);
+                let disp = crate::run::disposition::Disposition::AttemptFailed { reason, by: "model".into(), stop_raw: None };
+                return self.commit_disposition(run, disp, Some(call_id)).await;
             }
             "ask_principal" => {
                 let q = input["question"].as_str().unwrap_or_default().to_string();
@@ -252,68 +235,39 @@ impl Kernel {
     /// A chat turn ends with its answer and what it showed: no contract, no
     /// Done check. What it did on the way went through execute().
     pub(crate) async fn end_chat_turn(self: &Arc<Self>, run: &Run, answer: String) -> Result<()> {
-        let rid = run.id.as_str();
-        let run = self.read(|s| s.runs.get(rid).cloned()).unwrap_or_else(|| run.clone());
-        let answer = crate::open_work::chat_answer(&run, answer);
-        // What the person asked for and did not happen is in the inbox too (K24), in the same write as the turn's end.
-        // In an outcome or work turn they asked nothing: what did not happen is what the answer reports.
-        let unfinished = self.unfinished_chat_actions(&run);
-        let mut evs = vec![("kernel", Ev::Completed { run: rid.into(), summary: answer, view: run.shown(), spoken: None })];
-        if !unfinished.is_empty() && !self.run_kind(rid).server_turn() {
-            evs.push(("kernel", self.notice_of(&run, format!("Not done: {}", self.title_of(&run).await), json!({ "reason": "chat_action_failed", "evidence": unfinished }))));
-        }
-        self.emit_all(evs).await?;
-        self.on_stop(rid, true).await;
-        // A share the person asked for goes once the chat has its answer.
-        Box::pin(self.share_at_end(&run)).await;
-        self.after_end(rid);
+        let _ = self.commit_disposition(run, crate::run::disposition::Disposition::TurnEnded { answer }, None).await?;
         Ok(())
     }
 
-    /// The agent reports the work done (spec rev 147). Nothing is put to a
-    /// contract: the result carries what the record proves. The server
-    /// attaches the receipts and read-backs from the boundary log; the
-    /// agent's sources are checked against the calls it made, and its
-    /// deliverable's shape, never its content.
+    /// The agent reports the work done (spec rev 147, Recovery §2). Nothing is
+    /// put to a contract: the result carries what the record proves. The server
+    /// attaches receipts and read-backs from the boundary log; sources and
+    /// deliverable shape are verified, and a text-only deliverable succeeds
+    /// without requiring external tool calls.
     async fn complete(self: &Arc<Self>, run: &Run, call_id: &str, input: &Value) -> Result<Flow> {
         let rid = run.id.as_str();
         let view = input.get("deliverable").cloned().unwrap_or(Value::Null);
         let spoken = input["spoken"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
         let files: Vec<String> = run.outputs.iter().map(|(_, n, ..)| n.clone()).collect();
         if let Err(why) = crate::compose::validate(&view, &files) {
-            self.result(rid, call_id, format!("The deliverable was not accepted: {why}. Fix it; a retry with the same deliverable will not help."), true).await?;
+            self.result(rid, call_id, format!("The deliverable was not accepted: {why}."), true).await?;
             return Ok(Flow::Continue);
         }
         if spoken.as_ref().is_some_and(|t| t.chars().count() > crate::compose::MAX_SPOKEN) {
-            self.result(rid, call_id, format!("The spoken script is longer than {} characters; shorten it.", crate::compose::MAX_SPOKEN), true).await?;
+            self.result(rid, call_id, format!("The spoken script is longer than {} characters.", crate::compose::MAX_SPOKEN), true).await?;
             return Ok(Flow::Continue);
         }
         let sources = match crate::evidence::cited(run, &input["sources"]) {
             Ok(s) => s,
             Err(why) => {
-                self.result(rid, call_id, format!("The result was not accepted: {why}. A retry with the same sources will not help."), true).await?;
+                self.result(rid, call_id, format!("The result was not accepted: {why}."), true).await?;
                 return Ok(Flow::Continue);
             }
         };
         let summary = input["summary"].as_str().unwrap_or_default().to_string();
-        // A read-back that found something other than what was done is
-        // said back once, before the result stands (spec rev 147).
-        let differs: Vec<String> = self.read(|s| s.evidence.read_backs(rid).iter().filter(|r| r.matches == Some(false)).map(|r| r.tool.clone()).collect());
-        let mut evs = vec![];
-        if !sources.is_empty() {
-            evs.push(("model", Ev::Evidence(crate::evidence::Change::Sources { run: rid.into(), sources })));
-        }
-        evs.push(("kernel", Ev::Completed { run: rid.into(), summary, view: Some(view), spoken }));
-        let said = if differs.is_empty() {
-            "Completed. The result shows the receipts and read-backs from the record.".to_string()
-        } else {
-            format!("Completed. The result shows, under not done, that the read-back after {} did not match.", differs.join(", "))
-        };
-        self.result(rid, call_id, said, false).await?;
-        self.emit_all(evs).await?;
-        self.on_stop(rid, true).await;
-        self.after_end(rid);
-        Ok(Flow::Stop)
+        let read_back_mismatches: Vec<String> = self.read(|s| s.evidence.read_backs(rid).iter().filter(|r| r.matches == Some(false)).map(|r| r.tool.clone()).collect());
+        let env = crate::run::disposition::ResultEnvelope { deliverable: view, summary, spoken, sources, output_refs: files, read_back_mismatches };
+        self.commit_disposition(run, crate::run::disposition::Disposition::Result(Box::new(env)), Some(call_id)).await
     }
 }
 

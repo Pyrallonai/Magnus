@@ -186,9 +186,11 @@ pub async fn complete(http: &reqwest::Client, p: CompleteParams, sink: &mut Sink
             }
             if let Some(f) = c["finish_reason"].as_str() {
                 stop = match f {
+                    "stop" => "end_turn".into(),
                     "tool_calls" => "tool_use".into(),
                     "length" => "max_tokens".into(),
-                    _ => "end_turn".into(),
+                    "content_filter" => "refusal".into(),
+                    other => other.to_string(),
                 };
             }
         }
@@ -196,19 +198,22 @@ pub async fn complete(http: &reqwest::Client, p: CompleteParams, sink: &mut Sink
     if let Err((c, m)) = r {
         return fail(sink, &p.settings, &p.model, &usage, served.as_deref(), c, m).await;
     }
-    for (i, (id, name, args)) in calls.into_iter().enumerate() {
-        let input: Value = if args.trim().is_empty() {
-            json!({})
-        } else {
-            match serde_json::from_str(&args) {
-                Ok(v) => v,
-                Err(_) => {
-                    return fail(sink, &p.settings, &p.model, &usage, served.as_deref(), ErrorClass::Malformed, format!("tool call {name} has arguments that are not JSON")).await
+    if stop != "max_tokens" && stop != "refusal" {
+        for (i, (id, name, args)) in calls.into_iter().enumerate() {
+            let input: Value = if args.trim().is_empty() {
+                json!({})
+            } else {
+                match serde_json::from_str(&args) {
+                    Ok(v) => v,
+                    Err(_) => {
+                        return fail(sink, &p.settings, &p.model, &usage, served.as_deref(), ErrorClass::Malformed, format!("tool call {name} has arguments that are not JSON"))
+                            .await
+                    }
                 }
-            }
-        };
-        let id = if id.is_empty() { format!("call_{i}") } else { id };
-        sink.send(&Event::ToolCall { id, name, input }).await?;
+            };
+            let id = if id.is_empty() { format!("call_{i}") } else { id };
+            sink.send(&Event::ToolCall { id, name, input }).await?;
+        }
     }
     if !reasoning.is_empty() {
         sink.send(&Event::State { state: json!({ "reasoning_content": reasoning }) }).await?;

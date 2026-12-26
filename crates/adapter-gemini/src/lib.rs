@@ -375,7 +375,7 @@ pub(crate) fn parse_catalog(v: &Value, settings: &Value) -> Vec<ModelInfo> {
             let raw = m["name"].as_str()?;
             let id = raw.strip_prefix("models/").unwrap_or(raw);
             let ctx = m["inputTokenLimit"].as_u64();
-            Some(ModelInfo { id: id.into(), fixed_version: fixed.iter().any(|f| f == id), context_window: ctx })
+            Some(ModelInfo { id: id.into(), fixed_version: fixed.iter().any(|f| f == id), context_window: ctx, native_adaptive_reasoning: None })
         })
         .collect()
 }
