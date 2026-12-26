@@ -32,3 +32,11 @@ pub struct MemoryArchivedPayload {
     #[serde(default)]
     pub reason: String,
 }
+
+/// Durable scoped sequence watermark committed after a private memory
+/// extraction pass so restarts never re-extract already-covered turns.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub struct MemoryWatermarkPayload {
+    pub person: String,
+    pub seq: i64,
+}

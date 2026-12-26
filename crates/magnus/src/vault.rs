@@ -44,6 +44,9 @@ pub struct Vault {
     /// Set while the kill switch is engaged: nothing is read or stored, so
     /// no secret leaves and no refreshed token comes back in (B11).
     sealed: std::sync::atomic::AtomicBool,
+    /// Monotonic counter bumped on every vault write so caches that depend on
+    /// connected/lapsed sign-in status (e.g. `DueIndex`) invalidate in O(1).
+    writes: std::sync::atomic::AtomicU64,
 }
 
 /// A secret value; formatting it never prints the value.
@@ -135,7 +138,7 @@ impl Vault {
         // Sealed by a kill switch that was not released: it stays sealed,
         // even if the switch was never recorded (a crash before the record).
         let sealed = dir.join(SEALED).exists();
-        Ok(Vault { dir, cipher, lock: Mutex::new(CachedSecrets::Uncached), sealed: std::sync::atomic::AtomicBool::new(sealed) })
+        Ok(Vault { dir, cipher, lock: Mutex::new(CachedSecrets::Uncached), sealed: std::sync::atomic::AtomicBool::new(sealed), writes: std::sync::atomic::AtomicU64::new(0) })
     }
 
     /// Entries written before each was bound to its name (or restored from
@@ -246,9 +249,15 @@ impl Vault {
         Ok(entries)
     }
 
+    /// Monotonic revision counter bumped on every vault write (O(1) cache key).
+    pub(crate) fn revision(&self) -> u64 {
+        self.writes.load(std::sync::atomic::Ordering::Acquire)
+    }
+
     fn write_all(&self, cache: &mut CachedSecrets, all: &BTreeMap<String, String>) -> Result<()> {
         *cache = CachedSecrets::Uncached;
         write_private(&self.path(), &serde_json::to_vec(all)?)?;
+        self.writes.fetch_add(1, std::sync::atomic::Ordering::Release);
         if let Ok(meta) = std::fs::metadata(self.path()) {
             *cache = CachedSecrets::Loaded { stamp: stamp_of(&meta), entries: all.clone() };
         }

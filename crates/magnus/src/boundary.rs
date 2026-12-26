@@ -70,21 +70,8 @@ pub struct Action {
     pub issuer: Issuer,
 }
 
-/// Kernel-constructed single-use dispatch binding for reserved staged sends
-/// (Revision 2 §1.3). Never deserialized from routes, tools, or connectors.
-#[derive(Clone, Debug)]
-pub(crate) struct DispatchBinding {
-    pub(crate) staged_id: String,
-    pub(crate) reservation_id: String,
-    pub(crate) operation_id: String,
-    pub(crate) generation: u64,
-}
-
-impl DispatchBinding {
-    pub(crate) fn new(staged_id: String, reservation_id: String, operation_id: String, generation: u64) -> Self {
-        Self { staged_id, reservation_id, operation_id, generation }
-    }
-}
+pub(crate) use dispatch::DispatchBinding;
+mod dispatch;
 
 #[derive(Debug)]
 pub enum Verdict {
@@ -324,14 +311,15 @@ impl Kernel {
             Err(why) => return self.deny(a, "quarantine", &why, false, None).await,
         };
         let a = expanded.as_ref().unwrap_or(a);
+        let mut bound_acct: Option<crate::connectors::AccountRef> = None;
         if let Some(c) = &f.connector {
             // Compare the live definition with the pin right before acting, so
             // a definition changed after it was listed cannot run (B10).
-            let person = match self.resolve_account(&run, c, Some(&a.input)) {
+            let acct = match self.resolve_action_account(&run, c, &a.input, binding) {
                 Ok(o) => o,
-                Err(why) => return self.deny(a, "policy", &why, false, None).await,
+                Err((stage, why)) => return self.deny(a, stage, &why, false, None).await,
             };
-            if !self.signed_in(c, &person) {
+            if !self.signed_in(c, &acct) {
                 return self
                     .deny(
                         a,
@@ -345,8 +333,11 @@ impl Kernel {
                     )
                     .await;
             }
-            if let Err((why, retry)) = self.check_pin(c, &f, &person, &a.run).await {
+            if let Err((why, retry)) = self.check_pin(c, &f, &acct, &a.run).await {
                 return self.deny(a, "identify", &why, retry, None).await;
+            }
+            if binding.is_some() {
+                bound_acct = Some(acct);
             }
         }
 
@@ -368,7 +359,7 @@ impl Kernel {
         }
 
         // Where it goes, read before anything is decided; none of it reaches the model.
-        let shown = match self.destinations(a, &f, &run, &person).await {
+        let shown = match self.destinations_with_account(a, &f, &run, &person, bound_acct.as_ref()).await {
             Ok(s) => s,
             // Its why may carry what the app answered the read: the app's words.
             Err(why) => return self.deny_as(a, "destinations", &why, true, None, f.label).await,
@@ -420,11 +411,11 @@ impl Kernel {
         if let Some((_, why)) = self.halt_of(&a.run, Some(&a.tool)) {
             return self.deny(a, "credentials", &why, false, None).await;
         }
-        // The person's own sign-in (or selected account slot), or in a shared thread the workspace's, never anyone else's.
+        // The person's own sign-in (or bound/selected account slot), or in a shared thread the workspace's, never anyone else's.
         let person = match f.connector.as_ref() {
-            Some(c) => match self.resolve_account(&run, c, Some(&a.input)) {
+            Some(c) => match self.resolve_action_account(&run, c, &a.input, binding) {
                 Ok(o) => o,
-                Err(why) => return self.deny(a, "policy", &why, false, None).await,
+                Err((stage, why)) => return self.deny(a, stage, &why, false, None).await,
             },
             None => crate::connectors::AccountRef::primary(&run.person),
         };

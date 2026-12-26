@@ -5,7 +5,7 @@
 pub(crate) mod admission;
 mod agent_loop;
 pub(crate) mod auto_reasoning;
-mod compaction;
+pub(crate) mod compaction;
 #[cfg(test)]
 mod context_cost_tests;
 mod finding;
@@ -405,7 +405,7 @@ impl Kernel {
             for c in reply.calls() {
                 if let Some(r) = run.results.get(&c.id) {
                     let old = i < compacted;
-                    let mut content = vec![Block::Text { text: if old { compaction::compact(&clip(&r.text)) } else { clip(&r.text) } }];
+                    let mut content = vec![Block::Text { text: if old { compaction::compact_with_ref(&c.id, &clip(&r.text)) } else { clip(&r.text) } }];
                     if let Some(img) = r.data.as_ref().and_then(|d| d["image_b64"].as_str()).filter(|_| !old) {
                         content.push(Block::Image { media_type: crate::attachment::image_media(img).into(), data_b64: img.to_string() });
                     }

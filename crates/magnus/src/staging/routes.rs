@@ -98,6 +98,16 @@ impl Kernel {
             return Box::pin(self.resolve_planned_item(item, plan, outcome, by, scope, edited_input)).await;
         }
         let should_send = matches!(outcome, Resolution::Sent | Resolution::Edited);
+        if should_send && self.read(|s| s.staged.is_legacy_unplanned(id)) {
+            return Ok(ResolveOutcome::Conflict(json!({
+                "id": id,
+                "outcome": Value::Null,
+                "sent": false,
+                "executed": false,
+                "legacy_unplanned": true,
+                "why": "legacy unplanned send is quarantined until discarded or restaged",
+            })));
+        }
         if let Some(Value::Object(patch)) = edited_input.filter(|v| v.as_object().is_some_and(|o| !o.is_empty())) {
             let before_map = effective_fields(&item);
             let mut after_map = before_map.clone();
@@ -419,6 +429,7 @@ pub async fn list_route(
                     "created_at": item.created_at,
                     "plan": item.plan,
                     "condition": super::condition_routes::condition_view(s, item),
+                    "legacy_unplanned": s.staged.is_legacy_unplanned(&item.id),
                 })
             })
             .collect()

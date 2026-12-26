@@ -78,13 +78,13 @@ impl Kernel {
     /// versioned connection state for a conditional staged send.
     pub(crate) fn resolve_bound_sources(&self, s: &State, item: &StagedItem) -> Vec<BoundSource> {
         let Some(plan) = item.plan.as_ref() else { return Vec::new() };
-        let apps = self.reply_apps(&item.person, &item.app, plan.work.as_deref());
+        let apps = self.reply_apps_in(s, &item.person, &item.app, plan.work.as_deref());
         let mut sources = Vec::new();
-        for c in self.connectors() {
+        for c in self.connectors_in(s) {
             if !apps.iter().any(|a| crate::open_work::same_app(Some(&c.name), a)) {
                 continue;
             }
-            let account = self.watch_account(&c, &item.person).unwrap_or_else(|| crate::connectors::AccountRef::primary(&item.person));
+            let account = self.watch_account_in(s, &c, &item.person).unwrap_or_else(|| crate::connectors::AccountRef::primary(&item.person));
             let slot = account.slot_name().to_string();
             let owner = account.owner.key();
             let conn = s.connections.get(&owner, &c.name, &slot);
@@ -152,7 +152,7 @@ impl Kernel {
             owner: item.person.clone(),
             bound_sources,
             start_at: item.created_at,
-            cutoff: CutoffRule::FixedAt { at: plan.at },
+            cutoff: if plan.before_dispatch { CutoffRule::BeforeDispatch } else { CutoffRule::FixedAt { at: plan.at } },
             time_zone: tz,
             thread: plan.thread.clone(),
             participants: dests,
@@ -188,7 +188,7 @@ impl Kernel {
         for bound in &cond.bound_sources {
             let conn = s.connections.get(&cond.owner, &bound.connector, &bound.slot);
             let feed = s.observation.get(&bound.binding_id);
-            let connector_ok = self.connector(&bound.connector).is_some_and(|c| self.connected(&c, &cond.owner) && !self.lapsed(&c, &cond.owner));
+            let connector_ok = self.connector_in(s, &bound.connector).is_some_and(|c| self.connected(&c, &cond.owner) && !self.lapsed(&c, &cond.owner));
             let halted = crate::halts::may_proceed(s, &crate::halts::Subject::person_app(&cond.owner, Some(&bound.connector)), crate::halts::Phase::Call).is_some();
             let (connection_active, connection_pending, connection_generation) = if bound.adapter_kind == LEGACY_TOOL_WATCH_ADAPTER {
                 (connector_ok && !halted, false, Some(conn.map_or(0, |r| r.generation)))
@@ -377,7 +377,7 @@ impl Kernel {
             }
         };
 
-        let binding = DispatchBinding::new(fresh_item.id.clone(), reservation_id, operation_id, generation);
+        let binding = self.bind_staged_dispatch_account(&fresh_item, DispatchBinding::new(fresh_item.id.clone(), reservation_id.clone(), operation_id, generation));
         let outcome = match Box::pin(self.send_staged_with_binding(&fresh_item, by, binding)).await {
             Ok(Sent::Done) => Some(Resolution::Sent),
             Ok(Sent::Changed(_)) => Some(Resolution::Edited),
@@ -395,6 +395,35 @@ impl Kernel {
             if let Err(e) = self.emit("kernel", Ev::Staged(change)).await {
                 tracing::warn!("conditional send {} resolution not recorded: {e:#}", fresh_item.id);
             }
+        } else {
+            // Confirmed non-execution: cancel the unused reservation and hold visibly.
+            // Uncertain execution (`is_dispatch_unresolved`) stays open for reconciliation.
+            let sid = fresh_item.id.clone();
+            let rid = reservation_id.clone();
+            let deadline_at = fresh_item.condition_deadline.or_else(|| fresh_item.plan.as_ref().map(|p| conditional_deadline(p.at))).unwrap_or(now);
+            let _ = self
+                .try_emit_all::<(), ()>(|s| {
+                    let Some(cur) = s.staged.get(&sid) else { return CheckedPlan::Replay(()) };
+                    if cur.resolution.is_some() || is_dispatch_unresolved(s, cur) {
+                        return CheckedPlan::Replay(());
+                    }
+                    let mut evs = Vec::new();
+                    if cur.reservation.as_ref().is_some_and(|r| r.reservation_id == rid && !r.cancelled) {
+                        evs.push((
+                            "kernel".into(),
+                            Ev::Staged(Change::ReservationCancelled { id: sid.clone(), reservation_id: rid.clone(), reason: "dispatch_not_executed".into(), at: Utc::now() }),
+                        ));
+                    }
+                    if cur.plan.as_ref().is_some_and(|p| p.hold.is_none()) {
+                        evs.push(("kernel".into(), Ev::Staged(Change::Held { id: sid.clone(), reason: "dispatch_failed".into(), held_at: Utc::now(), deadline_at })));
+                    }
+                    if evs.is_empty() {
+                        CheckedPlan::Replay(())
+                    } else {
+                        CheckedPlan::Emit(evs, ())
+                    }
+                })
+                .await;
         }
     }
 }

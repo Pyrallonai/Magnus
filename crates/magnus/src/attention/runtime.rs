@@ -204,8 +204,102 @@ impl Kernel {
         }
     }
 
-    /// Drain eligible pending durable deliveries from the ordered `DueIndex`
-    /// (`RegisteredReply` before `AmbientBatch`, Revision 2 §2.2–§2.3).
+    /// Return a cached rebuildable `DueIndex` covering `RegisteredReply`,
+    /// `WaitDue`, `AmbientBatch`, `Initiative`, and `Poll` entries, rebuilt
+    /// only when the event log sequence or people/connector set changes.
+    pub(crate) fn due_index_snapshot(&self) -> super::DueIndex {
+        let seq = self.last_seq();
+        let people = self.people().ids();
+        let connectors = self.connectors();
+        let vault_rev = self.vault.revision();
+        let key = (seq, people.len(), connectors.len(), vault_rev);
+        {
+            let guard = self.due_index_cache.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.0 == key {
+                return guard.1.clone();
+            }
+        }
+        let init_map: BTreeMap<String, Option<DateTime<Utc>>> =
+            self.initiative_states.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), v.next_eligible_at)).collect();
+        let idx = self.read(|s| {
+            let mut idx = s.attention.rebuild_due_index();
+            if self.cfg.proactive.on {
+                // Index Poll deadlines only for connected, non-halted (person × connector × watch)
+                // so unconnected apps never pin next_sweep_wait to 500ms or trigger vault scans.
+                for c in &connectors {
+                    let watches: Vec<_> = c.watch.iter().filter(|w| w.poll_minutes.is_some()).collect();
+                    if watches.is_empty() {
+                        continue;
+                    }
+                    for person in &people {
+                        let held_all = crate::halts::may_proceed(s, &crate::halts::Subject::person_app(person, None), crate::halts::Phase::Call).is_some();
+                        let held_app = crate::halts::may_proceed(s, &crate::halts::Subject::person_app(person, Some(&c.name)), crate::halts::Phase::Call).is_some();
+                        if held_all || held_app || !self.connected(c, person) || self.watch_account_in(s, c, person).is_none() {
+                            continue;
+                        }
+                        for w in &watches {
+                            let mins = w.poll_minutes.unwrap_or(1).max(1) as i64;
+                            let target = format!("{}\0{}", c.name, w.tool);
+                            let eligible_at = s.watch.last_polled(person, &c.name, &w.tool).map(|t| t + Duration::minutes(mins)).unwrap_or(DateTime::UNIX_EPOCH);
+                            idx.insert(super::DueEntry { eligible_at, owner: person.clone(), kind: DueKind::Poll, target, generation: 0 });
+                        }
+                    }
+                }
+                // Index Initiative windows for active non-halted people from cadence + backoff state.
+                for person in &people {
+                    let held = crate::halts::may_proceed(s, &crate::halts::Subject::new_work(person), crate::halts::Phase::Start).is_some();
+                    if held || s.reviewing(person) {
+                        continue;
+                    }
+                    let prefs = s.identity.preferences_of(person).unwrap_or(&serde_json::Value::Null);
+                    let st = crate::proactive::settings(&self.cfg.proactive, prefs);
+                    let cadence_next = s.inbox.reviews_last().get(person).map(|t| *t + Duration::minutes(i64::from(st.every_minutes.max(1))));
+                    let backoff_next = init_map.get(person).copied().flatten();
+                    let raw_eligible = match (cadence_next, backoff_next) {
+                        (Some(c), Some(b)) => c.max(b),
+                        (Some(c), None) => c,
+                        (None, Some(b)) => b,
+                        (None, None) => DateTime::UNIX_EPOCH,
+                    };
+                    let now_ref = Utc::now();
+                    let today = crate::proactive::day_key(now_ref, st.tz);
+                    let overnight_done = s.inbox.reviews_overnight().get(person).map(String::as_str) == Some(today.as_str());
+                    let eligible_at = match crate::proactive::window_next_start(raw_eligible.max(now_ref), st.tz, st.working) {
+                        Some(next_work) if overnight_done => next_work,
+                        _ => raw_eligible,
+                    };
+                    idx.insert(super::DueEntry { eligible_at, owner: person.clone(), kind: DueKind::Initiative, target: "cadence".into(), generation: 0 });
+                }
+            }
+            idx
+        });
+        let mut guard = self.due_index_cache.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = (key, idx.clone());
+        idx
+    }
+
+    /// Return `(person, connector_name, tool_name)` tuples whose `DueKind::Poll`
+    /// entry in the cached `DueIndex` is eligible at or before `now`.
+    pub(crate) fn due_polls(&self, now: DateTime<Utc>) -> Vec<(String, String, String)> {
+        self.due_index_snapshot()
+            .due_at(now)
+            .into_iter()
+            .filter(|e| e.kind == DueKind::Poll)
+            .filter_map(|e| {
+                let (app, tool) = e.target.split_once('\0')?;
+                Some((e.owner, app.to_string(), tool.to_string()))
+            })
+            .collect()
+    }
+
+    /// Return owners whose `DueKind::Initiative` entry in the cached `DueIndex`
+    /// is eligible at or before `now`.
+    pub(crate) fn due_initiatives(&self, now: DateTime<Utc>) -> std::collections::BTreeSet<String> {
+        self.due_index_snapshot().due_at(now).into_iter().filter(|e| e.kind == DueKind::Initiative).map(|e| e.owner).collect()
+    }
+
+    /// Drain eligible pending durable deliveries and due waits from the ordered
+    /// `DueIndex` (`RegisteredReply` -> `WaitDue` -> `AmbientBatch`, Revision 2 §2.2–§2.3).
     /// Links whose launch is deferred by capacity or active review remain
     /// `Pending` in `s.attention` across subsequent empty provider pages.
     pub(crate) async fn drain_pending_deliveries(self: &Arc<Self>, now: DateTime<Utc>) {
@@ -213,24 +307,35 @@ impl Kernel {
             return;
         }
         let gather = self.cfg.proactive.arrival_gather_minutes.unwrap_or(crate::wake_budget::ARRIVAL_GATHER_MINUTES);
-        let (reply_groups, ambient_groups): (Vec<ReplyGroup>, Vec<AmbientGroup>) = self.read(|s| {
-            let idx = s.attention.rebuild_due_index();
-            let due = idx.due_at(now);
+        let idx = self.due_index_snapshot();
+        let due = idx.due_at(now);
+        let (reply_groups, wait_due, ambient_groups): (Vec<ReplyGroup>, Vec<(String, String)>, Vec<AmbientGroup>) = self.read(|s| {
             let mut reply_map: BTreeMap<(String, String), Vec<DeliveryItem>> = BTreeMap::new();
+            let mut waits_due: Vec<(String, String)> = Vec::new();
             let mut ambient_owners: BTreeSet<String> = BTreeSet::new();
             for entry in due {
-                let Some(item) = s.attention.link(&entry.target) else { continue };
-                if item.state != DeliveryState::Pending {
-                    continue;
-                }
                 match entry.kind {
                     DueKind::RegisteredReply => {
-                        reply_map.entry((item.owner.clone(), item.target_id.clone())).or_default().push(item.clone());
+                        let Some(item) = s.attention.link(&entry.target) else { continue };
+                        if item.state == DeliveryState::Pending {
+                            reply_map.entry((item.owner.clone(), item.target_id.clone())).or_default().push(item.clone());
+                        }
+                    }
+                    DueKind::WaitDue => {
+                        if let Some(w) = s.attention.wait(&entry.target).filter(|w| w.active && w.generation == entry.generation) {
+                            let not_woken = s.open_work.get(&w.objective_id).is_some_and(|i| i.status.open() && !i.woken.contains(&crate::open_work::Why::Due));
+                            if not_woken && !s.reviewing(&w.owner) {
+                                waits_due.push((w.owner.clone(), w.objective_id.clone()));
+                            }
+                        }
                     }
                     DueKind::AmbientBatch => {
-                        ambient_owners.insert(item.owner.clone());
+                        let Some(item) = s.attention.link(&entry.target) else { continue };
+                        if item.state == DeliveryState::Pending {
+                            ambient_owners.insert(item.owner.clone());
+                        }
                     }
-                    _ => {}
+                    DueKind::Initiative | DueKind::Poll => {}
                 }
             }
             let replies = reply_map.into_iter().map(|((owner, target), items)| (owner, target, items)).collect();
@@ -244,7 +349,7 @@ impl Kernel {
                     ambient.push((owner, items));
                 }
             }
-            (replies, ambient)
+            (replies, waits_due, ambient)
         });
 
         for (owner, work_id, items) in reply_groups {
@@ -252,6 +357,11 @@ impl Kernel {
             let claim = build_claim(&owner, &items, now);
             let why = crate::open_work::Why::Replied;
             let _ = self.start_review_with_delivery(&owner, crate::open_work::reason(&work_id, why), None, Some((work_id, why)), Some(refs), Some(claim)).await;
+        }
+
+        for (owner, work_id) in wait_due {
+            let why = crate::open_work::Why::Due;
+            let _ = self.start_review_with_delivery(&owner, crate::open_work::reason(&work_id, why), None, Some((work_id, why)), None, None).await;
         }
 
         for (owner, items) in ambient_groups {
@@ -263,15 +373,16 @@ impl Kernel {
         }
     }
 
-    /// Compute the next wakeup duration for `Kernel::sweep` using the ordered
-    /// `DueIndex` plus active timers/schedules/plans, bounded to `[min_tick, max_recovery]`.
+    /// Compute the next wakeup duration for `Kernel::sweep` using the cached
+    /// ordered `DueIndex` plus active timers/schedules/plans, bounded to `[min_tick, max_recovery]`.
     pub(crate) fn next_sweep_wait(&self, now: DateTime<Utc>, min_tick: std::time::Duration, max_recovery: std::time::Duration) -> std::time::Duration {
+        let indexed_next = self.due_index_snapshot().next_wake_at();
         let earliest = self.read(|s| {
             // Active running runs or active due items stay responsive at min_tick.
             if s.runs.values().any(|r| r.status == Status::Running) {
                 return Some(now);
             }
-            let mut next: Option<DateTime<Utc>> = s.attention.rebuild_due_index().next_wake_at();
+            let mut next: Option<DateTime<Utc>> = indexed_next;
             let mut consider = |t: DateTime<Utc>| {
                 next = Some(match next {
                     Some(cur) => cur.min(t),
@@ -330,10 +441,24 @@ impl Kernel {
         let Some((person, empty, cadence_minutes)) = info else { return };
         let max_intervals = self.cfg.proactive.capacity.empty_window_max_intervals;
         self.initiative_states.lock().unwrap_or_else(|e| e.into_inner()).entry(person).or_default().record_yield(now, empty, cadence_minutes, max_intervals);
+        self.due_index_cache.lock().unwrap_or_else(|e| e.into_inner()).0 .0 = -1;
+    }
+
+    /// Advance `InitiativeState` after an idle cadence check with unchanged state
+    /// so `DueIndex` schedules the next check instead of pinning `next_sweep_wait` to 500ms.
+    pub(crate) fn record_initiative_idle(&self, person: &str, now: DateTime<Utc>) {
+        let cadence_minutes = self.read(|s| {
+            let prefs = s.identity.preferences_of(person).unwrap_or(&serde_json::Value::Null);
+            crate::proactive::settings(&self.cfg.proactive, prefs).every_minutes
+        });
+        let max_intervals = self.cfg.proactive.capacity.empty_window_max_intervals;
+        self.initiative_states.lock().unwrap_or_else(|e| e.into_inner()).entry(person.to_string()).or_default().record_yield(now, true, cadence_minutes, max_intervals);
+        self.due_index_cache.lock().unwrap_or_else(|e| e.into_inner()).0 .0 = -1;
     }
 
     /// Reset `InitiativeState` backoff when a new connection or durable batch arrives.
     pub(crate) fn reset_initiative_scope(&self, person: &str, now: DateTime<Utc>) {
         self.initiative_states.lock().unwrap_or_else(|e| e.into_inner()).entry(person.to_string()).or_default().reset_for_new_scope(now);
+        self.due_index_cache.lock().unwrap_or_else(|e| e.into_inner()).0 .0 = -1;
     }
 }

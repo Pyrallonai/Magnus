@@ -133,8 +133,14 @@ impl Kernel {
     /// Make one read for a person, authorised as the gate authorises any
     /// call, and return its answer.
     pub(crate) async fn authorised_read(&self, r: SideRead<'_>) -> Result<Value, Refused> {
+        self.authorised_read_for(r, None).await
+    }
+
+    /// Same as [`Self::authorised_read`], but when `bound_account` is `Some`,
+    /// reads strictly through that bound account without calling `resolve_account`.
+    pub(crate) async fn authorised_read_for(&self, r: SideRead<'_>, bound_account: Option<&crate::connectors::AccountRef>) -> Result<Value, Refused> {
         let rf = facts(self, &format!("{}__{}", r.app, r.read));
-        self.read_as(r, rf).await
+        self.read_as(r, rf, bound_account).await
     }
 
     /// The login a connected password manager holds for a site, read for
@@ -170,22 +176,23 @@ impl Kernel {
             issuer: Issuer::Model,
         };
         let within = Within { run: &r, action: &action, prefix: "password_manager", stage: "password_manager", what: "password manager read" };
-        self.read_as(SideRead { person: &p, app, read: tool, args, within: Some(within) }, rf).await
+        self.read_as(SideRead { person: &p, app, read: tool, args, within: Some(within) }, rf, None).await
     }
 
-    async fn read_as(&self, r: SideRead<'_>, rf: Option<Facts>) -> Result<Value, Refused> {
+    async fn read_as(&self, r: SideRead<'_>, rf: Option<Facts>, bound_account: Option<&crate::connectors::AccountRef>) -> Result<Value, Refused> {
         let name = format!("{}__{}", r.app, r.read);
         let run = r.within.as_ref().map(|w| w.run);
         self.read(|s| precheck(s, r.person, rf.as_ref(), run))?;
         let Some(rf) = rf else { return Err(Refused::Unknown) };
         let Some(c) = rf.connector.clone() else { return Err(Refused::Unknown) };
         let run_id = run.map_or("", |r| r.id.as_str());
-        // Whose sign-in it reads through: the action's account, or in a
-        // shared thread the workspace's; with no action, the account their
-        // watches read (`watch_account`).
-        let owner = match &r.within {
-            Some(w) => self.resolve_account(w.run, &c, Some(&w.action.input)).map_err(Refused::Denied)?,
-            None => self.watch_account(&c, &r.person.id).ok_or(Refused::NotConnected)?,
+        // Whose sign-in it reads through: explicit bound account when present,
+        // else the action's account, or in a shared thread the workspace's;
+        // with no action, the account their watches read (`watch_account`).
+        let owner = match (bound_account, &r.within) {
+            (Some(acct), _) => acct.clone(),
+            (None, Some(w)) => self.resolve_account(w.run, &c, Some(&w.action.input)).map_err(Refused::Denied)?,
+            (None, None) => self.watch_account(&c, &r.person.id).ok_or(Refused::NotConnected)?,
         };
         self.check_pin(&c, &rf, &owner, run_id).await.map_err(|(why, _)| Refused::Pin(why))?;
         let judged = judge(&self.read(|s| s.org.policies().clone()), r.person, &rf, run)?;

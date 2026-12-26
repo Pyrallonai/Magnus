@@ -179,7 +179,7 @@ async fn stage_conditional_item(k: &crate::kernel::Kernel, at: DateTime<Utc>) ->
         resolution: None,
         grant_id: None,
         hash: Some("h_cond_1".into()),
-        plan: Some(Plan { at, unless_reply: true, thread: Some("thr_1".into()), work: Some("w1".into()), approved_by: None, hold: None }),
+        plan: Some(Plan { at, unless_reply: true, thread: Some("thr_1".into()), work: Some("w1".into()), approved_by: None, hold: None, before_dispatch: false }),
         revision: 0,
         condition: None,
         condition_deadline: None,
@@ -478,4 +478,102 @@ async fn verify_dispatch_fence_rejects_stale_generation_and_active_gaps_and_pers
         .await
         .expect("reconnect");
     assert!(srv.k.read(|s| crate::staging::verify_dispatch_fence(s, &binding)).is_err(), "stale generation must fail dispatch fence");
+    // Bound outbound dispatch rejects stale generation without falling back to default account.
+    assert!(srv.k.resolve_bound_dispatch_account("mo", "gmail", "primary", Some(1)).is_err(), "stale outbound generation must be rejected without default fallback");
+    assert!(srv.k.resolve_bound_dispatch_account("mo", "gmail", "primary", Some(2)).is_ok());
+}
+
+#[tokio::test]
+async fn legacy_unplanned_is_quarantined_and_before_dispatch_builds_before_dispatch_cutoff() {
+    use crate::events::Ev;
+    use crate::staging::Change;
+    let srv = crate::admin_app::tests::server_with("", |_| axum::Router::new()).await;
+    let at = Utc::now() + Duration::hours(1);
+
+    // 1. Plan::before_dispatch == true constructs CutoffRule::BeforeDispatch.
+    let bd_id = stage_conditional_item(&srv.k, at).await;
+    let mut bd_item = srv.k.read(|s| s.staged.get(&bd_id).cloned()).unwrap();
+    bd_item.id = "st_bd_1".into();
+    if let Some(p) = bd_item.plan.as_mut() {
+        p.before_dispatch = true;
+    }
+    srv.k.emit("kernel", Ev::Staged(Change::Created(Box::new(bd_item)))).await.unwrap();
+    let cond = srv.k.read(|s| s.staged.get("st_bd_1").and_then(|i| srv.k.build_reply_condition_bound(s, i, 0))).expect("bound condition");
+    assert_eq!(cond.cutoff, CutoffRule::BeforeDispatch, "before_dispatch plan must produce CutoffRule::BeforeDispatch");
+
+    // 2. Historical Change::Unplanned puts the item into quarantine: plain Sent conflicts, Discarded clears it.
+    let leg_id = stage_conditional_item(&srv.k, at).await;
+    srv.k.emit("kernel", Ev::Staged(Change::Unplanned { id: leg_id.clone() })).await.unwrap();
+    assert!(srv.k.read(|s| s.staged.is_legacy_unplanned(&leg_id)));
+    let blocked = srv.k.resolve_staged_checked(&leg_id, Resolution::Sent, "person:mo", None, None).await.unwrap();
+    assert!(matches!(blocked, crate::staging::routes::ResolveOutcome::Conflict(_)), "legacy unplanned item must be quarantined against plain Sent");
+    let discarded = srv.k.resolve_staged_checked(&leg_id, Resolution::Discarded, "person:mo", None, None).await.unwrap();
+    assert!(matches!(discarded, crate::staging::routes::ResolveOutcome::Ok(_)));
+    assert!(!srv.k.read(|s| s.staged.is_legacy_unplanned(&leg_id)));
+
+    // 3. Invalid slot strings (e.g. human-readable display labels) must be rejected, never mapped to primary.
+    assert!(srv.k.resolve_bound_dispatch_account("mo", "gmail", "sam@work.com", None).is_err(), "display label must not silently map to primary");
+
+    // 4. An intent whose recorded result has status == "unknown" must remain unresolved.
+    let unk_id = stage_conditional_item(&srv.k, at).await;
+    let unk_run = srv.k.read(|s| s.staged.get(&unk_id).unwrap().run.clone());
+    let task_ev: Ev = serde_json::from_value(serde_json::json!({
+        "kind": "task_created", "task": "t_unk", "run": unk_run, "person": "mo", "text": "send",
+        "config": { "adapter": "anthropic", "model": "m", "max_retries": 0, "max_tokens": 128,
+            "budget": { "max_usd": 1.0, "max_actions": 5, "max_model_calls": 5 },
+            "verifier": false, "instructions": "", "harness": "" }
+    }))
+    .unwrap();
+    srv.k.emit("person:mo", task_ev).await.unwrap();
+    srv.k
+        .emit(
+            "kernel",
+            Ev::Intent(crate::events::IntentPayload {
+                run: unk_run.clone(),
+                call_id: "c_unk".into(),
+                step_id: "s_unk".into(),
+                key: "k_unk".into(),
+                tool: "gmail__send_message".into(),
+                input: serde_json::json!({}),
+                issuer: "model".into(),
+            }),
+        )
+        .await
+        .unwrap();
+    srv.k
+        .emit(
+            "kernel",
+            Ev::ToolResult {
+                run: unk_run,
+                call_id: "c_unk".into(),
+                key: Some("k_unk".into()),
+                status: "unknown".into(),
+                text: "network lost".into(),
+                is_error: true,
+                label: crate::tools::Label { untrusted: false, private: false },
+                data: None,
+                sources: vec![],
+                check: false,
+            },
+        )
+        .await
+        .unwrap();
+    srv.k
+        .emit(
+            "kernel",
+            Ev::Staged(Change::DispatchAttempted {
+                id: unk_id.clone(),
+                reservation_id: "resv_unk".into(),
+                operation_id: "op_unk".into(),
+                attempt_generation: 1,
+                intent_key: "k_unk".into(),
+                at: Utc::now(),
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(
+        srv.k.read(|s| crate::staging::condition_routes::is_dispatch_unresolved(s, s.staged.get(&unk_id).unwrap())),
+        "unknown dispatch outcome must remain unresolved and block retry/cancellation"
+    );
 }

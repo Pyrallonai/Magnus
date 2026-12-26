@@ -69,6 +69,10 @@ pub struct Plan {
     /// Set once unattended automatic release is suspended on a conditional plan.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub hold: Option<PlanHold>,
+    /// True when the person requested "no reply before dispatch" rather than a
+    /// fixed cutoff at `at` (maps to `CutoffRule::BeforeDispatch`, Revision 2 §1.2).
+    #[serde(default)]
+    pub before_dispatch: bool,
 }
 
 impl super::Ledger {
@@ -79,8 +83,41 @@ impl super::Ledger {
 
     /// The person's open plans a reply stops, staged at or before `before`.
     /// Held conditional plans remain stoppable by a late qualifying reply.
-    fn stoppable(&self, person: &str, before: DateTime<Utc>) -> Vec<StagedItem> {
+    /// Open conditional (`unless_reply`) plans created at or before `before`.
+    pub(crate) fn stoppable(&self, person: &str, before: DateTime<Utc>) -> Vec<StagedItem> {
         self.items.values().filter(|i| i.person == person && i.resolution.is_none() && i.created_at <= before && i.plan.as_ref().is_some_and(|p| p.unless_reply)).cloned().collect()
+    }
+
+    /// Pure match of stoppable conditional plans against `news` and matched
+    /// open-work `replied` pairs, returning `(staged_id, work_id, fresh_source_id)`.
+    pub(crate) fn matching_plan_hits(
+        &self,
+        person: &str,
+        app: &str,
+        news: &[(String, Value)],
+        replied: &[(String, String)],
+        before: DateTime<Utc>,
+    ) -> Vec<(String, Option<String>, String)> {
+        let mut out = Vec::new();
+        for item in self.stoppable(person, before) {
+            let Some(plan) = &item.plan else { continue };
+            let from: Vec<&str> = item.provenance.iter().map(|p| p.destination.as_str()).collect();
+            let own = || {
+                crate::open_work::same_app(Some(&item.app), app)
+                    .then(|| {
+                        news.iter().find(|(_, new)| {
+                            (plan.thread.is_some() && crate::open_work::is_reply(new, plan.thread.as_deref(), "")) || from.iter().any(|f| crate::open_work::is_reply(new, None, f))
+                        })
+                    })
+                    .flatten()
+                    .map(|(id, _)| id.clone())
+            };
+            let by_work = plan.work.as_ref().and_then(|w| replied.iter().find(|(r, _)| r == w)).map(|(_, f)| f.clone());
+            if let Some(fresh) = by_work.or_else(own) {
+                out.push((item.id.clone(), plan.work.clone(), fresh));
+            }
+        }
+        out
     }
 
     /// The open plans that carry on `work`.
@@ -144,6 +181,7 @@ impl Kernel {
             return no(format!("at is more than {PLAN_AHEAD_MAX_DAYS} days away"));
         }
         let unless_reply = a.input["unless_reply"].as_bool().unwrap_or(false);
+        let before_dispatch = unless_reply && a.input["before_dispatch"].as_bool().unwrap_or(false);
         let thread = a.input["thread"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
         let work = self.plan_work(&run, a.input["work"].as_str());
         if unless_reply && self.reply_apps(&run.person, &f.app, work.as_deref()).is_empty() {
@@ -162,7 +200,7 @@ impl Kernel {
         if unless_reply && !waits && dests.is_empty() && thread.is_none() {
             return no("nothing says whose reply stops it: give the thread, or record the work it carries on as waiting on that reply".into());
         }
-        let plan = Plan { at, unless_reply, thread, work, approved_by: None, hold: None };
+        let plan = Plan { at, unless_reply, thread, work, approved_by: None, hold: None, before_dispatch };
         let words = plan_words(&plan);
         let id = self.stage_item(&send, &run, &f, shown.as_ref(), StageMeta { kind, dests: &dests, reason: PLANNED, plan: Some(plan) }).await?;
         if unless_reply {
@@ -196,16 +234,22 @@ impl Kernel {
     }
 
     /// Whether one of the person's apps named `app` is watched by a poll.
-    fn watched_app(&self, person: &str, app: &str) -> bool {
+    fn watched_app_in(&self, s: &crate::state::State, person: &str, app: &str) -> bool {
         self.cfg.proactive.on
-            && self.connectors().iter().any(|c| crate::open_work::same_app(Some(&c.name), app) && self.connected(c, person) && c.watch.iter().any(|w| w.poll_minutes.is_some()))
+            && self.connectors_in(s).iter().any(|c| crate::open_work::same_app(Some(&c.name), app) && self.connected(c, person) && c.watch.iter().any(|w| w.poll_minutes.is_some()))
     }
 
     /// The watched apps a reply that stops a plan comes in: its own app,
     /// and the one its open work waits in.
     pub(super) fn reply_apps(&self, person: &str, app: &str, work: Option<&str>) -> Vec<String> {
-        let waits = work.and_then(|w| self.read(|s| s.open_work.get(w).and_then(|i| i.waiting_app.clone())));
-        let mut apps: Vec<String> = [Some(app.to_string()), waits].into_iter().flatten().filter(|a| self.watched_app(person, a)).collect();
+        self.read(|s| self.reply_apps_in(s, person, app, work))
+    }
+
+    /// Same as [`Self::reply_apps`] when the caller already holds a `State`
+    /// read guard (avoids nested `Kernel::read`).
+    pub(super) fn reply_apps_in(&self, s: &crate::state::State, person: &str, app: &str, work: Option<&str>) -> Vec<String> {
+        let waits = work.and_then(|w| s.open_work.get(w).and_then(|i| i.waiting_app.clone()));
+        let mut apps: Vec<String> = [Some(app.to_string()), waits].into_iter().flatten().filter(|a| self.watched_app_in(s, person, a)).collect();
         apps.dedup();
         apps
     }
@@ -234,11 +278,11 @@ impl Kernel {
                 Ok(Sent::Changed(_)) => Change::Resolved { id, outcome: Resolution::Edited, by: "kernel".into(), grant_id: None },
                 Ok(Sent::NotDone(why)) => {
                     tracing::warn!("planned send {id} did not go: {why}");
-                    Change::Unplanned { id }
+                    Change::Held { id, reason: "send_failed".into(), held_at: now, deadline_at: plan.at }
                 }
                 Err(e) => {
                     tracing::warn!("planned send {id} did not go: {e:#}");
-                    Change::Unplanned { id }
+                    Change::Held { id, reason: "send_failed".into(), held_at: now, deadline_at: plan.at }
                 }
             };
             if let Err(e) = self.emit("kernel", Ev::Staged(change)).await {
@@ -252,6 +296,7 @@ impl Kernel {
     /// its own thread or from one of its recipients. Returns the open work
     /// each stopped plan carries on, with the new item's id. An error when
     /// one could not be stopped: these items are to be matched again.
+    #[cfg(test)]
     pub(crate) async fn plans_replied(
         &self,
         person: &str,
@@ -410,7 +455,7 @@ mod tests {
     }
 
     fn plan(at: DateTime<Utc>) -> Plan {
-        Plan { at, unless_reply: true, thread: Some("18c2".into()), work: Some("work_1".into()), approved_by: None, hold: None }
+        Plan { at, unless_reply: true, thread: Some("18c2".into()), work: Some("work_1".into()), approved_by: None, hold: None, before_dispatch: false }
     }
 
     #[test]

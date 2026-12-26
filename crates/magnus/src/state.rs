@@ -53,6 +53,8 @@ pub struct State {
     pub prefetches: HashMap<String, (String, i64, crate::tools::Label)>,
     pub memory_superseded: HashMap<String, String>,
     pub memory_archived: HashSet<String>,
+    /// Durable per-person sequence watermark committed after memory extraction (`Ev::MemoryWatermark`).
+    pub memory_watermarks: std::collections::BTreeMap<String, i64>,
     pub outcomes: crate::outcomes::Ledger,
     pub local: crate::local::Ledger,
     pub artifacts: crate::artifact::Ledger,
@@ -429,6 +431,10 @@ impl State {
             }
             Ev::MemoryArchived(p) => {
                 self.memory_archived.insert(p.id.clone());
+            }
+            Ev::MemoryWatermark(p) => {
+                let entry = self.memory_watermarks.entry(p.person.clone()).or_insert(0);
+                *entry = (*entry).max(p.seq);
             }
             Ev::PrefetchRecorded(crate::events::PrefetchRecordedPayload { run, person, label, .. }) => {
                 self.prefetches.insert(run.clone(), (person.clone(), e.seq, *label));

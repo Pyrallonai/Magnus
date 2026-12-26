@@ -4,7 +4,7 @@
 //! schedules, each kind offered as one tool of several actions; then
 //! `find_tools` and `use_tool`.
 use super::run_tools::component;
-use super::{Class, Decl, Describe, Exec, Offer, Taint};
+use super::{Class, Decl, Describe, Exec, Need, Offer, Taint};
 use crate::tools::{obj, Audience, Label, Risk};
 use crate::tools_core::Op;
 use serde_json::{json, Value};
@@ -93,7 +93,15 @@ pub(super) static DECLS: &[Decl] = &[
         Class::new("apps", Risk::Read, Label::PRINCIPAL, Audience::Private),
         Exec::Core(Op::FindTools),
         Offer::FindTools,
-        |_| json!({ "type": "object", "properties": { "query": { "type": "string" } }, "required": ["query"] }),
+        |_| json!({ "type": "object", "properties": { "query": { "type": "string" }, "cursor": { "type": "integer" }, "known_revs": { "type": "object" } }, "required": ["query"] }),
+    ),
+    // Reopen any byte range of an earlier compacted tool result in this run without re-running the tool.
+    Decl::tool(
+        "read_result",
+        Class::new("evidence", Risk::Read, Label::PRINCIPAL, Audience::Private),
+        Exec::Core(Op::ReadResult),
+        Offer::Run(Need::Always),
+        |_| json!({ "type": "object", "properties": { "call_id": { "type": "string" }, "offset": { "type": "integer" }, "limit": { "type": "integer" } }, "required": ["call_id"] }),
     ),
     // A found tool is called through this, so the tool list a run started
     // with stays the same and the provider's cache of it holds.

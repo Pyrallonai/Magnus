@@ -115,8 +115,8 @@ pub struct Kernel {
     pub(crate) pending_tool_refreshes: Mutex<HashMap<String, (String, crate::connectors::AccountRef)>>,
     /// In-flight background `tools/list` refreshes keyed by `account.name(connector)`.
     pub(crate) refreshing_tools: Mutex<HashSet<String>>,
-    /// Per-person committed `last_seq` watermark for scoped memory extraction (`run/memory.rs`).
-    pub(crate) memory_watermarks: Mutex<HashMap<String, i64>>,
+    /// Cached rebuildable ordered `DueIndex` keyed by `(state_seq, people_len, connectors_len, vault_rev)`.
+    pub(crate) due_index_cache: Mutex<((i64, usize, usize, u64), crate::attention::DueIndex)>,
 }
 
 impl Kernel {
@@ -196,7 +196,7 @@ impl Kernel {
             initiative_states: Mutex::new(HashMap::new()),
             pending_tool_refreshes: Mutex::new(HashMap::new()),
             refreshing_tools: Mutex::new(HashSet::new()),
-            memory_watermarks: Mutex::new(HashMap::new()),
+            due_index_cache: Mutex::new(((-1, 0, 0, 0), crate::attention::DueIndex::default())),
             cfg,
         });
         k.emit("kernel", Ev::KernelBoot { version: HARNESS_VERSION.into(), pid: std::process::id(), instructions: crate::run::instructions_version() }).await?;
@@ -532,6 +532,7 @@ impl Kernel {
     pub async fn sweep(self: Arc<Self>) {
         loop {
             let now = chrono::Utc::now();
+            self.reconcile_pending_connections().await;
             // People's schedules (`schedule_sweep`).
             self.sweep_schedules(now).await;
             let (running, due): (Vec<String>, Vec<(String, u32)>) = self.read(|s| {

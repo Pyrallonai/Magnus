@@ -45,11 +45,7 @@ event shared::Change::RoutineSkipped # retired
 event shared::Change::RoutineStopped # retired
 event shared::Change::TeamAdmin # retired
 event shared::Change::TeamAdminsSeeded # retired
-
-# Known open production-wiring gaps (to be removed as each gap is closed)
-event attention::Change::WaitChanged # gap: open_work emitter pending
-kernel Kernel::reconcile_pending_connection # gap: startup/sweep caller pending
-kernel Kernel::switch_default_account # gap: default-slot route caller pending
+event staging::Change::Unplanned # retired
 
 # Existing library helpers called by external integration suites (tests/)
 kernel Kernel::active_owners # test-api

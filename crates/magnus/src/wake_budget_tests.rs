@@ -195,4 +195,19 @@ fn proactive_capacity_enforces_token_usd_caps_and_foreground_protection() {
     assert!(refused_for_class(&s, "mo", WakeClass::Ambient, &cap, now).is_some(), "foreground run must defer ambient");
     assert!(refused_for_class(&s, "mo", WakeClass::Initiative, &cap, now).is_some(), "foreground run must defer initiative");
     assert!(refused_for_class(&s, "mo", WakeClass::Owed, &cap, now).is_none(), "owed work remains eligible");
+
+    // In-flight spend_holds count toward daily USD caps before usage events commit.
+    let mut cap_usd = ProactiveCapacity { total_day_max_usd: Some(0.50), ..ProactiveCapacity::default() };
+    let hold = crate::spend::holds::Hold { runs: vec!["ra1".into()], grant: None, person: Some("mo".into()), usd: 0.30, actions: 0, actions_at: 0 };
+    assert!(crate::wake_budget::refused_for_class_with_holds(&s, "mo", WakeClass::Owed, &cap_usd, now, &[]).is_none());
+    assert!(
+        crate::wake_budget::refused_for_class_with_holds(&s, "mo", WakeClass::Owed, &cap_usd, now, std::slice::from_ref(&hold)).is_some(),
+        "in-flight spend hold must enforce total_day_max_usd"
+    );
+    cap_usd.total_day_max_usd = None;
+    cap_usd.ambient_day_max_usd = Some(0.50);
+    assert!(
+        crate::wake_budget::refused_for_class_with_holds(&s, "mo", WakeClass::Ambient, &cap_usd, now, &[hold]).is_some(),
+        "in-flight spend hold on ambient run must enforce ambient_day_max_usd"
+    );
 }

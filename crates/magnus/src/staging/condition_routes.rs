@@ -72,10 +72,10 @@ pub(crate) fn condition_view(s: &State, item: &StagedItem) -> Option<Value> {
 }
 
 /// Whether a dispatch attempt was committed for `item` and its `Ev::Intent`
-/// has not yet recorded a terminal result.
+/// has not yet recorded a terminal (known) result.
 pub(crate) fn is_dispatch_unresolved(s: &State, item: &StagedItem) -> bool {
     let Some(ref attempt) = item.dispatch_attempt else { return false };
-    s.runs.get(&item.run).and_then(|r| r.intents.get(&attempt.intent_key)).is_none_or(|i| i.result.is_none())
+    s.runs.get(&item.run).and_then(|r| r.intents.get(&attempt.intent_key)).is_none_or(|i| i.result.as_ref().is_none_or(|res| res.status == "unknown"))
 }
 
 /// Result of handling `POST /v1/staged/{id}/condition`.
@@ -296,9 +296,37 @@ impl Kernel {
             WriteOutcome::Committed { receipt: AfterCommit::Done(v), .. } | WriteOutcome::Replayed(AfterCommit::Done(v)) => Ok(ConditionCommandResult::Ok(v)),
             WriteOutcome::Committed { receipt: AfterCommit::DispatchUnconditional { item, reservation_id, operation_id, generation }, .. }
             | WriteOutcome::Replayed(AfterCommit::DispatchUnconditional { item, reservation_id, operation_id, generation }) => {
-                let binding = crate::boundary::DispatchBinding::new(item.id.clone(), reservation_id.clone(), operation_id.clone(), generation);
-                match Box::pin(self.send_staged_with_binding(&item, &by, binding)).await? {
-                    Sent::Done => {
+                let binding =
+                    self.bind_staged_dispatch_account(&item, crate::boundary::DispatchBinding::new(item.id.clone(), reservation_id.clone(), operation_id.clone(), generation));
+                let send_res = Box::pin(self.send_staged_with_binding(&item, &by, binding)).await;
+                let cancel_if_unexecuted = |sid: String, rid: String| async move {
+                    let _ = self
+                        .try_emit_all::<(), ()>(|s| {
+                            let Some(cur) = s.staged.get(&sid) else { return CheckedPlan::Replay(()) };
+                            if cur.resolution.is_some() || is_dispatch_unresolved(s, cur) {
+                                return CheckedPlan::Replay(());
+                            }
+                            if cur.reservation.as_ref().is_some_and(|r| r.reservation_id == rid && !r.cancelled) {
+                                CheckedPlan::Emit(
+                                    vec![(
+                                        "kernel".into(),
+                                        Ev::Staged(Change::ReservationCancelled {
+                                            id: sid.clone(),
+                                            reservation_id: rid.clone(),
+                                            reason: "dispatch_not_executed".into(),
+                                            at: Utc::now(),
+                                        }),
+                                    )],
+                                    (),
+                                )
+                            } else {
+                                CheckedPlan::Replay(())
+                            }
+                        })
+                        .await;
+                };
+                match send_res {
+                    Ok(Sent::Done) => {
                         self.emit("kernel", Ev::Staged(Change::Resolved { id: item.id.clone(), outcome: Resolution::Sent, by: by.clone(), grant_id: None })).await?;
                         Ok(ConditionCommandResult::Ok(json!({
                             "id": item.id,
@@ -310,7 +338,8 @@ impl Kernel {
                             "executed": true,
                         })))
                     }
-                    Sent::Changed(again) => {
+                    Ok(Sent::Changed(again)) => {
+                        cancel_if_unexecuted(item.id.clone(), reservation_id.clone()).await;
                         self.emit("kernel", Ev::Staged(Change::Resolved { id: item.id.clone(), outcome: Resolution::Edited, by: by.clone(), grant_id: None })).await?;
                         Ok(ConditionCommandResult::Ok(json!({
                             "id": item.id,
@@ -321,14 +350,21 @@ impl Kernel {
                             "staged_again": again,
                         })))
                     }
-                    Sent::NotDone(why) => Ok(ConditionCommandResult::Ok(json!({
-                        "id": item.id,
-                        "operation": "authorize_unconditional",
-                        "reservation_id": reservation_id,
-                        "sent": false,
-                        "executed": false,
-                        "why": why,
-                    }))),
+                    Ok(Sent::NotDone(why)) => {
+                        cancel_if_unexecuted(item.id.clone(), reservation_id.clone()).await;
+                        Ok(ConditionCommandResult::Ok(json!({
+                            "id": item.id,
+                            "operation": "authorize_unconditional",
+                            "reservation_id": reservation_id,
+                            "sent": false,
+                            "executed": false,
+                            "why": why,
+                        })))
+                    }
+                    Err(e) => {
+                        cancel_if_unexecuted(item.id.clone(), reservation_id.clone()).await;
+                        Err(e)
+                    }
                 }
             }
         }

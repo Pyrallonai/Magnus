@@ -43,8 +43,15 @@ pub(crate) fn compacted_before(reply_result_bytes: &[usize]) -> usize {
     line
 }
 
-/// An older result as the model reads it: its start, and how much is gone.
-pub(crate) fn compact(text: &str) -> String {
+/// Maximum byte slice returned by a single `read_result` call.
+pub(crate) const MAX_READ_RESULT_BYTES: usize = 16_384;
+/// Default byte slice returned by `read_result` when `limit` is omitted.
+pub(crate) const DEFAULT_READ_RESULT_BYTES: usize = 8_192;
+
+/// An older result as the model reads it: its start, how much left, and the
+/// exact `read_result` handle to reopen any stored byte range without re-running
+/// the external tool (Revision 2 §1, §6).
+pub(crate) fn compact_with_ref(call_id: &str, text: &str) -> String {
     if text.len() <= COMPACTED_RESULT_BYTES + NOTE_BYTES {
         return text.to_string();
     }
@@ -52,7 +59,40 @@ pub(crate) fn compact(text: &str) -> String {
     while !text.is_char_boundary(head) {
         head -= 1;
     }
-    format!("{}\n[The other {} bytes of this result have left your context. Make the call again to read them.]", &text[..head], text.len() - head)
+    format!(
+        "{}\n[The other {} bytes (bytes {}..{}) of result `{call_id}` left your context. Reopen any byte range with read_result(call_id: \"{call_id}\", offset: {head}, limit: {DEFAULT_READ_RESULT_BYTES}).]",
+        &text[..head],
+        text.len() - head,
+        head,
+        text.len(),
+    )
+}
+
+/// UTF-8-safe byte range slice of a recorded tool result for `read_result`.
+/// Returns `(slice, actual_start, actual_end, has_more)`.
+pub(crate) fn slice_result(text: &str, offset: usize, limit: usize) -> (String, usize, usize, bool) {
+    let total = text.len();
+    if offset >= total {
+        return (String::new(), total, total, false);
+    }
+    let mut start = offset;
+    while start < total && !text.is_char_boundary(start) {
+        start += 1;
+    }
+    let bounded = limit.clamp(1, MAX_READ_RESULT_BYTES);
+    let mut end = start.saturating_add(bounded).min(total);
+    while end > start && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    if end == start && start < total {
+        end = text[start..].chars().next().map_or(total, |c| start + c.len_utf8());
+    }
+    (text[start..end].to_string(), start, end, end < total)
+}
+
+#[cfg(test)]
+pub(crate) fn compact(text: &str) -> String {
+    compact_with_ref("c0", text)
 }
 
 #[cfg(test)]
@@ -87,12 +127,14 @@ mod tests {
     }
 
     #[test]
-    fn an_old_result_keeps_its_start_and_says_what_left() {
+    fn an_old_result_keeps_its_start_and_exposes_recoverable_range_handle() {
         let mail = format!("From: shop@example.com\nSubject: Sale\n\n{}", "é".repeat(8_000));
-        let c = compact(&mail);
+        let c = compact_with_ref("call_42", &mail);
         assert!(c.starts_with("From: shop@example.com\nSubject: Sale"));
-        assert!(c.len() <= COMPACTED_RESULT_BYTES + NOTE_BYTES, "{} bytes", c.len());
-        assert!(c.contains(&format!("other {} bytes", mail.len() - (c.find("\n[The other").unwrap_or(0)))), "the note does not say how much left");
+        assert!(c.contains("read_result(call_id: \"call_42\""), "compacted result must name recoverable handle: {c}");
+        let (chunk, s, e, more) = slice_result(&mail, COMPACTED_RESULT_BYTES, 128);
+        assert!(!chunk.is_empty());
+        assert!(s >= COMPACTED_RESULT_BYTES && e > s && more);
         let short = "a".repeat(COMPACTED_RESULT_BYTES + 10);
         assert_eq!(compact(&short), short, "a result barely over was cut for nothing");
     }

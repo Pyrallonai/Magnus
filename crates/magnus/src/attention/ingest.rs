@@ -4,18 +4,21 @@ use super::{Change, DeliveryLink};
 use chrono::Utc;
 use serde_json::Value;
 
-/// Build a `DeliveryBatchV1` event from matched `(work_id, source_id)` replies
-/// and unmatched fresh ambient items so every eligible arrival is persisted
-/// before advancing the watch/feed cursor.
-pub(crate) fn build_watch_batch(owner: &str, app: &str, remote: &str, replies: &[(String, String)], rest: &[&(String, Value)], fresh: &[&String]) -> Option<Change> {
+/// Build a `DeliveryBatchV1` event bound to an explicit `binding_id` and
+/// optional live wait-generation resolver (`State::attention`).
+pub(crate) fn build_watch_batch_for(
+    owner: &str,
+    binding_id: &str,
+    replies: &[(String, String)],
+    rest: &[&(String, Value)],
+    fresh: &[&String],
+    state: Option<&crate::state::State>,
+) -> Option<Change> {
     let mut links: Vec<DeliveryLink> = replies
         .iter()
-        .map(|(work, src)| DeliveryLink {
-            link_id: crate::kernel::new_id("dlink"),
-            source_id: src.clone(),
-            source_revision: "1".into(),
-            target_id: work.clone(),
-            wait_generation: 1,
+        .map(|(work, src)| {
+            let wait_generation = state.and_then(|s| s.attention.active_waits_for_objective(work).into_iter().map(|w| w.generation).max()).unwrap_or(1);
+            DeliveryLink { link_id: crate::kernel::new_id("dlink"), source_id: src.clone(), source_revision: "1".into(), target_id: work.clone(), wait_generation }
         })
         .collect();
     for (src, _) in rest {
@@ -30,7 +33,7 @@ pub(crate) fn build_watch_batch(owner: &str, app: &str, remote: &str, replies: &
         batch_id: crate::kernel::new_id("dbatch"),
         owner: owner.into(),
         audience: "private".into(),
-        binding_id: format!("legacy:{owner}:{app}:{remote}"),
+        binding_id: binding_id.to_string(),
         cause,
         eligible_at: Utc::now(),
         links,

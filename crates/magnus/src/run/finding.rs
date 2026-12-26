@@ -116,35 +116,99 @@ impl Kernel {
         specs
     }
 
-    /// `find_tools`: the run's tools whose name or description holds the
-    /// words asked for, each with its full definition, to call with
-    /// `use_tool`: every tool of a browser or computer group explicitly named
-    /// or matching as well as the best app tool, and the connected apps' best
-    /// first, at most eight, within `MAX_FOUND_BYTES`.
-    pub async fn find_tools(&self, run: &Run, query: &str) -> Value {
+    /// `find_tools`: filter authorized tools first, rank deterministically,
+    /// page all authorized matches via `cursor`, and reuse schema revisions
+    /// (`schema_rev`) already delivered earlier in the run or passed in
+    /// `known_revs` (Revision 2 §1).
+    pub(crate) async fn find_tools_paged(&self, run: &Run, query: &str, cursor: usize, known_revs: &std::collections::HashMap<String, String>) -> Value {
         let words = words_of(query);
-        // Filter authorized tools first before ranking and truncating so unauthorized
+        // Filter authorized tools first before ranking and paging so unauthorized
         // candidates never crowd out authorized matches (Revision 2 §1).
         let authorized_apps = self.admitted(run, self.app_tool_specs(run).await);
         let mut hits: Vec<(usize, ToolSpec)> = authorized_apps.into_iter().map(|t| (score(&words, &t), t)).filter(|(n, _)| *n > 0).collect();
-        hits.sort_by_key(|a| std::cmp::Reverse(a.0));
-        hits.truncate(MAX_APP_HITS);
+        hits.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.name.cmp(&b.1.name)));
         let best = hits.first().map(|h| h.0).unwrap_or(1);
-        let size = |t: &ToolSpec| serde_json::to_string(t).map(|j| j.len()).unwrap_or(0);
-        let mut found = actions::merge(self.admitted(run, groups_found(&words, best, self.server_builtins())));
-        let mut bytes: usize = found.iter().map(size).sum();
+
+        let mut candidates: Vec<ToolSpec> = actions::merge(self.admitted(run, groups_found(&words, best, self.server_builtins())));
+        let mut seen: std::collections::HashSet<String> = candidates.iter().map(|t| t.name.clone()).collect();
         for (_, t) in hits {
-            if !found.is_empty() && bytes + size(&t) > MAX_FOUND_BYTES {
+            if seen.insert(t.name.clone()) {
+                candidates.push(t);
+            }
+        }
+        let total = candidates.len();
+        if total == 0 {
+            return json!({ "tools": [], "total": 0, "cursor": 0, "next_cursor": Value::Null, "has_more": false, "note": "No tool matches. Try other words, or find_apps for an app the person has not connected." });
+        }
+
+        // Collect schema revisions from non-compacted replies in chronological
+        // order (latest wins) plus explicit `known_revs`. Compacted `find_tools`
+        // results are NOT treated as already in context so schemas are re-sent.
+        let mut delivered: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+        let reply_bytes: Vec<usize> =
+            run.replies.iter().map(|r| r.calls().iter().filter_map(|c| run.results.get(&c.id)).map(|res| res.text.len().min(MAX_RESULT_IN_CONTEXT)).sum()).collect();
+        let compacted = compaction::compacted_before(&reply_bytes);
+        for (i, reply) in run.replies.iter().enumerate() {
+            for c in reply.calls() {
+                if let Some(res) = run.results.get(&c.id) {
+                    if i < compacted && res.text.len() > compaction::COMPACTED_RESULT_BYTES {
+                        continue;
+                    }
+                    if let Some(arr) = res.data.as_ref().and_then(|d| d.get("tools")).and_then(Value::as_array) {
+                        for entry in arr {
+                            if entry.get("input_schema").is_some() {
+                                if let (Some(name), Some(rev)) = (entry.get("name").and_then(Value::as_str), entry.get("schema_rev").and_then(Value::as_str)) {
+                                    delivered.insert(name.to_string(), rev.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        for (k, v) in known_revs {
+            delivered.insert(k.clone(), v.clone());
+        }
+
+        let offset = cursor.min(total);
+        let mut page_entries: Vec<Value> = Vec::new();
+        let mut bytes: usize = 0;
+        let mut end = offset;
+        for t in candidates.iter().skip(offset) {
+            if page_entries.len() >= MAX_APP_HITS {
                 break;
             }
-            bytes += size(&t);
-            found.push(t);
+            let rev = schema_rev(t);
+            let entry = if delivered.get(&t.name).is_some_and(|known| known == &rev) {
+                json!({ "name": t.name, "schema_rev": rev, "schema_unchanged": true })
+            } else {
+                json!({ "name": t.name, "schema_rev": rev, "description": t.description, "input_schema": t.input_schema })
+            };
+            let entry_bytes = entry.to_string().len();
+            if !page_entries.is_empty() && bytes + entry_bytes > MAX_FOUND_BYTES {
+                break;
+            }
+            bytes += entry_bytes;
+            page_entries.push(entry);
+            end += 1;
         }
-        if found.is_empty() {
-            return json!({ "tools": [], "note": "No tool matches. Try other words, or find_apps for an app the person has not connected." });
-        }
-        json!({ "tools": found.iter().map(|t| json!({ "name": t.name, "description": t.description, "input_schema": t.input_schema })).collect::<Vec<_>>() })
+        let has_more = end < total;
+        json!({
+            "tools": page_entries,
+            "total": total,
+            "cursor": offset,
+            "next_cursor": has_more.then_some(end),
+            "has_more": has_more,
+        })
     }
+}
+
+/// Deterministic 12-hex-char revision digest of a tool's description and input schema.
+pub(crate) fn schema_rev(t: &ToolSpec) -> String {
+    use sha2::{Digest, Sha256};
+    let raw = serde_json::to_string(&(&t.description, &t.input_schema)).unwrap_or_default();
+    let hex = hex::encode(Sha256::digest(raw.as_bytes()));
+    hex[..12].to_string()
 }
 
 #[cfg(test)]
@@ -209,5 +273,106 @@ mod tests {
         assert_eq!(named_group("sandbox"), Some("computer"));
         assert_eq!(named_group("computer"), Some("computer"));
         assert_eq!(named_group("gmail"), None);
+    }
+
+    #[tokio::test]
+    async fn find_tools_paged_supports_cursor_and_reuses_schema_revisions_and_read_result_reopens_ranges() {
+        let tools: Vec<crate::apps::AppTool> = (0..10)
+            .map(|i| crate::apps::AppTool {
+                name: format!("invoice_action_{i:02}"),
+                description: format!("Manage invoice item {i}"),
+                input_schema: json!({ "type": "object", "properties": { "id": { "type": "string" } } }),
+                annotations: json!({}),
+            })
+            .collect();
+        let fake = crate::transport::fake::Fake { tools, ..crate::transport::fake::Fake::new(crate::transport::Kind::Brokered) };
+        let (url, _fake) = fake.install();
+        let mut app_cfg = format!("[[connectors]]\nname = \"erp\"\nurl = \"{url}\"\naudience = \"private\"\nlabel = \"untrusted+private\"\n");
+        for i in 0..10 {
+            app_cfg.push_str(&format!("[connectors.tools.invoice_action_{i:02}]\nrisk = \"read\"\n"));
+        }
+        let s = crate::admin_app::tests::server_with(&app_cfg, |_| axum::Router::new()).await;
+        let run_id = "r_find_page".to_string();
+        let cfg = json!({
+            "adapter": "anthropic", "model": "m", "max_retries": 0, "max_tokens": 1024,
+            "budget": { "max_usd": 5.0, "max_actions": 10, "max_model_calls": 10 },
+            "verifier": false, "instructions": "test", "harness": "test"
+        });
+        let task_ev: crate::events::Ev = serde_json::from_value(json!({
+            "kind": "task_created", "task": "t_fp", "run": run_id, "person": "mo", "text": "find", "config": cfg
+        }))
+        .unwrap();
+        s.k.emit("person:mo", task_ev).await.unwrap();
+        let run = s.k.read(|st| st.runs.get(&run_id).cloned()).unwrap();
+        let page1 = s.k.find_tools_paged(&run, "invoice", 0, &std::collections::HashMap::new()).await;
+        let tools1 = page1["tools"].as_array().unwrap();
+        assert_eq!(page1["total"], 10);
+        assert_eq!(tools1.len(), 8);
+        assert_eq!(page1["has_more"], true);
+        assert_eq!(page1["next_cursor"], 8);
+        let first_name = tools1[0]["name"].as_str().unwrap().to_string();
+        let first_rev = tools1[0]["schema_rev"].as_str().unwrap().to_string();
+        assert!(tools1[0].get("input_schema").is_some(), "first delivery includes full schema");
+
+        // Passing known_revs omits input_schema and marks schema_unchanged=true.
+        let mut known = std::collections::HashMap::new();
+        known.insert(first_name.clone(), first_rev.clone());
+        let page_reused = s.k.find_tools_paged(&run, "invoice", 0, &known).await;
+        let reused0 = &page_reused["tools"].as_array().unwrap()[0];
+        assert_eq!(reused0["name"], first_name);
+        assert_eq!(reused0["schema_unchanged"], true);
+        assert!(reused0.get("input_schema").is_none(), "unchanged schema must not be resent");
+
+        // Cursor at next_cursor=8 returns the remaining 2 authorized tools cleanly.
+        let page2 = s.k.find_tools_paged(&run, "invoice", 8, &std::collections::HashMap::new()).await;
+        assert_eq!(page2["cursor"], 8);
+        assert_eq!(page2["has_more"], false);
+        assert!(page2["next_cursor"].is_null());
+        assert_eq!(page2["tools"].as_array().unwrap().len(), 2);
+        assert_ne!(page2["tools"].as_array().unwrap()[0]["name"], first_name);
+
+        // Op::ReadResult reopens any byte range of an earlier recorded tool result in the same run.
+        let payload = format!("HEAD:{}", "xyz0123456".repeat(300));
+        s.k.emit(
+            "kernel",
+            crate::events::Ev::ToolResult {
+                run: run_id.clone(),
+                call_id: "call_big".into(),
+                key: Some("k_big".into()),
+                status: "done".into(),
+                text: payload.clone(),
+                is_error: false,
+                label: crate::tools::Label { untrusted: false, private: false },
+                data: None,
+                sources: vec![],
+                check: false,
+            },
+        )
+        .await
+        .unwrap();
+        let a = crate::boundary::Action {
+            run: run_id.clone(),
+            call_id: "c_rr".into(),
+            step_id: "s_rr".into(),
+            tool: "read_result".into(),
+            input: json!({ "call_id": "call_big", "offset": 5, "limit": 20 }),
+            issuer: crate::boundary::Issuer::Model,
+        };
+        let (out_text, is_err, meta) = s.k.core_tool(crate::tools_core::Op::ReadResult, &a, "k_rr").await.unwrap();
+        assert!(!is_err);
+        let parsed: Value = serde_json::from_str(&out_text).expect("read_result text must carry model-visible JSON metadata");
+        assert_eq!(parsed["text"], &payload[5..25]);
+        assert_eq!(parsed["offset"], 5);
+        assert_eq!(parsed["end"], 25);
+        assert_eq!(parsed["has_more"], true);
+        assert_eq!(parsed["next_offset"], 25);
+        assert_eq!(meta.unwrap()["has_more"], true);
+
+        // Multi-byte UTF-8 tiny limit must still make forward progress.
+        let (mb_slice, mb_start, mb_end, mb_more) = crate::run::compaction::slice_result("🚀hello", 0, 1);
+        assert_eq!(mb_slice, "🚀");
+        assert_eq!(mb_start, 0);
+        assert_eq!(mb_end, 4);
+        assert!(mb_more);
     }
 }

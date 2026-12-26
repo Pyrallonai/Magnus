@@ -2,15 +2,16 @@
 //! and kernel-driven native synchronization (`poll_native_watch`).
 
 use super::binding::FeedKey;
-use super::protocol::{cursor_ref, ObservationPageV1, ObserveV1, PROTOCOL_V1};
-use crate::commit::WriteOutcome;
+#[cfg(test)]
+use super::protocol::ObservationPageV1;
+use super::protocol::{ObserveV1, PROTOCOL_V1};
 use crate::config::Watch;
-use crate::events::{Ev, FeedAdvancedPayload};
+use crate::events::FeedAdvancedPayload;
 use crate::forget::{Erased, Forget};
-use crate::kernel::{CheckedPlan, Kernel};
+use crate::kernel::Kernel;
+#[cfg(test)]
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -139,18 +140,9 @@ pub struct CommitReceipt {
     pub gaps_recorded: Vec<String>,
 }
 
-fn parse_rfc3339_or(s: &str, fallback: DateTime<Utc>) -> DateTime<Utc> {
-    DateTime::parse_from_rfc3339(s).map(|d| d.with_timezone(&Utc)).unwrap_or(fallback)
-}
-
 impl Kernel {
-    /// Atomically commit one validated [`ObservationPageV1`] via `try_emit_all`:
-    /// - verifies the connection slot is STILL `Active` at `key.connection_generation`,
-    /// - verifies `expected_cursor_ref` matches the current projected checkpoint,
-    /// - deduplicates changes by `(object_id, revision)`,
-    /// - preserves prior gaps across resets, and
-    /// - advances the checkpoint cursor ONLY when `page.complete` is true.
-    pub async fn commit_observation_page(
+    #[cfg(test)]
+    pub(crate) async fn commit_observation_page(
         &self,
         key: &FeedKey,
         expected_cursor_ref: Option<String>,
@@ -158,72 +150,7 @@ impl Kernel {
         page: &ObservationPageV1,
         actor: &str,
     ) -> Result<std::result::Result<CommitReceipt, SyncConflict>> {
-        let binding_id = key.binding_id();
-        let key_c = key.clone();
-        let expected_c = expected_cursor_ref.clone();
-        let round_s = round_id.to_string();
-        let page_c = page.clone();
-        let actor_s = actor.to_string();
-        let now = Utc::now();
-
-        let out = self
-            .try_emit_all::<CommitReceipt, SyncConflict>(move |state| {
-                if !state.connections.is_active_generation(&key_c.owner, &key_c.connector, &key_c.slot, key_c.connection_generation) {
-                    let cur = state.connections.get(&key_c.owner, &key_c.connector, &key_c.slot).map(|r| r.generation);
-                    return CheckedPlan::Conflict(SyncConflict::StaleGeneration { expected: key_c.connection_generation, current: cur });
-                }
-                let existing = state.observation.get(&binding_id);
-                let cur_cursor = existing.and_then(|f| f.cursor_ref.clone());
-                if cur_cursor != expected_c {
-                    return CheckedPlan::Conflict(SyncConflict::CursorMismatch { expected: expected_c.clone(), current: cur_cursor });
-                }
-                let mut fresh_changes: Vec<Value> = Vec::new();
-                let mut batch_seen: BTreeSet<(String, String)> = BTreeSet::new();
-                for ch in &page_c.changes {
-                    let pair = (ch.object_id.clone(), ch.revision.clone());
-                    let already = existing.is_some_and(|f| f.seen_revisions.contains(&pair)) || !batch_seen.insert(pair);
-                    if !already {
-                        fresh_changes.push(ch.to_value());
-                    }
-                }
-                let gaps: Vec<String> = page_c.gaps.iter().map(|g| g.kind.clone()).collect();
-                let resulting_cursor_ref = if page_c.complete { page_c.terminal_cursor_ref.as_deref().map(cursor_ref).or(cur_cursor.clone()) } else { cur_cursor.clone() };
-                let cursor_secret = if page_c.complete { page_c.terminal_cursor_ref.clone() } else { None };
-                let receipt = CommitReceipt {
-                    binding_id: binding_id.clone(),
-                    resulting_cursor_ref: resulting_cursor_ref.clone(),
-                    new_changes: fresh_changes.len() as u64,
-                    gaps_recorded: gaps.clone(),
-                };
-                let ev = Ev::FeedAdvanced(FeedAdvancedPayload {
-                    v: 1,
-                    owner: key_c.owner.clone(),
-                    connector: key_c.connector.clone(),
-                    slot: key_c.slot.clone(),
-                    source_id: key_c.source_id.clone(),
-                    binding_id: binding_id.clone(),
-                    connection_generation: key_c.connection_generation,
-                    definition_revision: key_c.definition_revision.clone(),
-                    expected_cursor_ref: expected_c.clone(),
-                    resulting_cursor_ref,
-                    round_id: round_s.clone(),
-                    observed_start: parse_rfc3339_or(&page_c.observed_start, now),
-                    observed_finish: parse_rfc3339_or(&page_c.observed_finish, now),
-                    complete: page_c.complete,
-                    gaps,
-                    change_count: fresh_changes.len() as u64,
-                    provider_sequence: page_c.provider_sequence.clone(),
-                    cursor_secret,
-                    changes: fresh_changes,
-                });
-                CheckedPlan::Emit(vec![(actor_s.clone(), ev)], receipt)
-            })
-            .await?;
-
-        match out {
-            WriteOutcome::Committed { receipt, .. } | WriteOutcome::Replayed(receipt) => Ok(Ok(receipt)),
-            WriteOutcome::Conflict(c) => Ok(Err(c)),
-        }
+        self.commit_observation_advance(key, expected_cursor_ref, round_id, page, &key.owner, "list_messages", true, None, &[], &[], Utc::now(), actor).await
     }
 
     /// Execute one kernel-driven native observation round for a `Watch` that
@@ -274,11 +201,13 @@ impl Kernel {
         };
 
         let round_id = crate::kernel::new_id("obs");
-        let mode = if expected_cursor_secret.is_some() { "incremental" } else { "seed" };
+        let is_seed = expected_cursor_secret.is_none();
+        let mode = if is_seed { "seed" } else { "incremental" };
         let mut page_ref: Option<String> = None;
         let mut expected_cur = expected_cursor_ref;
-        let mut collected_items: Vec<Value> = Vec::new();
+        let mut seen_ids: Vec<String> = Vec::new();
         let mut saw_complete = false;
+        let before = now;
 
         for _ in 0..MAX_OBSERVE_PAGES_PER_ROUND {
             let req = ObserveV1 {
@@ -296,25 +225,28 @@ impl Kernel {
                 verification_ref: None,
             };
             let page = self.brokered.observe(&c, &account, Some(secret.expose()), host.as_deref(), &req, &fence).await.map_err(|e| format!("{e:?}"))?;
+            let page_news = super::ingest_tx::inbound_page_news(&page);
+            for (id, _) in &page_news {
+                if !seen_ids.contains(id) {
+                    seen_ids.push(id.clone());
+                }
+            }
+            let replies =
+                if page_news.is_empty() { Vec::new() } else { Box::pin(self.open_work_replies(person, app, &page_news, Some(before))).await.map_err(|e| format!("{e:#}"))? };
+            let seen_opt = if page.complete {
+                let mut sorted = seen_ids.clone();
+                sorted.sort();
+                sorted.dedup();
+                Some(sorted)
+            } else {
+                None
+            };
             let receipt = self
-                .commit_observation_page(&key, expected_cur.clone(), &round_id, &page, "kernel")
+                .commit_observation_advance(&key, expected_cur.clone(), &round_id, &page, person, &w.tool, is_seed, seen_opt, &replies, &page_news, before, "kernel")
                 .await
                 .map_err(|e| format!("{e:#}"))?
                 .map_err(|conflict| format!("observation commit conflict: {conflict:?}"))?;
             expected_cur = receipt.resulting_cursor_ref;
-            for ch in &page.changes {
-                if ch.change_kind != "removed" && !ch.is_draft && ch.direction == "inbound" {
-                    collected_items.push(json!({
-                        "message_id": ch.object_id,
-                        "thread_id": ch.thread_id.clone().unwrap_or_else(|| ch.object_id.clone()),
-                        "conversation_id": ch.thread_id.clone().unwrap_or_else(|| ch.object_id.clone()),
-                        "from": ch.from.clone().unwrap_or_default(),
-                        "subject": ch.subject.clone().unwrap_or_default(),
-                        "snippet": ch.snippet.clone().unwrap_or_default(),
-                        "revision": ch.revision,
-                    }));
-                }
-            }
             if page.complete || page.continuation_ref.is_none() {
                 saw_complete = page.complete;
                 break;
@@ -322,64 +254,10 @@ impl Kernel {
             page_ref = page.continuation_ref;
         }
 
-        let synthetic = if w.items == "/threads" { json!({ "threads": collected_items }) } else { json!({ "messages": collected_items }) };
-        if saw_complete {
-            // Complete round: bridge normalized inbound changes through full durable delivery and mark answered.
-            if self.note_watched(person, app, &w.tool, &c.watch, &synthetic).await {
-                self.answered_polls.note(person, app, &w.tool, now);
-            }
-        } else if !collected_items.is_empty() {
-            // Incomplete round or page gap (Revision 2 §1.2): apply positive matches
-            // immediately so qualifying replies cancel conditional sends and persist
-            // durable links without advancing `answered_polls` or seen watermarks.
-            self.apply_incomplete_positive_matches(person, app, &binding_id, w, &synthetic, now).await;
+        if saw_complete && !is_seed {
+            self.answered_polls.note(person, app, &w.tool, now);
         }
+        self.drain_pending_deliveries(Utc::now()).await;
         Ok(())
-    }
-
-    /// Apply positive open-work and conditional-plan matches from an incomplete
-    /// observation round without advancing complete-poll watermarks (Revision 2 §1.2).
-    pub(crate) async fn apply_incomplete_positive_matches(self: &Arc<Self>, person: &str, app: &str, binding_id: &str, w: &Watch, data: &Value, now: DateTime<Utc>) {
-        let Some(mut ids) = crate::watch_reads::ids(data, &w.items, &w.id) else { return };
-        ids.sort();
-        ids.dedup();
-        if ids.is_empty() {
-            return;
-        }
-        let fresh: Vec<&String> = ids.iter().collect();
-        let news = crate::open_work::news(w, data, &fresh);
-        let before = self.read(|s| s.watch.last_polled(person, app, &w.tool)).or(Some(now));
-        let replies = match Box::pin(self.open_work_replies(person, app, &news, before)).await {
-            Ok(r) => r,
-            Err(e) => {
-                tracing::warn!("incomplete observation match for {person}/{app} failed: {e:#}");
-                return;
-            }
-        };
-        let stopped = match Box::pin(self.plans_replied(person, app, &news, &replies, before)).await {
-            Ok(s) => s,
-            Err(e) => {
-                tracing::warn!("incomplete observation plan cancel for {person}/{app} failed: {e:#}");
-                Vec::new()
-            }
-        };
-        let mut combined = replies;
-        for (work, src) in stopped {
-            let open = self.read(|s| s.open_work.get(&work).is_some_and(|i| i.status.open() && !i.woken.contains(&crate::open_work::Why::Replied)));
-            if open && !combined.iter().any(|(w_id, s_id)| w_id == &work && s_id == &src) {
-                combined.push((work, src));
-            }
-        }
-        if combined.is_empty() {
-            return;
-        }
-        if let Some(mut batch) = crate::attention::ingest::build_watch_batch(person, app, &w.tool, &combined, &[], &fresh) {
-            if let crate::attention::Change::DeliveryBatch { binding_id: ref mut bid, .. } = batch {
-                *bid = binding_id.to_string();
-            }
-            if let Err(e) = self.emit("kernel", Ev::Attention(batch)).await {
-                tracing::warn!("incomplete observation durable batch failed for {person}/{app}: {e:#}");
-            }
-        }
     }
 }

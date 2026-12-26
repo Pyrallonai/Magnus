@@ -145,11 +145,16 @@ impl crate::kernel::Kernel {
                 })
                 .collect::<Vec<_>>()
         });
+        let due_init = self.due_initiatives(now);
         for (person, immediate, check_cadence) in actions {
             if let Some((reason, ended, open)) = immediate {
                 self.start_review(&person, reason, ended, open).await;
-            } else if check_cadence && self.initiative_eligible(&person, now) && !self.state_unchanged(&person, now) {
-                self.start_review(&person, "cadence".into(), None, None).await;
+            } else if check_cadence && due_init.contains(&person) && self.initiative_eligible(&person, now) {
+                if !self.state_unchanged(&person, now) {
+                    self.start_review(&person, "cadence".into(), None, None).await;
+                } else {
+                    self.record_initiative_idle(&person, now);
+                }
             }
         }
     }
@@ -168,45 +173,20 @@ impl crate::kernel::Kernel {
         if !self.cfg.proactive.on {
             return;
         }
-        let pollable: Vec<_> = self.connectors().into_iter().filter(|c| c.watch.iter().any(|w| w.poll_minutes.is_some())).collect();
-        if pollable.is_empty() {
+        let due = self.due_polls(now);
+        if due.is_empty() {
             return;
         }
-        let people: Vec<String> = self.people().ids();
-        for person in people {
-            // A poll is work done for the person through their sign-in: the
-            // server's switch, theirs, their agent's, the app's, and their
-            // account turned off each hold it (decisions/2026-11-13-one-authorised-read.md).
-            let held = |app: Option<&str>| self.hold(&crate::halts::Subject::person_app(&person, app), crate::halts::Phase::Call).is_some();
-            if held(None) {
+        let connectors = self.connectors();
+        for (person, app, tool) in due {
+            let held = |a: Option<&str>| self.hold(&crate::halts::Subject::person_app(&person, a), crate::halts::Phase::Call).is_some();
+            if held(None) || held(Some(&app)) {
                 continue;
             }
-            let due_apps: Vec<(usize, Vec<crate::config::Watch>)> = self.read(|s| {
-                pollable
-                    .iter()
-                    .enumerate()
-                    .filter_map(|(idx, c)| {
-                        let due: Vec<_> = c
-                            .watch
-                            .iter()
-                            .filter(|w| {
-                                let Some(mins) = w.poll_minutes else { return false };
-                                let minutes = mins.max(1) as i64;
-                                s.watch.last_polled(&person, &c.name, &w.tool).is_none_or(|t| now.signed_duration_since(t).num_minutes() >= minutes)
-                            })
-                            .cloned()
-                            .collect();
-                        (!due.is_empty()).then_some((idx, due))
-                    })
-                    .collect()
-            });
-            for (idx, due_watches) in due_apps {
-                let c = &pollable[idx];
-                if self.connected(c, &person) && self.watch_account(c, &person).is_some() && !held(Some(&c.name)) {
-                    for w in due_watches {
-                        self.start_poll(&person, &c.name, &w).await;
-                    }
-                }
+            let Some(c) = connectors.iter().find(|c| c.name == app) else { continue };
+            let Some(w) = c.watch.iter().find(|w| w.tool == tool && w.poll_minutes.is_some()) else { continue };
+            if self.connected(c, &person) && self.watch_account(c, &person).is_some() {
+                self.start_poll(&person, &c.name, w).await;
             }
         }
     }
@@ -302,6 +282,7 @@ impl crate::kernel::Kernel {
     /// runs here: Magnus owns judgment over every eligible arrival (Revision 2).
     pub(crate) async fn note_watched(self: &Arc<Self>, person: &str, app: &str, remote: &str, watches: &[crate::config::Watch], data: &Value) -> bool {
         let mut matched = false;
+        let now = Utc::now();
         for w in watches.iter().filter(|w| w.tool == remote) {
             let Some(mut ids) = crate::watch_reads::ids(data, &w.items, &w.id) else {
                 tracing::warn!("{app}__{remote} answered with no items at {:?}: its watch does not match the answer", w.items);
@@ -309,81 +290,34 @@ impl crate::kernel::Kernel {
             };
             ids.sort();
             ids.dedup();
-            // When it was read before this, for what open work waits on.
-            let before = self.read(|s| s.watch.last_polled(person, app, remote));
-            // A fresh read postpones the next poll (#413). The start mark
-            // stays the bound for polls whose reads never answer.
-            if let Err(e) = Self::emit_poll_mark(|| async {
-                self.emit(&format!("person:{person}"), crate::events::Ev::WatchPolled { person: person.into(), app: app.into(), tool: remote.into() }).await.map(|_| ())
-            })
-            .await
-            {
-                tracing::warn!("watch answer mark lost for {person} {app}, polling on the old schedule: {e:#}");
-            }
             let window = self.read(|s| s.watch.window(person, app, remote).cloned());
-            let Some(window) = window else {
-                let _ = self
-                    .emit(
-                        &format!("person:{person}"),
-                        crate::events::Ev::WatchedSeen(crate::events::WatchedSeenPayload { person: person.into(), app: app.into(), tool: remote.into(), ids, full: true }),
-                    )
-                    .await;
-                continue;
+            let is_seed = window.is_none();
+            let before = now;
+            let fresh: Vec<&String> = match &window {
+                Some(win) => ids.iter().filter(|id| !win.iter().any(|w| w.contains(*id))).collect(),
+                // First read (seed, Revision 2 §1.2): evaluate every baseline item against
+                // active conditional sends and waiting work without flooding ambient wakes.
+                None => ids.iter().collect(),
             };
-            let fresh: Vec<&String> = ids.iter().filter(|id| !window.iter().any(|w| w.contains(*id))).collect();
-            if fresh.is_empty() {
-                // No news, but the read still counts: the window is the
-                // last two reads, whatever they held (#414).
-                let _ = self
-                    .emit(
-                        &format!("person:{person}"),
-                        crate::events::Ev::WatchedSeen(crate::events::WatchedSeenPayload { person: person.into(), app: app.into(), tool: remote.into(), ids, full: true }),
-                    )
-                    .await;
+            let news = if fresh.is_empty() { Vec::new() } else { crate::open_work::news(w, data, &fresh) };
+            let replies = if news.is_empty() {
+                Vec::new()
+            } else {
+                match Box::pin(self.open_work_replies(person, app, &news, Some(before))).await {
+                    Ok(r) => r,
+                    Err(e) => {
+                        tracing::warn!("new items of {app}__{remote} for {person} not matched to what waits on them, reading again: {e:#}");
+                        continue;
+                    }
+                }
+            };
+            if let Err(e) = self.commit_watch_matches_atomic(person, app, remote, ids, &news, &replies, is_seed, before).await {
+                tracing::warn!("atomic watch commit for {person}/{app} failed: {e:#}");
+                continue;
+            }
+            if !is_seed {
                 matched = true;
-                continue;
             }
-            // A reply open work waits on wakes that item (open_work.rs);
-            // the rest go to the review loop neutrally without semantic pre-triage.
-            // A reply first stops the plans it answers (staging/plan.rs) and
-            // wakes the work they carry on.
-            let news = crate::open_work::news(w, data, &fresh);
-            let found = match Box::pin(self.open_work_replies(person, app, &news, before)).await {
-                Ok(replies) => Box::pin(self.plans_replied(person, app, &news, &replies, before)).await.map(|stopped| (replies, stopped)),
-                Err(e) => Err(e),
-            };
-            // Not matched: the window stays, and the next read tries again.
-            let (mut replies, stopped) = match found {
-                Ok(f) => f,
-                Err(e) => {
-                    tracing::warn!("new items of {app}__{remote} for {person} not matched to what waits on them, reading again: {e:#}");
-                    continue;
-                }
-            };
-            matched = true;
-            for (work, fresh_id) in stopped {
-                let open = self.read(|s| s.open_work.get(&work).is_some_and(|i| i.status.open() && !i.woken.contains(&crate::open_work::Why::Replied)));
-                if open && !replies.iter().any(|(r, src)| r == &work && src == &fresh_id) {
-                    replies.push((work, fresh_id));
-                }
-            }
-            // Persist durable many-to-many delivery batch before advancing seen cursor.
-            // Every matched reply and ambient item survives subsequent empty pages in `s.attention`.
-            let rest: Vec<&(String, Value)> = news.iter().filter(|(id, _)| !replies.iter().any(|(_, r)| r == id)).collect();
-            if let Some(batch) = crate::attention::ingest::build_watch_batch(person, app, remote, &replies, &rest, &fresh) {
-                if let Err(e) = self.emit("kernel", crate::events::Ev::Attention(batch)).await {
-                    tracing::warn!("durable delivery batch not recorded for {person}/{app}: {e:#}");
-                    continue;
-                }
-            }
-            // Advance seen cursor ONLY after durable delivery links are committed.
-            let _ = self
-                .emit(
-                    &format!("person:{person}"),
-                    crate::events::Ev::WatchedSeen(crate::events::WatchedSeenPayload { person: person.into(), app: app.into(), tool: remote.into(), ids, full: true }),
-                )
-                .await;
-            // Immediately drain eligible durable links via the ordered DueIndex (RegisteredReply before AmbientBatch).
             self.drain_pending_deliveries(Utc::now()).await;
         }
         matched
@@ -407,7 +341,8 @@ impl crate::kernel::Kernel {
         claim: Option<crate::attention::DeliveryClaim>,
     ) -> bool {
         let class = if open.is_some() || ended.is_some() { crate::wake_budget::WakeClass::Owed } else { crate::wake_budget::classify_reason(&reason) };
-        if let Some(why) = self.read(|s| crate::wake_budget::refused_for_class(s, person, class, &self.cfg.proactive.capacity, Utc::now())) {
+        let held = self.spend_holds.now();
+        if let Some(why) = self.read(|s| crate::wake_budget::refused_for_class_with_holds(s, person, class, &self.cfg.proactive.capacity, Utc::now(), &held)) {
             tracing::debug!("no review for {person} ({reason}, {class:?}): {why}");
             return false;
         }

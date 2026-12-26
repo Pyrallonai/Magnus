@@ -82,12 +82,9 @@ impl Kernel {
         if !run.config.module("memory_pass") {
             return Ok(());
         }
-        // Scoped sequence watermark: never re-extract an already-covered run/sequence range.
-        {
-            let wm = self.memory_watermarks.lock().unwrap_or_else(|e| e.into_inner());
-            if wm.get(&run.person).is_some_and(|last| run.last_seq <= *last) {
-                return Ok(());
-            }
+        // Durable scoped sequence watermark: never re-extract an already-covered run/sequence range across restarts.
+        if self.read(|s| s.memory_watermarks.get(&run.person).is_some_and(|last| run.last_seq <= *last)) {
+            return Ok(());
         }
         let Some(text) = self.exchange(&run).await? else { return Ok(()) };
         // Only facts the run's own taint already covers: the pass reads them
@@ -145,10 +142,8 @@ impl Kernel {
                 self.execute(a).await?;
             }
         }
-        // Advance per-person scoped watermark once extraction commits.
-        let mut wm = self.memory_watermarks.lock().unwrap_or_else(|e| e.into_inner());
-        let entry = wm.entry(run.person.clone()).or_insert(0);
-        *entry = (*entry).max(run.last_seq);
+        // Commit durable per-person scoped watermark in the event log once extraction finishes.
+        self.emit("kernel:memory_pass", Ev::MemoryWatermark(crate::events::MemoryWatermarkPayload { person: run.person.clone(), seq: run.last_seq })).await?;
         Ok(())
     }
 

@@ -179,6 +179,8 @@ impl Kernel {
             }
         }
         let id = item.as_ref().map(|i| i.id.clone()).unwrap_or_else(|| crate::chat::derived("work", key));
+        let due_at = by.as_deref().and_then(|b| due(b, zone));
+        let (prev_gen, prev_rev, had_active) = self.read(|s| s.attention.wait(&id).map_or((0, 0, false), |w| (w.generation, w.objective_revision, w.active)));
         let ev = Ev::OpenWork(Change::Set(Box::new(super::Set {
             id: id.clone(),
             person: run.person.clone(),
@@ -194,7 +196,29 @@ impl Kernel {
             by: by.clone(),
             label: Label { untrusted: run.untrusted, private: run.private },
         })));
-        self.emit("kernel", ev).await?;
+        if status == Status::Waiting || had_active {
+            let selector = match (&waiting_thread, waiting_from.is_empty()) {
+                (Some(thr), _) => Some(json!({ "thread": thr })),
+                (None, false) => Some(json!({ "from": waiting_from })),
+                (None, true) => None,
+            };
+            let wait_ev = Ev::Attention(crate::attention::Change::WaitChanged {
+                v: 1,
+                owner: run.person.clone(),
+                objective_id: id.clone(),
+                objective_revision: prev_rev.saturating_add(1),
+                wait_id: id.clone(),
+                generation: prev_gen.saturating_add(1),
+                source_app: waiting_app.clone(),
+                selector,
+                due_at: if status == Status::Waiting { due_at } else { None },
+                expires_at: None,
+                active: status == Status::Waiting,
+            });
+            self.emit_all(vec![("kernel", ev), ("kernel", wait_ev)]).await?;
+        } else {
+            self.emit("kernel", ev).await?;
+        }
         if !status.open() {
             self.close_plans_of(&id).await;
         }
@@ -251,10 +275,30 @@ impl Kernel {
 
     /// The person drops one of theirs: Magnus stops on it.
     pub async fn drop_open_work(&self, person: &str, id: &str) -> anyhow::Result<bool> {
-        if !self.read(|s| s.open_work.get(id).is_some_and(|i| i.person == person)) {
+        let existing = self.read(|s| s.open_work.get(id).filter(|i| i.person == person).map(|_| s.attention.wait(id).map(|w| (w.generation, w.objective_revision, w.active))));
+        let Some(wait_info) = existing else {
             return Ok(false);
+        };
+        let actor = format!("person:{person}");
+        let drop_ev = Ev::OpenWork(Change::Dropped { id: id.into(), person: person.into() });
+        if let Some((prev_gen, prev_rev, true)) = wait_info {
+            let cancel_ev = Ev::Attention(crate::attention::Change::WaitChanged {
+                v: 1,
+                owner: person.into(),
+                objective_id: id.into(),
+                objective_revision: prev_rev.saturating_add(1),
+                wait_id: id.into(),
+                generation: prev_gen.saturating_add(1),
+                source_app: None,
+                selector: None,
+                due_at: None,
+                expires_at: None,
+                active: false,
+            });
+            self.emit_all(vec![(actor.as_str(), drop_ev), ("kernel", cancel_ev)]).await?;
+        } else {
+            self.emit(&actor, drop_ev).await?;
         }
-        self.emit(&format!("person:{person}"), Ev::OpenWork(Change::Dropped { id: id.into(), person: person.into() })).await?;
         self.close_plans_of(id).await;
         Ok(true)
     }

@@ -244,3 +244,31 @@ async fn s14_no_stable_subject_prohibits_inherited_coverage_and_content_strips_c
     assert_eq!(body["account_label"], "sam@work.com");
     assert!(serde_json::from_value::<Ev>(record).is_ok(), "stripped ConnectionChanged must replay cleanly");
 }
+
+#[tokio::test]
+async fn boot_reconcile_pending_connections_and_default_account_route_work_end_to_end() {
+    let s = server_with(CFG, |_| axum::Router::new()).await;
+    let primary = AccountRef::primary("mo");
+    let work = AccountRef::new(super::super::SignInOwner::Person("mo".into()), super::super::AccountSlot::parse("work"));
+
+    // 1. Simulate crash after vault write for Pending slot; reconcile_pending_connections activates it.
+    let prep = s.k.prepare_connection_generation("google", &primary, "person:mo").await.unwrap();
+    let mut tok = tokens_with_oidc("a_boot", "https://accounts.google.com", "t1", "sub-boot", "mo@work.com");
+    tok.connection_generation = Some(prep.generation);
+    tok.credential_version = Some("cred_boot".into());
+    let raw = serde_json::to_string(&tok).unwrap();
+    s.k.connecting.store.replace(&s.k.vault, &primary.name("google"), &raw).unwrap();
+    s.k.reconcile_pending_connections().await;
+    let rec = s.k.read(|st| st.connections.get("mo", "google", "primary").cloned()).unwrap();
+    assert_eq!(rec.lifecycle, ConnectionLifecycle::Active, "reconcile_pending_connections must activate valid pending vault entry");
+
+    // 2. Connect second slot and switch default via PUT /v1/connectors/google/default-account.
+    s.k.keep_sign_in("google", &work, tokens_with_oidc("a_work", "https://accounts.google.com", "t1", "sub-work", "mo@other.com")).await.unwrap();
+    let sel_before = s.k.read(|st| st.connections.selector_revision("mo", "google"));
+    let tok_mo = s.token("mo").await;
+    let (st, body) = s.call(&tok_mo, reqwest::Method::PUT, "/v1/connectors/google/default-account", Some(json!({ "slot": "work" }))).await;
+    assert_eq!(st, reqwest::StatusCode::OK, "default-account switch failed: {body}");
+    assert_eq!(body["slot"], "work");
+    assert!(body["selector_revision"].as_u64().unwrap_or(0) > sel_before);
+    assert_eq!(s.k.read(|st| st.connections.default_slot("mo", "google").map(String::from)), Some("work".into()));
+}

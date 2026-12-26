@@ -51,25 +51,29 @@ struct ClassUsage {
     usd: f64,
 }
 
+fn classify_run_id(s: &State, run_id: &str) -> Option<WakeClass> {
+    let r = s.runs.get(run_id)?;
+    if s.open_work.turn(&r.id).is_some() {
+        Some(WakeClass::Owed)
+    } else if let Some(reason) = s.inbox.review_reason_of(&r.id) {
+        Some(classify_reason(reason))
+    } else if s.tasks.get(&r.task).is_some_and(|t| t.review) {
+        Some(WakeClass::Initiative)
+    } else {
+        None
+    }
+}
+
 /// Sum provider-reported tokens and USD across background wake runs in the
-/// rolling `DAY_SECS` window, excluding interactive chats and explicit schedules
-/// (Revision 2 §3.1–§3.2).
-fn rolling_background_usage(s: &State, person: &str, now: DateTime<Utc>) -> (ClassUsage, ClassUsage, ClassUsage, f64) {
+/// rolling `DAY_SECS` window, plus active in-flight `spend_holds` for `person`,
+/// excluding interactive chats and explicit schedules (Revision 2 §3.1–§3.2).
+fn rolling_background_usage(s: &State, person: &str, now: DateTime<Utc>, held: &[crate::spend::holds::Hold]) -> (ClassUsage, ClassUsage, ClassUsage, f64) {
     let cutoff = now - Duration::seconds(DAY_SECS);
     let mut owed = ClassUsage::default();
     let mut ambient = ClassUsage::default();
     let mut initiative = ClassUsage::default();
     for r in s.runs.values().filter(|r| r.person == person && r.created_at > cutoff) {
-        let cls = if s.open_work.turn(&r.id).is_some() {
-            Some(WakeClass::Owed)
-        } else if let Some(reason) = s.inbox.review_reason_of(&r.id) {
-            Some(classify_reason(reason))
-        } else if s.tasks.get(&r.task).is_some_and(|t| t.review) {
-            Some(WakeClass::Initiative)
-        } else {
-            None
-        };
-        let Some(cls) = cls else { continue };
+        let Some(cls) = classify_run_id(s, &r.id) else { continue };
         let bucket = match cls {
             WakeClass::Owed => &mut owed,
             WakeClass::Ambient => &mut ambient,
@@ -79,7 +83,26 @@ fn rolling_background_usage(s: &State, person: &str, now: DateTime<Utc>) -> (Cla
         bucket.output_tokens = bucket.output_tokens.saturating_add(r.tokens.output);
         bucket.usd += r.spent_usd();
     }
-    let total_usd = owed.usd + ambient.usd + initiative.usd;
+    let mut extra_held_usd = 0.0;
+    for h in held {
+        if h.usd <= 0.0 {
+            continue;
+        }
+        let for_person = h.person.as_deref() == Some(person) || h.runs.iter().any(|rid| s.runs.get(rid).is_some_and(|r| r.person == person));
+        if !for_person {
+            continue;
+        }
+        if let Some(cls) = h.runs.iter().find_map(|rid| classify_run_id(s, rid)) {
+            match cls {
+                WakeClass::Owed => owed.usd += h.usd,
+                WakeClass::Ambient => ambient.usd += h.usd,
+                WakeClass::Initiative => initiative.usd += h.usd,
+            }
+        } else if h.runs.is_empty() {
+            extra_held_usd += h.usd;
+        }
+    }
+    let total_usd = owed.usd + ambient.usd + initiative.usd + extra_held_usd;
     (owed, ambient, initiative, total_usd)
 }
 
@@ -103,11 +126,15 @@ fn check_class_usage(label: &str, used: ClassUsage, max_in: Option<u64>, max_out
 }
 
 /// Whether a background wake of `class` for `person` at `now` is refused under
-/// `cap`. Owed reserves are protected floors (never ceilings); ambient and
-/// initiative must satisfy their own caps, aggregate limits, preserve the
-/// unspent owed reserve, respect optional daily token/USD ceilings, and yield
-/// concurrency to active foreground work and pending owed deliveries.
+/// `cap` (with no active in-flight holds; production callers pass `spend_holds`
+/// via [`refused_for_class_with_holds`]).
 pub fn refused_for_class(s: &State, person: &str, class: WakeClass, cap: &ProactiveCapacity, now: DateTime<Utc>) -> Option<String> {
+    refused_for_class_with_holds(s, person, class, cap, now, &[])
+}
+
+/// Whether a background wake of `class` for `person` at `now` is refused under
+/// `cap`, accounting for active in-flight `spend_holds` USD reservations.
+pub fn refused_for_class_with_holds(s: &State, person: &str, class: WakeClass, cap: &ProactiveCapacity, now: DateTime<Utc>, held: &[crate::spend::holds::Hold]) -> Option<String> {
     // Protect foreground interactive work and pending owed deliveries from background saturation.
     if class != WakeClass::Owed {
         let foreground_active = s.runs.values().any(|r| {
@@ -152,7 +179,7 @@ pub fn refused_for_class(s: &State, person: &str, class: WakeClass, cap: &Proact
         return Some(format!("{} reviews woke in the last hour, the most an hour allows", cap.rolling_hour_starts));
     }
 
-    let (owed_usage, ambient_usage, initiative_usage, total_usd) = rolling_background_usage(s, person, now);
+    let (owed_usage, ambient_usage, initiative_usage, total_usd) = rolling_background_usage(s, person, now, held);
     if let Some(lim) = cap.total_day_max_usd {
         if total_usd >= lim {
             return Some(format!("total background daily spend reached ${total_usd:.2}/${lim:.2}"));

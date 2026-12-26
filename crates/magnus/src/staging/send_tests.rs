@@ -254,7 +254,7 @@ async fn planned_draft(s: &Server, fake: &Fake, offset: chrono::Duration, unless
     let r = run(s).await;
     let at = chrono::Utc::now() + offset;
     answers(fake, [draft("")]);
-    let plan = super::Plan { at, unless_reply, thread: Some("thr_1".into()), work: None, approved_by: None, hold: None };
+    let plan = super::Plan { at, unless_reply, thread: Some("thr_1".into()), work: None, approved_by: None, hold: None, before_dispatch: false };
     let a = action(&r, 2, "mail__send_draft", json!({ "draft_id": "d1" }));
     let run_rec = s.k.read(|st| st.runs[&r].clone());
     let f = crate::boundary::facts(&s.k, "mail__send_draft").unwrap();

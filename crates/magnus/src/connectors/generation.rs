@@ -417,6 +417,72 @@ impl Kernel {
             Err(_) => Ok(ReconcileOutcome::HeldUncertain("pending generation superseded during reconciliation")),
         }
     }
+
+    /// Reconcile every `Pending` connection slot recorded in `State::connections`
+    /// after a crash or restart (Revision 2 §2.0). Safe to call on boot and sweep.
+    pub(crate) async fn reconcile_pending_connections(&self) {
+        let pending: Vec<(String, String, String)> =
+            self.read(|s| s.connections.pending_slots().into_iter().map(|(o, c, sl, _)| (o.to_string(), c.to_string(), sl.to_string())).collect());
+        for (owner, connector, slot) in pending {
+            let acct = account_ref_for_slot(&owner, &slot);
+            match self.reconcile_pending_connection(&connector, &acct).await {
+                Ok(ReconcileOutcome::Activated { generation }) => {
+                    tracing::info!("reconciled pending connection {owner}/{connector}/{slot} at generation {generation}");
+                }
+                Ok(ReconcileOutcome::HeldUncertain(why)) => {
+                    tracing::debug!("pending connection {owner}/{connector}/{slot} remains held: {why}");
+                }
+                Ok(ReconcileOutcome::NotPending) => {}
+                Err(e) => {
+                    tracing::warn!("pending connection reconciliation failed for {owner}/{connector}/{slot}: {e:#}");
+                }
+            }
+        }
+    }
+
+    /// Resolve an explicit bound account slot for a kernel-fenced dispatch,
+    /// verifying its `connection_generation` (or active lifecycle) is still
+    /// `Active`. Never falls back to default-account resolution or silently
+    /// maps an invalid slot string to `primary` (Revision 2 §2.0).
+    pub(crate) fn resolve_bound_dispatch_account(&self, owner: &str, app: &str, slot: &str, expected_gen: Option<u64>) -> std::result::Result<AccountRef, String> {
+        let acct = account_ref_strict(owner, slot)?;
+        let err = self.read(|s| match expected_gen {
+            Some(gen) => {
+                if !s.connections.is_active_generation(owner, app, slot, gen) {
+                    Some(format!("bound connection {app}/{slot} generation {gen} is no longer active"))
+                } else {
+                    None
+                }
+            }
+            None => {
+                if let Some(rec) = s.connections.get(owner, app, slot) {
+                    if rec.lifecycle != crate::events::ConnectionLifecycle::Active {
+                        Some(format!("bound connection {app}/{slot} is not active"))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+        });
+        if let Some(why) = err {
+            return Err(why);
+        }
+        Ok(acct)
+    }
+}
+
+fn account_ref_strict(owner: &str, slot: &str) -> std::result::Result<AccountRef, String> {
+    if slot == crate::state::connections::PRIMARY_SLOT {
+        return Ok(AccountRef::primary(owner));
+    }
+    let parsed = super::AccountSlot::parse(slot).ok_or_else(|| format!("invalid bound account slot `{slot}`"))?;
+    Ok(AccountRef::new(super::SignInOwner::of_key(owner), Some(parsed)))
+}
+
+fn account_ref_for_slot(owner: &str, slot: &str) -> AccountRef {
+    account_ref_strict(owner, slot).unwrap_or_else(|_| AccountRef::primary(owner))
 }
 
 #[cfg(test)]

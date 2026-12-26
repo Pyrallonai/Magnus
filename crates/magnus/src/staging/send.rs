@@ -175,7 +175,15 @@ impl Kernel {
             return Ok(Sent::NotDone(format!("{} is not a tool this server can use now", item.tool)));
         };
         let a = Action { run: item.run.clone(), call_id: item.id.clone(), step_id: item.id.clone(), tool: item.tool.clone(), input: item.input.clone(), issuer: Issuer::Model };
-        let shown = match self.read_destinations(&a, &f, &run, &person).await {
+        let bound_acct = if let Some(c) = &f.connector {
+            match self.resolve_action_account(&run, c, &a.input, Some(&binding)) {
+                Ok(acct) => Some(acct),
+                Err((_, why)) => return Ok(Sent::NotDone(why)),
+            }
+        } else {
+            None
+        };
+        let shown = match self.read_destinations_with_account(&a, &f, &run, &person, bound_acct.as_ref()).await {
             Ok(s) => s,
             Err(why) => return Ok(Sent::NotDone(why)),
         };

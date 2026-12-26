@@ -259,21 +259,30 @@ pub fn current_staged(body: &Value) -> Option<Value> {
 #[derive(Clone, Debug, Default)]
 pub struct Ledger {
     pub(super) items: BTreeMap<String, StagedItem>,
+    /// Historical unresolved `Change::Unplanned` fallbacks replayed from old logs,
+    /// quarantined until explicitly discarded or reconciled (Revision 2 §1.3).
+    legacy_unplanned: std::collections::BTreeSet<String>,
 }
 
 impl crate::forget::Forget for Ledger {
     fn forget(&mut self, who: &crate::forget::Erased) {
         self.items.retain(|_, item| item.person != who.person && !who.runs.contains(&item.run));
+        self.legacy_unplanned.retain(|id| self.items.contains_key(id));
     }
 }
 
 impl Ledger {
+    pub(crate) fn is_legacy_unplanned(&self, id: &str) -> bool {
+        self.legacy_unplanned.contains(id)
+    }
+
     pub fn apply(&mut self, c: &Change) {
         match c {
             Change::Created(item) => {
                 self.items.insert(item.id.clone(), (**item).clone());
             }
             Change::Resolved { id, outcome, grant_id, .. } => {
+                self.legacy_unplanned.remove(id);
                 if let Some(item) = self.items.get_mut(id) {
                     item.resolution = Some(*outcome);
                     if grant_id.is_some() {
@@ -304,6 +313,9 @@ impl Ledger {
             Change::Unplanned { id } => {
                 if let Some(item) = self.items.get_mut(id) {
                     item.plan = None;
+                    if item.resolution.is_none() {
+                        self.legacy_unplanned.insert(id.clone());
+                    }
                 }
             }
             Change::Held { id, reason, held_at, deadline_at } => {

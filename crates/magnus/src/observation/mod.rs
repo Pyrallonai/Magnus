@@ -6,6 +6,7 @@
 
 pub mod binding;
 pub mod coverage;
+mod ingest_tx;
 pub mod protocol;
 pub mod sync;
 

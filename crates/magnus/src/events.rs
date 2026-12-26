@@ -750,6 +750,8 @@ pub enum Ev {
     TeamMission(MissionEvent),
     MemorySuperseded(MemorySupersededPayload),
     MemoryArchived(MemoryArchivedPayload),
+    /// Durable per-person sequence watermark committed after memory extraction.
+    MemoryWatermark(MemoryWatermarkPayload),
     PrefetchRecorded(PrefetchRecordedPayload),
     /// The onboarding (`onboarding`): the welcome conversation, and the facts Magnus noticed with the person's answers.
     WelcomeOpened(WelcomeOpenedPayload),

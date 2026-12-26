@@ -187,6 +187,11 @@ async fn checked_feed_advance_enforces_generation_cursor_dedup_gaps_and_erasure(
 async fn incomplete_observation_page_cancels_conditional_send_without_marking_poll_complete() {
     use crate::staging::{Change, DestinationProvenance, Plan, Resolution, StageKind, StagedItem};
     let s = crate::admin_app::tests::server_with("", |_| axum::Router::new()).await;
+    let primary = crate::connectors::AccountRef::primary("mo");
+    let prep = s.k.prepare_connection_generation("gmail", &primary, "person:mo").await.unwrap();
+    let id = crate::connectors::generation::extract_provider_identity(&json!({"sub": "sub_inc"}), None);
+    s.k.activate_connection_generation("gmail", &primary, &prep, &id, "cred_inc", Some("mo@example.com".into()), "person:mo").await.unwrap().unwrap();
+    let key = FeedKey::from_descriptor("mo", "gmail", "primary", prep.generation, &id.subject_ref, &gmail_desc(json!({ "label_ids": ["INBOX"] })));
     let now = chrono::Utc::now();
     let staged_id = "st_inc_1".to_string();
     let item = StagedItem {
@@ -214,6 +219,81 @@ async fn incomplete_observation_page_cancels_conditional_send_without_marking_po
             work: None,
             approved_by: Some("person:mo".into()),
             hold: None,
+            before_dispatch: false,
+        }),
+        revision: 1,
+        condition: None,
+        condition_deadline: None,
+        reservation: None,
+        dispatch_attempt: None,
+        commands: Default::default(),
+    };
+    s.k.emit("kernel", crate::events::Ev::Staged(Change::Created(Box::new(item)))).await.unwrap();
+
+    let mut ch = sample_change("m_inc_1", "1", "millisecond");
+    ch.thread_id = Some("thr_inc".into());
+    ch.from = Some("jaz@example.com".into());
+    ch.subject = Some("Re: hi".into());
+    let page = ObservationPageV1 {
+        feed_ref: key.binding_id(),
+        adapter_kind: ADAPTER_GMAIL_HISTORY_V1.into(),
+        observed_start: now.to_rfc3339(),
+        observed_finish: now.to_rfc3339(),
+        changes: vec![ch],
+        continuation_ref: Some("next_p".into()),
+        terminal_cursor_ref: None,
+        gaps: vec![],
+        complete: false,
+        completeness_basis: "partial_page".into(),
+        provider_sequence: None,
+    };
+    let page_news = super::ingest_tx::inbound_page_news(&page);
+    let receipt = s.k.commit_observation_advance(&key, None, "r_inc", &page, "mo", "list_messages", true, None, &[], &page_news, now, "kernel").await.unwrap().unwrap();
+    assert_eq!(receipt.resulting_cursor_ref, None, "incomplete page must not advance cursor");
+
+    let resolved = s.k.read(|st| st.staged.get(&staged_id).and_then(|i| i.resolution));
+    assert_eq!(resolved, Some(Resolution::Replied), "qualifying reply on incomplete page must cancel conditional plan");
+    assert!(s.k.read(|st| st.watch.window("mo", "gmail", "list_messages").is_none()), "incomplete page must not advance WatchedSeen");
+
+    // Cursor conflict must reject atomically with zero partial cancellations or delivery batches.
+    let conflict =
+        s.k.commit_observation_advance(&key, Some("wrong_cursor".into()), "r_bad", &page, "mo", "list_messages", false, None, &[], &page_news, now, "kernel").await.unwrap();
+    assert!(matches!(conflict, Err(SyncConflict::CursorMismatch { .. })), "cursor mismatch must conflict atomically");
+}
+
+#[tokio::test]
+async fn first_read_seed_evaluates_baseline_reply_and_cancels_conditional_plan() {
+    use crate::staging::{Change, DestinationProvenance, Plan, Resolution, StageKind, StagedItem};
+
+    let s = crate::admin_app::tests::server_with("", |_| axum::Router::new()).await;
+    let now = chrono::Utc::now();
+    let staged_id = "st_seed_reply".to_string();
+    let item = StagedItem {
+        id: staged_id.clone(),
+        run: "run_seed".into(),
+        task: "task_seed".into(),
+        person: "mo".into(),
+        tool: "gmail__send".into(),
+        app: "gmail".into(),
+        app_title: Some("Gmail".into()),
+        account: None,
+        kind: StageKind::NativeDraft { draft_id: None },
+        sentence: "Send mail".into(),
+        input: json!({ "to": "jaz@example.com" }),
+        shown: None,
+        provenance: vec![DestinationProvenance { destination: "jaz@example.com".into(), source: "planned".into() }],
+        created_at: now - chrono::Duration::minutes(5),
+        resolution: None,
+        grant_id: None,
+        hash: Some("h_seed".into()),
+        plan: Some(Plan {
+            at: now + chrono::Duration::minutes(10),
+            unless_reply: true,
+            thread: Some("thr_seed".into()),
+            work: None,
+            approved_by: Some("person:mo".into()),
+            hold: None,
+            before_dispatch: false,
         }),
         revision: 1,
         condition: None,
@@ -226,10 +306,17 @@ async fn incomplete_observation_page_cancels_conditional_send_without_marking_po
 
     let watch =
         crate::config::Watch { tool: "list_messages".into(), items: "/messages".into(), id: "message_id".into(), input: Some(json!({})), poll_minutes: Some(5), observation: None };
-    let synthetic = json!({ "messages": [{ "message_id": "m_inc_1", "thread_id": "thr_inc", "from": "jaz@example.com", "subject": "Re: hi" }] });
-    s.k.apply_incomplete_positive_matches("mo", "gmail", "feed_gmail_inc", &watch, &synthetic, now).await;
-
-    let resolved = s.k.read(|st| st.staged.get(&staged_id).and_then(|i| i.resolution));
-    assert_eq!(resolved, Some(Resolution::Replied), "qualifying reply on incomplete page must cancel conditional plan");
-    assert!(s.k.read(|st| st.watch.window("mo", "gmail", "list_messages").is_none()), "incomplete page must not advance WatchedSeen");
+    let data = json!({
+        "messages": [
+            { "message_id": "m_seed_reply", "thread_id": "thr_seed", "from": "jaz@example.com", "subject": "Re: hi" },
+            { "message_id": "m_seed_old", "thread_id": "thr_other", "from": "news@example.com", "subject": "Newsletter" }
+        ]
+    });
+    // First read ever (window is None): must cancel the conditional plan on baseline reply
+    // without flooding historical ambient items, and seed WatchedSeen in the same transaction.
+    let answered = s.k.note_watched("mo", "gmail", "list_messages", &[watch], &data).await;
+    assert!(!answered, "legacy first-read seed retains bd341b8e distinction for answered_polls");
+    assert_eq!(s.k.read(|st| st.staged.get(&staged_id).and_then(|i| i.resolution)), Some(Resolution::Replied), "first-read seed must cancel matching conditional send");
+    assert!(s.k.read(|st| st.watch.window("mo", "gmail", "list_messages").is_some()), "WatchedSeen must be committed with the seed");
+    assert!(s.k.read(|st| st.attention.pending_for_owner("mo").iter().all(|d| d.cause != "ambient")), "seed must not emit ambient delivery links for historical items");
 }

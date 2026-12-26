@@ -13,10 +13,14 @@ use serde_json::json;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const REVIEW: &str = "reviewing one person's state";
+const PASS: &str = "You keep the person's long-term memory";
 
 fn done(summary: &str) -> Reply {
     tool("task_complete", json!({ "summary": summary, "deliverable": [{ "type": "text", "text": summary }] }))
+}
+
+fn has_tool(c: &Conversation, name: &str) -> bool {
+    c.body["tools"].as_array().is_some_and(|ts| ts.iter().any(|t| t["name"].as_str() == Some(name)))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -28,7 +32,10 @@ async fn a_brokered_watch_polls_with_its_arguments_and_wakes_on_new_items() {
     let m = FakeModel::start(script(move |c| {
         let r = r.clone();
         async move {
-            if c.body["system"].to_string().contains(REVIEW) {
+            if c.body["system"].to_string().contains(PASS) {
+                return Reply::Text(String::new());
+            }
+            if has_tool(&c, "task_complete") {
                 r.lock().unwrap().push(c.text());
                 return done("Reviewed quietly.");
             }
@@ -64,9 +71,12 @@ async fn a_brokered_watch_polls_with_its_arguments_and_wakes_on_new_items() {
     assert!(!woke("1"), "the seeding poll woke a review");
 
     // An item changes and another arrives; nobody reads the app. The next
-    // poll wakes one review naming both.
+    // poll wakes one review carrying both changed source references.
     *api.items.lock().unwrap() = json!([{ "id": "m1", "changed": "t2" }, { "id": "m2", "changed": "t1" }]).to_string();
-    eventually("the poll woke a review", Duration::from_secs(150), || async { woke("2").then_some(()) }).await;
+    eventually("the poll woke a review", Duration::from_secs(150), || async {
+        reviews.lock().unwrap().iter().any(|t| t.contains("2 new in testapp") || (t.contains("m1") && t.contains("m2"))).then_some(())
+    })
+    .await;
     let (_, v) = alice.get("/v1/tasks").await;
     assert!(v["tasks"].as_array().cloned().unwrap_or_default().iter().all(|t| t["poll"] != true), "a poll task reached the person's list");
 }

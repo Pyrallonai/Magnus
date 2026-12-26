@@ -171,6 +171,12 @@ impl Kernel {
         self.all_connectors().into_iter().filter(|(_, on)| *on).map(|(c, _)| c).collect()
     }
 
+    /// Same as [`Self::connectors`] when the caller already holds a `State`
+    /// read guard (avoids nested `Kernel::read`).
+    pub(crate) fn connectors_in(&self, s: &crate::state::State) -> Vec<Connector> {
+        self.all_connectors_in(s).into_iter().filter(|(_, on)| *on).map(|(c, _)| c).collect()
+    }
+
     /// A catalog redirect on this server: a path is joined to the server's
     /// public address, and there is none without one; a full address
     /// stands as written.
@@ -188,12 +194,19 @@ impl Kernel {
 
     /// Every app, on or off (admin console spec, Security › Connectors and credentials).
     pub fn all_connectors(&self) -> Vec<(Connector, bool)> {
+        self.read(|s| self.all_connectors_in(s))
+    }
+
+    /// Same as [`Self::all_connectors`] when the caller already holds a `State`
+    /// read guard (avoids nested `Kernel::read`).
+    pub(crate) fn all_connectors_in(&self, s: &crate::state::State) -> Vec<(Connector, bool)> {
         let mut all = self.cfg.connectors.clone();
-        let (added, settings) = self.read(|s| (s.apps.connectors().values().cloned().collect::<Vec<Connector>>(), s.apps.connector_settings().clone()));
+        let added = s.apps.connectors().values().cloned().collect::<Vec<Connector>>();
+        let settings = s.apps.connector_settings();
         all.extend(added.into_iter().filter(|c| self.cfg.connectors.iter().all(|f| f.name != c.name)));
         for m in crate::catalog::manifests() {
             // A withdrawn one is offered to no one and reached by no run (`catalog_withdrawal`).
-            if all.iter().all(|c| c.name != m.id) && !self.read(|st| st.catalog.covers(m)) {
+            if all.iter().all(|c| c.name != m.id) && !s.catalog.covers(m) {
                 let mut c = crate::catalog::connector(m);
                 c.redirect_uri = c.redirect_uri.and_then(|r| self.on_this_server(&r));
                 all.push(c);
@@ -242,6 +255,12 @@ impl Kernel {
 
     pub fn connector(&self, name: &str) -> Option<Connector> {
         self.connectors().into_iter().find(|c| c.name == name)
+    }
+
+    /// Same as [`Self::connector`] when the caller already holds a `State`
+    /// read guard (avoids nested `Kernel::read`).
+    pub(crate) fn connector_in(&self, s: &crate::state::State, name: &str) -> Option<Connector> {
+        self.connectors_in(s).into_iter().find(|c| c.name == name)
     }
 }
 

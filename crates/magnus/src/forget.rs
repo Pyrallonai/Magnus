@@ -95,6 +95,7 @@ impl State {
             prefetches,
             memory_superseded,
             memory_archived,
+            memory_watermarks,
             outcomes,
             local,
             artifacts,
@@ -201,6 +202,7 @@ impl State {
         let live_mem: HashSet<&str> = library.memory().iter().map(|m| m.id.as_str()).chain(trash.items().values().filter_map(|t| t.memory().map(|m| m.id.as_str()))).collect();
         memory_superseded.retain(|old, _| live_mem.contains(old.as_str()));
         memory_archived.retain(|id| live_mem.contains(id.as_str()));
+        memory_watermarks.remove(p);
     }
 }
 

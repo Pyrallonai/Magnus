@@ -225,3 +225,65 @@ fn format_delivery_refs_emits_exact_source_ids_revisions_and_omitted_count() {
     assert!(formatted.contains("source=msg_0 rev=rev_0 feed=legacy:mo:gmail:list_messages"), "{formatted}");
     assert!(formatted.contains("5 additional references omitted"), "{formatted}");
 }
+
+#[tokio::test]
+async fn open_work_emits_wait_changed_into_due_index_and_memory_watermark_survives_and_erases() {
+    let s = crate::admin_app::tests::server_with("", |_| axum::Router::new()).await;
+    let task_id = "t_wait_1".to_string();
+    let run_id = "r_wait_1".to_string();
+    let cfg = json!({
+        "adapter": "anthropic", "model": "m", "max_retries": 0, "max_tokens": 1024,
+        "budget": { "max_usd": 5.0, "max_actions": 10, "max_model_calls": 10 },
+        "verifier": false, "instructions": "test", "harness": "test"
+    });
+    let task_ev: Ev = serde_json::from_value(json!({
+        "kind": "task_created", "task": task_id, "run": run_id, "person": "mo", "text": "wait test", "config": cfg
+    }))
+    .unwrap();
+    s.k.emit("person:mo", task_ev).await.unwrap();
+    let due_str = (Utc::now() + Duration::minutes(10)).to_rfc3339();
+    let action = crate::boundary::Action {
+        run: run_id.clone(),
+        call_id: "c_ws1".into(),
+        step_id: "s_ws1".into(),
+        tool: "work_status".into(),
+        input: json!({
+            "status": "waiting",
+            "what": "await vendor quote",
+            "then": "follow up",
+            "by": due_str,
+            "waiting_on": { "app": "gmail", "thread": "thr_w1" }
+        }),
+        issuer: crate::boundary::Issuer::Model,
+    };
+    let (_, is_err, data) = s.k.work_status_tool(&action, "k_ws1").await.unwrap();
+    assert!(!is_err);
+    let work_id = data.unwrap()["id"].as_str().unwrap().to_string();
+
+    // WaitChanged must be projected into s.attention AND indexed as DueKind::WaitDue.
+    let wait = s.k.read(|st| st.attention.wait(&work_id).cloned()).expect("WaitChanged must be emitted by work_status_tool");
+    assert!(wait.active && wait.generation == 1);
+    let idx = s.k.due_index_snapshot();
+    assert!(idx.due_at(Utc::now() + Duration::hours(1)).iter().any(|e| e.kind == DueKind::WaitDue && e.target == work_id));
+    assert!(idx.due_at(Utc::now() + Duration::hours(24)).iter().any(|e| e.kind == DueKind::Initiative && e.owner == "mo"));
+
+    // Dropping open work cancels the active wait and advances its generation.
+    assert!(s.k.drop_open_work("mo", &work_id).await.unwrap());
+    let wait2 = s.k.read(|st| st.attention.wait(&work_id).cloned()).unwrap();
+    assert!(!wait2.active && wait2.generation == 2);
+
+    // Durable Ev::MemoryWatermark projects monotonically into State and erases on forget.
+    s.k.emit("kernel:memory_pass", Ev::MemoryWatermark(crate::events::MemoryWatermarkPayload { person: "mo".into(), seq: 42 })).await.unwrap();
+    assert_eq!(s.k.read(|st| st.memory_watermarks.get("mo").copied()), Some(42));
+    s.k.emit("kernel:memory_pass", Ev::MemoryWatermark(crate::events::MemoryWatermarkPayload { person: "mo".into(), seq: 10 })).await.unwrap();
+    assert_eq!(s.k.read(|st| st.memory_watermarks.get("mo").copied()), Some(42), "watermark must be monotonic");
+    let mut state_clone = crate::state::State::default();
+    state_clone.apply(&crate::log::Event {
+        seq: 1,
+        at: Utc::now(),
+        actor: "kernel".into(),
+        ev: Ev::MemoryWatermark(crate::events::MemoryWatermarkPayload { person: "mo".into(), seq: 42 }),
+    });
+    state_clone.forget_person("mo");
+    assert!(!state_clone.memory_watermarks.contains_key("mo"), "forget_person must erase memory_watermarks");
+}

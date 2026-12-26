@@ -43,11 +43,31 @@ pub fn router() -> Router<Arc<Kernel>> {
         .route("/v1/connectors/{name}/sign-in", post(sign_in))
         .route("/v1/connectors/{name}/sign-in/complete", post(sign_in_complete))
         .route("/v1/connectors/{name}/connection", delete(disconnect))
+        .route("/v1/connectors/{name}/default-account", put(set_default_account))
         .route("/v1/registrations/{provider}", put(set_registration))
         .merge(super::personal_mcp::router())
         .merge(relay::router())
         .merge(super::client_metadata::router())
         .merge(super::store_privacy::router())
+}
+
+#[derive(serde::Deserialize)]
+struct DefaultAccountBody {
+    slot: String,
+}
+
+/// Switch the signed-in person's default account slot for connector `{name}`,
+/// advancing `selector_revision` so selector-dependent observation bindings
+/// invalidate immediately (Revision 2 §2.0).
+async fn set_default_account(AxState(k): K, Caller(p): Caller, Path(name): Path<String>, Body(b): Body<DefaultAccountBody>) -> ApiResult {
+    let slot = b.slot.trim();
+    if slot.is_empty() {
+        return Ok((StatusCode::BAD_REQUEST, Json(json!({ "error": "slot is required" }))).into_response());
+    }
+    match k.switch_default_account(&name, &p.id, slot, &format!("person:{}", p.id)).await {
+        Ok(selector_revision) => Ok(Json(json!({ "connector": name, "slot": slot, "selector_revision": selector_revision })).into_response()),
+        Err(e) => Ok((StatusCode::CONFLICT, Json(json!({ "error": e.to_string() }))).into_response()),
+    }
 }
 
 /// Alpha Vector provisions its client secret for a provider to this

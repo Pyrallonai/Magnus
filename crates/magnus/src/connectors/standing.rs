@@ -41,8 +41,14 @@ impl Kernel {
     /// else the only account there is. None when there is none, or several
     /// and no primary/selected default.
     pub(crate) fn default_account(&self, app: &str, owner: &str) -> Option<AccountRef> {
+        self.read(|s| self.default_account_in(s, app, owner))
+    }
+
+    /// Same as [`Self::default_account`] when the caller already holds a
+    /// `State` read guard (avoids nested `Kernel::read`).
+    pub(crate) fn default_account_in(&self, s: &crate::state::State, app: &str, owner: &str) -> Option<AccountRef> {
         let all = self.accounts_of(app, owner);
-        if let Some(selected) = self.read(|s| s.connections.default_slot(owner, app).map(str::to_string)) {
+        if let Some(selected) = s.connections.default_slot(owner, app) {
             if let Some(found) = all.iter().find(|a| a.slot_name() == selected) {
                 return Some(found.clone());
             }
@@ -61,10 +67,16 @@ impl Kernel {
     /// when the default account's sign-in has lapsed: a read through it
     /// cannot answer.
     pub(crate) fn watch_account(&self, c: &Connector, owner: &str) -> Option<AccountRef> {
+        self.read(|s| self.watch_account_in(s, c, owner))
+    }
+
+    /// Same as [`Self::watch_account`] when the caller already holds a
+    /// `State` read guard (avoids nested `Kernel::read`).
+    pub(crate) fn watch_account_in(&self, s: &crate::state::State, c: &Connector, owner: &str) -> Option<AccountRef> {
         if c.auth.as_deref() != Some(OAUTH) {
             return Some(AccountRef::primary(owner));
         }
-        self.default_account(&c.name, owner).filter(|a| !self.account_lapsed(c, a))
+        self.default_account_in(s, &c.name, owner).filter(|a| !self.account_lapsed(c, a))
     }
 
     /// An account of `owner`'s on `c` to list its tools through: the first

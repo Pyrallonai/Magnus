@@ -9,12 +9,19 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-const CHAT: &str = "talking with the person you work for in a chat";
 const PASS: &str = "You keep the person's long-term memory";
-const REVIEW: &str = "reviewing one person's state";
 const WOKE: &str = "The open work that woke this turn";
 const TURN: &str = "open work you recorded in this conversation woke";
 const STOPPED: &str = "did not go: the reply came first";
+
+fn has_tool(c: &Conversation, name: &str) -> bool {
+    c.body["tools"].as_array().is_some_and(|ts| ts.iter().any(|t| t["name"].as_str() == Some(name)))
+}
+
+fn is_chat(c: &Conversation) -> bool {
+    let sys = c.body["system"].to_string();
+    !sys.contains(PASS) && !has_tool(c, "task_complete")
+}
 
 fn said(c: &Conversation) -> String {
     let first = c.messages().first().cloned().unwrap_or_default();
@@ -52,19 +59,14 @@ fn model(turns: impl Fn(&str, usize) -> Reply + Send + Sync + 'static, woke: Arc
             if sys.contains(PASS) {
                 return Reply::Text(String::new());
             }
-            if sys.contains(REVIEW) {
+            if has_tool(&c, "task_complete") {
                 return done("Reviewed.");
             }
-            if sys.contains(CHAT) && c.text().contains(TURN) {
-                if c.turn() == 0 {
-                    woke.lock().unwrap().push(c.text());
-                }
+            if c.text().contains(TURN) {
+                woke.lock().unwrap().push(c.text());
                 return Reply::Text("Dana replied.".into());
             }
-            if sys.contains(CHAT) {
-                return turns(&said(&c), c.turn());
-            }
-            tool("task_fail", json!({ "reason": "not under test" }))
+            turns(&said(&c), c.turn())
         }
     })
 }
@@ -101,12 +103,7 @@ async fn a_planned_send_goes_at_its_time_only_once_approved() {
 
     chat(&bob, "Ask Jazlyn for the Q3 figures this afternoon.").await;
     let plans = planned(&bob).await;
-    assert_eq!(
-        plans.len(),
-        1,
-        "nothing planned; the model was told: {}",
-        m.requests().into_iter().rev().find(|c| c.body["system"].to_string().contains(CHAT)).map(|c| c.text()).unwrap_or_default()
-    );
+    assert_eq!(plans.len(), 1, "nothing planned; the model was told: {}", m.requests().into_iter().rev().find(is_chat).map(|c| c.text()).unwrap_or_default());
     assert!(plans[0]["plan"]["approved_by"].is_null());
     assert!(plans[0].to_string().contains("jazlyn@corp.example"), "the card does not say where it goes: {}", plans[0]);
     let id = plans[0]["id"].as_str().unwrap().to_string();
@@ -165,12 +162,7 @@ async fn the_reply_the_work_waits_on_stops_its_plan_and_wakes_the_work() {
 
     chat(&bob, "Ask Dana for the Q3 figures; if she does not answer, Jazlyn.").await;
     let plans = planned(&bob).await;
-    assert_eq!(
-        plans.len(),
-        1,
-        "nothing planned; the model was told: {}",
-        m.requests().into_iter().rev().find(|c| c.body["system"].to_string().contains(CHAT)).map(|c| c.text()).unwrap_or_default()
-    );
+    assert_eq!(plans.len(), 1, "nothing planned; the model was told: {}", m.requests().into_iter().rev().find(is_chat).map(|c| c.text()).unwrap_or_default());
     assert_eq!(plans[0]["plan"]["unless_reply"], true);
     let (_, v) = bob.get("/v1/open-work").await;
     let work = v["open_work"][0]["id"].as_str().unwrap_or_else(|| panic!("nothing open: {v}")).to_string();

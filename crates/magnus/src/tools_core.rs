@@ -57,11 +57,12 @@ pub(crate) enum Op {
     NoticeFact,
     NoticeSchedule,
     Unsubscribe,
+    ReadResult,
 }
 
 /// Every op, for the test that each is declared: a new one is added here too.
 #[cfg(test)]
-pub(crate) const ALL: [Op; 39] = [
+pub(crate) const ALL: [Op; 40] = [
     Op::WebFetch,
     Op::WebSearch,
     Op::CreateTask,
@@ -101,6 +102,7 @@ pub(crate) const ALL: [Op; 39] = [
     Op::NoticeFact,
     Op::NoticeSchedule,
     Op::Unsubscribe,
+    Op::ReadResult,
 ];
 
 /// The op that carries out a core tool, by its name.
@@ -130,8 +132,35 @@ impl Kernel {
             Op::RevokeGrant => Ok(self.revoke_grant_tool(&a.run, &a.input).await),
             Op::FindTools => {
                 let Some(run) = self.read(|s| s.runs.get(&a.run).cloned()) else { return Ok(("no such run".into(), true, None)) };
-                let v = self.find_tools(&run, a.input["query"].as_str().unwrap_or_default()).await;
+                let cursor = a.input["cursor"].as_u64().unwrap_or(0) as usize;
+                let known_revs: std::collections::HashMap<String, String> =
+                    a.input["known_revs"].as_object().map(|m| m.iter().filter_map(|(k, v)| v.as_str().map(|s| (k.clone(), s.to_string()))).collect()).unwrap_or_default();
+                let v = self.find_tools_paged(&run, a.input["query"].as_str().unwrap_or_default(), cursor, &known_revs).await;
                 Ok((v.to_string(), false, Some(v)))
+            }
+            Op::ReadResult => {
+                let call_id = s("call_id");
+                if call_id.is_empty() {
+                    return Ok(("call_id is required".into(), true, None));
+                }
+                let offset = a.input["offset"].as_u64().unwrap_or(0) as usize;
+                let limit = a.input["limit"].as_u64().map(|n| n as usize).unwrap_or(crate::run::compaction::DEFAULT_READ_RESULT_BYTES);
+                let found = self.read(|st| st.runs.get(&a.run).and_then(|r| r.results.get(&call_id).map(|res| res.text.clone())));
+                let Some(full) = found else {
+                    return Ok((format!("no recorded result `{call_id}` in this run"), true, None));
+                };
+                let total_bytes = full.len();
+                let (slice, start, end, has_more) = crate::run::compaction::slice_result(&full, offset, limit);
+                let data = json!({
+                    "call_id": call_id,
+                    "offset": start,
+                    "end": end,
+                    "total_bytes": total_bytes,
+                    "has_more": has_more,
+                    "next_offset": has_more.then_some(end),
+                    "text": slice,
+                });
+                Ok((data.to_string(), false, Some(data)))
             }
             Op::FindApps | Op::AppDetails | Op::OfferApp => {
                 let person = self.read(|s| s.runs.get(&a.run).map(|r| r.person.clone())).and_then(|p| self.person(&p));

@@ -112,11 +112,18 @@ impl Kernel {
     /// an action of the model's that changes something, recorded with it as
     /// the gate reads it (`destinations_of`), so its receipt names where it
     /// went and never the addresses the model wrote.
-    pub(crate) async fn destinations(&self, a: &Action, f: &Facts, run: &Run, person: &Person) -> std::result::Result<Option<Shown>, String> {
+    pub(crate) async fn destinations_with_account(
+        &self,
+        a: &Action,
+        f: &Facts,
+        run: &Run,
+        person: &Person,
+        bound_account: Option<&crate::connectors::AccountRef>,
+    ) -> std::result::Result<Option<Shown>, String> {
         let shown = if f.connector.is_none() && crate::tool_registry::sender_header(&a.tool) {
             Box::pin(self.unsubscribe_destinations(a, run, person)).await?
         } else {
-            self.read_destinations(a, f, run, person).await?
+            self.read_destinations_with_account(a, f, run, person, bound_account).await?
         };
         if a.issuer == Issuer::Model && f.risk.changes_state() {
             let to = self.destinations_of(a, f, shown.as_ref());
@@ -131,6 +138,17 @@ impl Kernel {
     /// words), with the person's own sign-in. Whatever stops the read stops
     /// the action: nothing is sent to an address no one has seen.
     pub(crate) async fn read_destinations(&self, a: &Action, f: &Facts, run: &Run, person: &Person) -> std::result::Result<Option<Shown>, String> {
+        self.read_destinations_with_account(a, f, run, person, None).await
+    }
+
+    pub(crate) async fn read_destinations_with_account(
+        &self,
+        a: &Action,
+        f: &Facts,
+        run: &Run,
+        person: &Person,
+        bound_account: Option<&crate::connectors::AccountRef>,
+    ) -> std::result::Result<Option<Shown>, String> {
         let Some(d) = f.connector.as_ref().and_then(|c| c.destinations.get(&f.remote)) else { return Ok(None) };
         let nothing = format!("Nothing was sent to {}.", f.app);
         let Some(id) = a.input.get(&d.id).filter(|v| !v.is_null()) else {
@@ -145,7 +163,7 @@ impl Kernel {
         let read_name = format!("{}__{}", f.app, d.read);
         let within = Within { run, action: a, prefix: "preview", stage: "destinations", what: "destination read" };
         let read = SideRead { person, app: &f.app, read: &d.read, args: json!({ d.id.as_str(): id }), within: Some(within) };
-        let read = self.authorised_read(read).await.map_err(|r| {
+        let read = self.authorised_read_for(read, bound_account).await.map_err(|r| {
             let (app, tool) = (&f.app, &a.tool);
             match r {
                 Refused::Unknown => format!("{app}'s destination read {} is not a known classified tool, so who {tool} goes to cannot be read. {nothing}", d.read),

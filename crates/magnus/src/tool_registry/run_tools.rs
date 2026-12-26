@@ -273,6 +273,7 @@ pub(super) static DECLS: &[Decl] = &[
                 "input": { "type": "object", "description": "that tool's input, exactly as it is to go" },
                 "at": { "type": "string", "description": "when it goes: a time in RFC 3339, or today or tomorrow at a time such as 9am" },
                 "unless_reply": { "type": "boolean", "description": "true when a reply on its thread, or from one of its recipients, first stops it" },
+                "before_dispatch": { "type": "boolean", "description": "true when no reply may arrive before dispatch itself" },
                 "thread": { "type": "string", "description": "the thread or conversation id a reply would come on" },
                 "work": { "type": "string", "description": "the open item it carries on, when more than one is open here" }
             }),
