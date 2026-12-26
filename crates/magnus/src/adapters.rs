@@ -428,6 +428,16 @@ impl Adapters {
             }
         }
     }
+
+    /// Check whether `adapter`/`model` explicitly advertises provider-native
+    /// adaptive reasoning (`ModelInfo::native_adaptive_reasoning`). Defaults to
+    /// `None` (unknown) whenever the catalog is unavailable or does not specify it.
+    pub async fn native_adaptive_reasoning(&self, adapter: &str, model: &str) -> Option<bool> {
+        match self.catalog(adapter).await {
+            Ok(Event::Catalog { models, .. }) => models.into_iter().find(|m| m.id == model).and_then(|m| m.native_adaptive_reasoning),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]

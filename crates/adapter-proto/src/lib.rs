@@ -229,7 +229,7 @@ impl StopReason {
     /// Classify a raw or adapter-normalized stop string without erasing the original value.
     pub fn normalize(raw: &str) -> Self {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "end_turn" | "stop" | "stop_sequence" | "completed" => Self::EndTurn,
+            "end_turn" | "end" | "stop" | "stop_sequence" | "completed" => Self::EndTurn,
             "tool_use" | "tool_calls" | "function_call" => Self::ToolUse,
             "max_tokens" | "length" | "max_output_tokens" | "incomplete" => Self::MaxTokens,
             "refusal" | "content_filter" | "safety" | "recitation" | "prohibited_content" | "spii" => Self::Refusal,

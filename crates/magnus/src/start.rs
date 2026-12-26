@@ -195,7 +195,7 @@ impl Kernel {
         if let Some(e) = self.refuse_new(&person) {
             return Err(e);
         }
-        let review = matches!(origin, Origin::Background);
+        let _ = &origin;
         let placed = self.place(&person, &text, origin).await?;
         let (task, run) = g.ids.or(placed.ids).unwrap_or_else(|| (new_id("task"), new_id("run")));
         let m = &self.cfg.model;
@@ -219,13 +219,7 @@ impl Kernel {
             escalate_to,
             lost: self.cfg.modules.lost.clone(),
             verifier_model: self.cfg.verifier.model.clone(),
-            instructions: if review {
-                crate::run::review_instructions_version()
-            } else if placed.chat.as_ref().is_some_and(|c| c.turn) {
-                crate::run::chat_instructions_version()
-            } else {
-                crate::run::instructions_version()
-            },
+            instructions: crate::run::instructions_version(),
             harness: HARNESS_VERSION.into(),
             playbook: self.read(|s| s.library.playbook_version()),
             quarantine: placed.quarantine,

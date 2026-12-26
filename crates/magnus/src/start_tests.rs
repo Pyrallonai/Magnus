@@ -38,24 +38,22 @@ async fn schedule(s: &Server) -> crate::state::Schedule {
 #[tokio::test(flavor = "multi_thread")]
 async fn each_origin_names_who_starts_the_run_and_where_it_sits() {
     let s = server_with("", |_| Router::new()).await;
-    let task = crate::run::instructions_version();
-    let chat = crate::run::chat_instructions_version();
-    let review = crate::run::review_instructions_version();
+    let v = crate::run::instructions_version();
 
     let a = admitted(&s, Start::new("mo", "take a note", Origin::Request { by: "mo".into() })).await;
-    assert_eq!((a.by.as_str(), a.chat.is_none(), a.config.instructions.as_str()), ("person:mo", true, task.as_str()));
+    assert_eq!((a.by.as_str(), a.chat.is_none(), a.config.instructions.as_str()), ("person:mo", true, v.as_str()));
     let a = admitted(&s, Start::new("mo", "take a note", Origin::Request { by: "sam".into() })).await;
     assert_eq!(a.by, "person:sam", "a request someone else decided is theirs in the log");
     let a = admitted(&s, Start::new("mo", "follow up", Origin::FollowUp)).await;
     assert_eq!(a.by, "poll");
     let a = admitted(&s, Start::new("mo", "review", Origin::Background)).await;
-    assert_eq!((a.by.as_str(), a.chat.is_none(), a.config.instructions.as_str()), ("review", true, review.as_str()));
+    assert_eq!((a.by.as_str(), a.chat.is_none(), a.config.instructions.as_str()), ("review", true, v.as_str()));
     let a = admitted(&s, Start::new("mo", "read it", Origin::Sub { parent: "r_parent".into() })).await;
     assert_eq!(a.by, "run:r_parent");
 
     let a = admitted(&s, Start::new("mo", "hello", Origin::Message { thread: "th_new".into(), new: true, spoken: true })).await;
     let c = a.chat.expect("a message is a turn in its thread");
-    assert_eq!((a.by.as_str(), c.thread.as_str(), c.turn, c.spoken, a.config.instructions.as_str()), ("person:mo", "th_new", true, true, chat.as_str()));
+    assert_eq!((a.by.as_str(), c.thread.as_str(), c.turn, c.spoken, a.config.instructions.as_str()), ("person:mo", "th_new", true, true, v.as_str()));
 
     let a = admitted(&s, Start::new("mo", "returned", Origin::Outcome { task: "t1".into(), thread: "th".into() })).await;
     assert_eq!((a.by.as_str(), (a.task.clone(), a.run.clone())), ("outcome:t1", keyed("outcome:t1")), "an outcome turn is keyed to its task, once");

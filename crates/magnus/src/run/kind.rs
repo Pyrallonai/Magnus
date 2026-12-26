@@ -40,24 +40,6 @@ pub enum RunKind {
     SubAgent(Box<RunKind>),
 }
 
-/// Which instructions a run's system context starts with.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Prompt {
-    Review,
-    Chat,
-    Task,
-}
-
-impl Prompt {
-    pub fn text(self) -> &'static str {
-        match self {
-            Prompt::Review => super::REVIEW_INSTRUCTIONS,
-            Prompt::Chat => super::CHAT_INSTRUCTIONS,
-            Prompt::Task => super::INSTRUCTIONS,
-        }
-    }
-}
-
 /// Where an ended run's outcome goes back to the agent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OutcomeReturn {
@@ -123,15 +105,6 @@ impl RunKind {
     /// outcome turn or a work turn. It reports, and asked nothing itself.
     pub fn server_turn(&self) -> bool {
         matches!(self, RunKind::OutcomeTurn | RunKind::WorkTurn)
-    }
-
-    /// The instructions it runs under. A sub-agent's are a task's.
-    pub fn prompt(&self) -> Prompt {
-        match self {
-            RunKind::Review => Prompt::Review,
-            _ if self.is_chat_turn() => Prompt::Chat,
-            _ => Prompt::Task,
-        }
     }
 
     /// Magnus's own background work (`Task::background`), a sub-agent of

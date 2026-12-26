@@ -59,11 +59,13 @@ pub(crate) enum Op {
     NoticeSchedule,
     Unsubscribe,
     ReadResult,
+    EvidenceLocate,
+    EvidenceRead,
 }
 
 /// Every op, for the test that each is declared: a new one is added here too.
 #[cfg(test)]
-pub(crate) const ALL: [Op; 41] = [
+pub(crate) const ALL: [Op; 43] = [
     Op::WebFetch,
     Op::WebSearch,
     Op::CreateTask,
@@ -105,6 +107,8 @@ pub(crate) const ALL: [Op; 41] = [
     Op::NoticeSchedule,
     Op::Unsubscribe,
     Op::ReadResult,
+    Op::EvidenceLocate,
+    Op::EvidenceRead,
 ];
 
 /// The op that carries out a core tool, by its name.
@@ -362,6 +366,8 @@ impl Kernel {
             }
             Op::PlaybookSearch => self.playbook_search(&a.run, &s("query")),
             Op::CommitmentsSearch => self.commitments_search(&a.run, &s("query")).await,
+            Op::EvidenceLocate => self.evidence_locate_tool(a).await,
+            Op::EvidenceRead => self.evidence_read_tool(a).await,
         }
     }
 

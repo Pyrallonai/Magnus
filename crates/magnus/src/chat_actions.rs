@@ -267,7 +267,7 @@ impl Kernel {
         let msg = Message { role: Role::User, content: vec![Block::Text { text: format!("{}{shown}", e.text()) }], state: None };
         let target = self.route_for(crate::run::router::TaskClass::SpokenScript, run.model());
         let model_tag = format!("{}/{}", target.adapter, target.model);
-        let system = format!("{LISTENING}\n{}", crate::run::CHARACTER);
+        let system = format!("{LISTENING}\n{}", crate::context::IDENTITY);
         let script = |blocks: &[Block]| -> String {
             let s = blocks.iter().filter_map(|b| if let Block::Text { text } = b { Some(text.as_str()) } else { None }).collect::<Vec<_>>().join("\n");
             s.trim().chars().take(crate::compose::MAX_SPOKEN).collect()
@@ -285,7 +285,7 @@ impl Kernel {
             timeout: None,
         };
         let spoken = |out: &crate::adapters::TurnOut| {
-            let character = Some(crate::run::character_version());
+            let character = Some(crate::run::instructions_version());
             Some((
                 "kernel:spoken",
                 Ev::SpokenWritten(crate::events::SpokenWrittenPayload {

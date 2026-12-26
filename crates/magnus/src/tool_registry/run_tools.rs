@@ -288,6 +288,18 @@ pub(super) static DECLS: &[Decl] = &[
             &["action"],
         )
     }),
+    // Addressable evidence handles (evidence_handles.rs): immutable revision & bounded read.
+    Decl::tool("evidence_locate", MEMORY, Exec::Core(Op::EvidenceLocate), ALWAYS, |_| obj(json!({ "query": { "type": "string" } }), &[])),
+    Decl::tool("evidence_read", MEMORY, Exec::Core(Op::EvidenceRead), ALWAYS, |_| {
+        obj(
+            json!({
+                "handle": { "type": "string" },
+                "offset": { "type": "integer" },
+                "limit": { "type": "integer" }
+            }),
+            &["handle"],
+        )
+    }),
     // Approved plans (staging/plan.rs): a send staged to go later, once
     // the person approves it.
     Decl::tool("plan_send", MEMORY, Exec::Core(Op::PlanSend), ALWAYS, |_| {

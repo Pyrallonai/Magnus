@@ -399,7 +399,7 @@ impl Kernel {
                         tools_hash: tools_hash.clone(),
                         relationship,
                         personal,
-                        character: Some(super::character_version()),
+                        character: Some(super::instructions_version()),
                     },
                 },
             )

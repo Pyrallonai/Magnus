@@ -315,7 +315,7 @@ async fn versions(State(k): K, Caller(p): Caller, h: HeaderMap) -> ApiResult {
         json!({
             "harness": crate::kernel::HARNESS_VERSION,
             "instructions": crate::run::instructions_version(),
-            "chat_instructions": crate::run::chat_instructions_version(),
+            "chat_instructions": crate::run::instructions_version(),
             "model": s.org.model().as_ref().map(|(a, m)| format!("{a}/{m}")),
             "playbook": s.library.playbook_version(),
             "latest_seq": s.org.version_changes().last().map(|c| c.0),

@@ -120,6 +120,6 @@ mod tests {
     fn chat_placement_allows_direct_work_and_sub_agents() {
         assert_eq!(placement(&CHAT, "start_sub_agent"), None);
         assert_eq!(placement(&CHAT, "create_task"), None);
-        assert!(!crate::run::CHAT_INSTRUCTIONS.contains("may only read"));
+        assert!(!crate::run::INSTRUCTIONS.contains("may only read"));
     }
 }

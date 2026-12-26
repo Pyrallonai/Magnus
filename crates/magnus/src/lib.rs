@@ -72,6 +72,7 @@ pub(crate) mod egress_client;
 pub mod envelope;
 pub mod events;
 pub mod evidence;
+pub mod evidence_handles;
 pub mod extract;
 pub mod families;
 pub mod forget;

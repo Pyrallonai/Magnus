@@ -14,6 +14,7 @@ const SEPARATOR: &str = "\n\n";
 
 /// Who said what, newest last: the whole conversation when it fits, otherwise
 /// its newest entries, after a line saying how many earlier ones are left out.
+#[cfg(test)]
 pub(crate) fn transcript(conversation: &[Value]) -> String {
     let lines: Vec<String> = conversation.iter().map(line).collect();
     let start = window_start(&lines.iter().map(|l| l.len() + SEPARATOR.len()).collect::<Vec<_>>());
@@ -46,17 +47,19 @@ pub(crate) fn messages(conversation: &[Value]) -> Vec<magnus_adapter_proto::Mess
         if text.is_empty() {
             continue;
         }
-        let role = match e["role"].as_str() {
-            Some("you" | "assistant" | "magnus") => Role::Assistant,
-            _ => Role::User,
+        let raw_role = e["role"].as_str().unwrap_or("unknown");
+        let (role, rendered) = match raw_role {
+            "you" | "assistant" | "magnus" => (Role::Assistant, text),
+            "person" | "user" => (Role::User, text),
+            other => (Role::User, format!("[recorded {other} data]: {text}")),
         };
         // Avoid leading Assistant message (some providers require User first) and merge consecutive same-role entries.
         if out.is_empty() && role == Role::Assistant {
-            out.push(Message { role: Role::User, content: vec![Block::Text { text: "(earlier conversation context)".into() }], state: None });
+            out.push(Message { role: Role::User, content: vec![Block::Text { text: "[earlier conversation context]".into() }], state: None });
         }
         match out.last_mut() {
-            Some(last) if last.role == role => last.content.push(Block::Text { text }),
-            _ => out.push(Message { role, content: vec![Block::Text { text }], state: None }),
+            Some(last) if last.role == role => last.content.push(Block::Text { text: rendered }),
+            _ => out.push(Message { role, content: vec![Block::Text { text: rendered }], state: None }),
         }
     }
     out

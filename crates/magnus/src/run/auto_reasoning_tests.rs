@@ -262,31 +262,23 @@ fn a_level_is_read_from_the_tool_or_its_text() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn trivial_greetings_short_circuit_to_low_without_calling_model() {
+async fn r13_short_messages_are_not_short_circuited_by_coded_phrase_lists_and_cuts_do_not_escalate() {
     let (s, f) = boot(Choice::Calls(json!({ "level": "high" }))).await;
     s.store().await.batch_execute(&crate::log::content_walls_sql("postgres")).await.unwrap();
     let config = json!({ "adapter": "fake", "model": "m", "max_retries": 0, "max_tokens": 100, "budget": { "max_model_calls": 3, "max_actions": 9, "max_usd": 50.0 }, "verifier": false, "instructions": "", "harness": "" });
     emit(&s, "person:mo", json!({ "kind": "task_created", "task": "t-hi", "run": "r-hi", "person": "mo", "text": "Thanks!", "config": config })).await;
     let r = current(&s, "r-hi");
-    assert_eq!(s.k.reasoning_for(&r).await.unwrap().as_deref(), Some("low"));
-    assert!(f.asked(Asked::Choice).is_empty(), "greeting should not invoke choice LLM");
-    s.done().await;
-}
+    // No coded phrase heuristic overrides model selection.
+    assert_eq!(s.k.reasoning_for(&r).await.unwrap().as_deref(), Some("high"));
+    assert_eq!(f.asked(Asked::Choice).len(), 1);
 
-#[tokio::test(flavor = "multi_thread")]
-async fn auto_reasoning_bumps_one_level_after_context_reset() {
-    let (s, f) = boot(Choice::Calls(json!({ "level": "low" }))).await;
-    for (id, start, expected) in [("r-low", "low", "medium"), ("r-med", "medium", "high"), ("r-high", "high", "high")] {
+    // Persisted auto_reasoning choice stays stable even if historical context_reset events exist.
+    for (id, start) in [("r-low", "low"), ("r-med", "medium"), ("r-high", "high")] {
         run(&s, id, None, None).await;
         emit(&s, "kernel", json!({ "kind": "reasoning_chosen", "run": id, "level": start })).await;
         emit(&s, "kernel", json!({ "kind": "context_reset", "run": id, "from": 0, "to": 1, "signal": "loop", "note": "reset" })).await;
         let r = current(&s, id);
-        assert_eq!(s.k.reasoning_for(&r).await.unwrap().as_deref(), Some(expected), "{start} -> {expected}");
+        assert_eq!(s.k.reasoning_for(&r).await.unwrap().as_deref(), Some(start), "historical cut must not escalate {start}");
     }
-    run(&s, "r-pin", Some("low"), None).await;
-    emit(&s, "kernel", json!({ "kind": "context_reset", "run": "r-pin", "from": 0, "to": 1, "signal": "loop", "note": "reset" })).await;
-    let pinned = current(&s, "r-pin");
-    assert_eq!(s.k.reasoning_for(&pinned).await.unwrap().as_deref(), Some("low"), "explicit user pick must not be overridden");
-    assert!(f.asked(Asked::Choice).is_empty());
     s.done().await;
 }

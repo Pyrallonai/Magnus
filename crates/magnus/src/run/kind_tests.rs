@@ -57,7 +57,6 @@ fn every_kind() -> State {
 #[derive(Debug, PartialEq)]
 struct Answers {
     chat: bool,
-    prompt: Prompt,
     background: bool,
     scheduled: bool,
     unattended: bool,
@@ -71,7 +70,6 @@ fn answers(s: &State, run: &str) -> Answers {
     let k = s.run_kind(run);
     Answers {
         chat: k.is_chat_turn(),
-        prompt: k.prompt(),
         background: k.is_background(),
         scheduled: k.under_schedule(),
         unattended: k.unattended(),
@@ -85,28 +83,27 @@ fn answers(s: &State, run: &str) -> Answers {
 #[test]
 fn every_kind_answers_every_question() {
     use OutcomeReturn::*;
-    use Prompt::{Chat, Review, Task};
     let s = every_kind();
     let sub_of = |k: RunKind| RunKind::SubAgent(Box::new(k));
     #[rustfmt::skip]
     let table: Vec<(&str, RunKind, Answers)> = vec![
-        // run, kind, then (chat turn, prompt, background,
+        // run, kind, then (chat turn, background,
         // under schedule, unattended, loop governed, end wakes review,
         // label, outcome)
-        ("r_turn", RunKind::ChatTurn, a(true, Chat, false, false, false, false, false, "chat", None)),
-        ("r_oturn", RunKind::OutcomeTurn, a(true, Chat, false, false, false, false, false, "chat", None)),
+        ("r_turn", RunKind::ChatTurn, a(true, false, false, false, false, false, "chat", None)),
+        ("r_oturn", RunKind::OutcomeTurn, a(true, false, false, false, false, false, "chat", None)),
         // A work turn talks in its conversation, but is Magnus's own: governed, and unwatched.
-        ("r_wturn", RunKind::WorkTurn, a(true, Chat, false, false, true, true, false, "chat", None)),
-        ("r_plain", RunKind::Task, a(false, Task, false, false, false, false, true, "task", None)),
-        ("r_fromchat", RunKind::Task, a(false, Task, false, false, false, false, false, "task", Some(ToConversation))),
-        ("r_sched", RunKind::Scheduled, a(false, Task, false, true, true, true, false, "scheduled", Some(ToScheduleThread))),
-        ("r_review", RunKind::Review, a(false, Review, true, false, true, true, false, "background", None)),
-        ("r_poll", RunKind::Poll, a(false, Task, true, false, true, false, false, "background", None)),
-        ("r_sub_turn", sub_of(RunKind::ChatTurn), a(false, Task, false, false, false, false, false, "sub_agent", Some(ToParent))),
-        ("r_sub_review", sub_of(RunKind::Review), a(false, Task, true, false, true, true, false, "sub_agent", Some(ToParent))),
-        ("r_sub_sched", sub_of(RunKind::Scheduled), a(false, Task, false, true, true, true, false, "sub_agent", Some(ToParent))),
+        ("r_wturn", RunKind::WorkTurn, a(true, false, false, true, true, false, "chat", None)),
+        ("r_plain", RunKind::Task, a(false, false, false, false, false, true, "task", None)),
+        ("r_fromchat", RunKind::Task, a(false, false, false, false, false, false, "task", Some(ToConversation))),
+        ("r_sched", RunKind::Scheduled, a(false, false, true, true, true, false, "scheduled", Some(ToScheduleThread))),
+        ("r_review", RunKind::Review, a(false, true, false, true, true, false, "background", None)),
+        ("r_poll", RunKind::Poll, a(false, true, false, true, false, false, "background", None)),
+        ("r_sub_turn", sub_of(RunKind::ChatTurn), a(false, false, false, false, false, false, "sub_agent", Some(ToParent))),
+        ("r_sub_review", sub_of(RunKind::Review), a(false, true, false, true, true, false, "sub_agent", Some(ToParent))),
+        ("r_sub_sched", sub_of(RunKind::Scheduled), a(false, false, true, true, true, false, "sub_agent", Some(ToParent))),
         // A run the log does not hold answers as a plain task.
-        ("r_gone", RunKind::Task, a(false, Task, false, false, false, false, true, "task", None)),
+        ("r_gone", RunKind::Task, a(false, false, false, false, false, true, "task", None)),
     ];
     for (run, kind, want) in table {
         assert_eq!(s.run_kind(run), kind, "{run} is the wrong kind");
@@ -117,18 +114,8 @@ fn every_kind_answers_every_question() {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn a(
-    chat: bool,
-    prompt: Prompt,
-    background: bool,
-    scheduled: bool,
-    unattended: bool,
-    loop_governed: bool,
-    wakes_review: bool,
-    label: &'static str,
-    outcome: Option<OutcomeReturn>,
-) -> Answers {
-    Answers { chat, prompt, background, scheduled, unattended, loop_governed, wakes_review, label, outcome }
+fn a(chat: bool, background: bool, scheduled: bool, unattended: bool, loop_governed: bool, wakes_review: bool, label: &'static str, outcome: Option<OutcomeReturn>) -> Answers {
+    Answers { chat, background, scheduled, unattended, loop_governed, wakes_review, label, outcome }
 }
 
 /// A sub-agent of a review left waiting on a question is ended with it, as

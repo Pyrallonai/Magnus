@@ -25,7 +25,6 @@
 use crate::chat::derived;
 use crate::events::Opener;
 use crate::kernel::Kernel;
-use crate::run::{OPENER, OPENER_APP};
 use crate::start::{Given, Origin, Start};
 use serde_json::json;
 use std::sync::Arc;
@@ -131,7 +130,7 @@ impl Kernel {
         // The welcome conversation.
         let Some(app) = app else { return self.open_welcome(person, task, run).await };
         let app_title = self.all_connectors().into_iter().find(|(c, _)| c.name == app).and_then(|(c, _)| c.title).unwrap_or_else(|| crate::connectors::title(app));
-        let text = OPENER_APP.replace("{app}", &app_title);
+        let text = format!("Connected app available: {app_title}.");
         let title = title(&Opener { app: Some(app.to_string()), app_title: Some(app_title) });
         // Magnus's own background work, as a review is: no conversation.
         let given = Given { ids: Some((task, run)), title: Some(title), ..Default::default() };
@@ -176,7 +175,7 @@ impl Kernel {
         }
         let title = title(&Opener { app: None, app_title: None });
         let given = Given { title: Some(title), ..Default::default() };
-        self.start(Start::new(person, OPENER, Origin::Background).given(given)).await?;
+        self.start(Start::new(person, "Background discovery window for connected apps.", Origin::Background).given(given)).await?;
         Ok(true)
     }
 }

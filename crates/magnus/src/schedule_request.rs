@@ -144,9 +144,7 @@ mod tests {
             assert!(crate::tools::builtin(gone).is_none(), "{gone} is still a built-in");
             assert!(!include_str!("../instructions/tools.json").contains(&format!("\"{gone}\"")), "{gone} is still described");
         }
-        for prompt in [crate::run::CHAT_INSTRUCTIONS, crate::run::REVIEW_INSTRUCTIONS, crate::run::OPENER, crate::run::OPENER_APP] {
-            assert!(!prompt.contains("propose_task") && !prompt.contains("propose_schedule"), "{prompt:.120}");
-        }
+        assert!(!crate::run::INSTRUCTIONS.contains("propose_task") && !crate::run::INSTRUCTIONS.contains("propose_schedule"));
         let suggest = crate::tools::chat_specs().into_iter().find(|t| t.name == "suggest").expect("suggest");
         assert_eq!(suggest.input_schema["required"], json!(["title", "goal", "evidence", "permissions"]));
     }
