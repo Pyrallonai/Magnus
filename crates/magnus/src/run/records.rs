@@ -126,7 +126,18 @@ impl Kernel {
                     }),
                 );
                 if let Some(ref wid) = work_id {
-                    let _ = self.bind_work_blocker(&run.person, rid, wid, &item, op_id.clone(), "question", &q, !has_sibling_calls).await;
+                    let _ = self
+                        .bind_work_blocker(crate::open_work::WorkBlockerSpec {
+                            person: &run.person,
+                            run_id: rid,
+                            work_id: wid,
+                            request_id: &item,
+                            operation_id: op_id.clone(),
+                            kind: "question",
+                            summary: &q,
+                            blocks_all_branches: !has_sibling_calls,
+                        })
+                        .await;
                 }
                 if has_sibling_calls {
                     // Sibling independent calls exist in this reply: record the question card
@@ -230,8 +241,6 @@ impl Kernel {
                     self.result(rid, call_id, "observe needs what, why and evidence. A retry with the same values will not help.", true).await?;
                 } else if let Some(denied) = self.loop_deny(run, "suggest", None) {
                     self.result(rid, call_id, format!("{denied}. A retry will not help."), true).await?;
-                } else if let Some(told) = self.already_told(&run.person, what, why, evidence) {
-                    self.result(rid, call_id, told, false).await?;
                 } else {
                     let at = self.notify_due(&run.person);
                     let item =

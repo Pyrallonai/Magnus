@@ -62,10 +62,6 @@ pub struct Kernel {
     pub(crate) live_tools: tokio::sync::Mutex<HashMap<String, (Instant, Vec<AppTool>)>>,
     /// Each connection whose app refused Magnus when last asked for its tools, with its answer: said in the person's app index.
     pub(crate) refused_apps: Mutex<HashMap<String, String>>,
-    /// Each person's state as their last review started (`review_news`).
-    pub(crate) reviewed_state: Mutex<HashMap<String, u64>>,
-    /// The scheduled polls that answered (`watch_reads`).
-    pub(crate) answered_polls: crate::watch_reads::Answered,
     /// The next free quarantine handle number of each quarantined tree, by its top run (`quarantine_runtime::reserve_handles`).
     pub(crate) handle_reservations: Mutex<HashMap<String, usize>>,
     pub live_text: Arc<Live>,
@@ -109,8 +105,6 @@ pub struct Kernel {
     pub(crate) workflow_recorder: crate::workflow::Recorder,
     /// Event-driven wakeup signal for `Kernel::sweep` when due work or attention items commit.
     pub(crate) due_notify: tokio::sync::Notify,
-    /// Per-person independent cadence initiative backoff state (`InitiativeState`).
-    pub(crate) initiative_states: Mutex<HashMap<String, crate::attention::InitiativeState>>,
     /// Queued `(connector, account)` pairs awaiting background `tools/list` refresh, keyed by `account.name(connector)`.
     pub(crate) pending_tool_refreshes: Mutex<HashMap<String, (String, crate::connectors::AccountRef)>>,
     /// In-flight background `tools/list` refreshes keyed by `account.name(connector)`.
@@ -169,8 +163,6 @@ impl Kernel {
             leases: Mutex::new(HashMap::new()),
             live_tools: tokio::sync::Mutex::new(HashMap::new()),
             refused_apps: Mutex::new(HashMap::new()),
-            reviewed_state: Mutex::new(HashMap::new()),
-            answered_polls: Default::default(),
             handle_reservations: Mutex::new(HashMap::new()),
             live_text,
             spend_holds: Default::default(),
@@ -193,7 +185,6 @@ impl Kernel {
             virtual_displays: Default::default(),
             workflow_recorder: crate::workflow::Recorder::new(),
             due_notify: tokio::sync::Notify::new(),
-            initiative_states: Mutex::new(HashMap::new()),
             pending_tool_refreshes: Mutex::new(HashMap::new()),
             refreshing_tools: Mutex::new(HashSet::new()),
             due_index_cache: Mutex::new(((-1, 0, 0, 0), crate::attention::DueIndex::default())),
@@ -205,6 +196,10 @@ impl Kernel {
         // not see it. Revoking its sign-ins at their providers goes on in
         // the background.
         k.finish_kill_switch().await;
+        // Reconcile pre-existing legacy vault sign-ins and any interrupted
+        // pending connection generations before the first poll runs (R14).
+        k.reconcile_legacy_vault_connections().await;
+        k.reconcile_pending_connections().await;
         // Items left open under asks spec rev 140 retired are put in their
         // current form before any run is driven (`legacy_items`).
         let retired = k.retire_legacy_items().await?;
@@ -337,30 +332,22 @@ impl Kernel {
                 }
             }
         }
-        // Wake the ordered due scheduler on attention, schedule, wait, or plan commits,
-        // and reset initiative backoff when new scopes or observations arrive.
+        // Wake the ordered due scheduler on attention, connection, schedule, wait, or plan commits.
         let mut wake_due = false;
         for ev in es {
-            match &ev.ev {
-                Ev::Attention(crate::attention::Change::DeliveryBatch { owner, .. }) => {
-                    self.reset_initiative_scope(owner, ev.at);
-                    wake_due = true;
-                }
-                Ev::ConnectionChanged(p) if p.lifecycle == crate::events::ConnectionLifecycle::Active => {
-                    self.reset_initiative_scope(&p.owner, ev.at);
-                    wake_due = true;
-                }
+            if matches!(
+                &ev.ev,
                 Ev::Attention(_)
-                | Ev::OpenWork(_)
-                | Ev::Staged(_)
-                | Ev::ScheduleChanged { .. }
-                | Ev::ScheduleSet { .. }
-                | Ev::FeedAdvanced(_)
-                | Ev::Suspended { .. }
-                | Ev::Resumed { .. } => {
-                    wake_due = true;
-                }
-                _ => {}
+                    | Ev::ConnectionChanged(_)
+                    | Ev::OpenWork(_)
+                    | Ev::Staged(_)
+                    | Ev::ScheduleChanged { .. }
+                    | Ev::ScheduleSet { .. }
+                    | Ev::FeedAdvanced(_)
+                    | Ev::Suspended { .. }
+                    | Ev::Resumed { .. }
+            ) {
+                wake_due = true;
             }
         }
         if wake_due {
@@ -532,6 +519,7 @@ impl Kernel {
     pub async fn sweep(self: Arc<Self>) {
         loop {
             let now = chrono::Utc::now();
+            self.reconcile_legacy_vault_connections().await;
             self.reconcile_pending_connections().await;
             // People's schedules (`schedule_sweep`).
             self.sweep_schedules(now).await;
@@ -606,8 +594,18 @@ impl Kernel {
         // other stop ends it, and the next wake tries again. The log keeps
         // why, for the run inspector; the person sees nothing.
         if self.run_kind(run).is_background() && !crate::halts::is_kill(reason) && !self.read(|s| s.background_waits(reason)) {
-            let ended = Ev::Failed { run: run.into(), reason: format!("background work ended rather than wait on its person ({reason})"), by: "kernel".into() };
-            self.emit("kernel", ended).await?;
+            let rid = run.to_string();
+            let why = format!("background work ended rather than wait on its person ({reason})");
+            let _ = self
+                .try_emit_all::<(), ()>(move |s| {
+                    if s.runs.get(&rid).is_none_or(|r| r.status.terminal()) {
+                        return CheckedPlan::Replay(());
+                    }
+                    let mut evs = vec![("kernel".into(), Ev::Failed { run: rid.clone(), reason: why.clone(), by: "kernel".into() })];
+                    evs.extend(crate::run::disposition::build_atomic_settlement_events(s, &rid, false));
+                    CheckedPlan::Emit(evs, ())
+                })
+                .await?;
             self.on_stop(run, true).await;
             return Ok(());
         }
@@ -636,18 +634,27 @@ impl Kernel {
     /// (`background_work`): each such run ends, and every card it put up
     /// that is neither one of its outputs nor an ask is put away.
     pub async fn settle_background(&self) {
-        let (runs, items) = self.read(|s| s.background_to_settle());
-        if runs.is_empty() && items.is_empty() {
-            return;
-        }
-        let mut evs: Vec<(&str, Ev)> = items
-            .into_iter()
-            .map(|id| ("kernel", Ev::ItemResolved { id, decision: "dismiss".into(), scope: None, text: Some("background work: not the person's to answer".into()) }))
-            .collect();
-        evs.extend(runs.iter().map(|r| ("kernel", Ev::Failed { run: r.clone(), reason: "background work ended rather than wait on its person".into(), by: "kernel".into() })));
-        self.tell(evs).await;
-        for r in &runs {
-            self.on_stop(r, true).await;
+        let settled_runs = self
+            .try_emit_all::<Vec<String>, ()>(|s| {
+                let (runs, items) = s.background_to_settle();
+                if runs.is_empty() && items.is_empty() {
+                    return CheckedPlan::Replay(Vec::new());
+                }
+                let mut evs: Vec<(String, Ev)> = items
+                    .into_iter()
+                    .map(|id| ("kernel".into(), Ev::ItemResolved { id, decision: "dismiss".into(), scope: None, text: Some("background work: not the person's to answer".into()) }))
+                    .collect();
+                for r in &runs {
+                    evs.push(("kernel".into(), Ev::Failed { run: r.clone(), reason: "background work ended rather than wait on its person".into(), by: "kernel".into() }));
+                    evs.extend(crate::run::disposition::build_atomic_settlement_events(s, r, false));
+                }
+                CheckedPlan::Emit(evs, runs)
+            })
+            .await;
+        if let Ok(crate::commit::WriteOutcome::Committed { receipt: runs, .. }) = settled_runs {
+            for r in &runs {
+                self.on_stop(r, true).await;
+            }
         }
     }
 

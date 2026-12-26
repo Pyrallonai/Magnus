@@ -23,6 +23,7 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub use command::router;
+pub(crate) use command::WorkBlockerSpec;
 pub(crate) use turn::{turn_reply_shows, turn_thread};
 pub(crate) use wake::{due_to_wake, is_reply, news, of_reason, reason, same_app};
 
@@ -159,34 +160,6 @@ pub enum WorkOp {
     },
 }
 
-/// Checked, idempotent mutation event on an `open_work::Item`.
-/// Free-text fields (`what`, `waiting_from`, `note`, `reason`, `blocker_summary`)
-/// are top-level so `events_content.rs` splits them into erasable owner content.
-#[derive(Serialize, Deserialize, Clone, Debug)]
-pub struct CommandApplied {
-    #[serde(default = "schema_v1")]
-    pub v: u32,
-    pub id: String,
-    pub person: String,
-    #[serde(default)]
-    pub run: Option<String>,
-    pub command_id: String,
-    pub command_digest: String,
-    pub expected_revision: u64,
-    pub resulting_revision: u64,
-    pub operation: WorkOp,
-    #[serde(default)]
-    pub what: String,
-    #[serde(default)]
-    pub waiting_from: String,
-    #[serde(default)]
-    pub note: String,
-    #[serde(default)]
-    pub reason: String,
-    #[serde(default)]
-    pub blocker_summary: String,
-}
-
 /// Historical `set` event payload (preserved for log replay).
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Set {
@@ -221,6 +194,34 @@ pub struct Set {
     /// The taint of the run that said so: its words may come from mail.
     #[serde(default)]
     pub label: Label,
+}
+
+/// Checked, idempotent mutation event on an `open_work::Item`.
+/// Free-text fields (`what`, `waiting_from`, `note`, `reason`, `blocker_summary`)
+/// are top-level so `events_content.rs` splits them into erasable owner content.
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct CommandApplied {
+    #[serde(default = "schema_v1")]
+    pub v: u32,
+    pub id: String,
+    pub person: String,
+    #[serde(default)]
+    pub run: Option<String>,
+    pub command_id: String,
+    pub command_digest: String,
+    pub expected_revision: u64,
+    pub resulting_revision: u64,
+    pub operation: WorkOp,
+    #[serde(default)]
+    pub what: String,
+    #[serde(default)]
+    pub waiting_from: String,
+    #[serde(default)]
+    pub note: String,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub blocker_summary: String,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]

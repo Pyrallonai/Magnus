@@ -695,7 +695,7 @@ mod tests {
             Message { role: Role::User, content: vec![img("shot-2")], state: None },
             Message { role: Role::User, content: vec![Block::ToolResult { call_id: "c3".into(), content: vec![img("shot-3")], is_error: false }], state: None },
         ];
-        prune_old_images(&mut msgs, 2, 1);
+        prune_old_images(&mut msgs, 1, 2, 1);
         assert!(matches!(&msgs[0].content[0], Block::Image { data_b64, .. } if data_b64 == "user-upload"));
         match &msgs[1].content[0] {
             Block::ToolResult { content, .. } => assert!(matches!(&content[0], Block::Text { text } if text.contains("omitted"))),
@@ -706,6 +706,19 @@ mod tests {
             Block::ToolResult { content, .. } => assert!(matches!(&content[0], Block::Image { data_b64, .. } if data_b64 == "shot-3")),
             other => panic!("unexpected {other:?}"),
         }
+
+        // R11: User-attached image at index 2 (after prior chat turns) is protected when first_expendable_idx == 3.
+        let mut multi = vec![
+            Message { role: Role::User, content: vec![Block::Text { text: "prior turn".into() }], state: None },
+            Message { role: Role::Assistant, content: vec![Block::Text { text: "prior reply".into() }], state: None },
+            Message { role: Role::User, content: vec![img("current-user-upload")], state: None },
+            Message { role: Role::User, content: vec![img("shot-1")], state: None },
+            Message { role: Role::User, content: vec![img("shot-2")], state: None },
+            Message { role: Role::User, content: vec![img("shot-3")], state: None },
+        ];
+        prune_old_images(&mut multi, 3, 2, 1);
+        assert!(matches!(&multi[2].content[0], Block::Image { data_b64, .. } if data_b64 == "current-user-upload"), "user image at index 2 must never be pruned");
+        assert!(matches!(&multi[3].content[0], Block::Text { text } if text.contains("omitted")));
     }
 
     #[test]
@@ -723,18 +736,18 @@ mod tests {
 
         // Up to 5 screenshots (keep=2, batch=4): zero pruning, prefix stays untouched.
         let mut five = make(5);
-        prune_old_images(&mut five, 2, 4);
+        prune_old_images(&mut five, 1, 2, 4);
         assert!(five[1..].iter().all(is_img), "pruned before reaching batch boundary");
 
         // At 6 screenshots: drops 1..=4, keeps 5..=6.
         let mut six = make(6);
-        prune_old_images(&mut six, 2, 4);
+        prune_old_images(&mut six, 1, 2, 4);
         assert!(six[1..=4].iter().all(|m| !is_img(m)));
         assert!(six[5..=6].iter().all(is_img));
 
         // At 7 screenshots: STILL drops only 1..=4 (step 5 stays untouched -> cache hit!).
         let mut seven = make(7);
-        prune_old_images(&mut seven, 2, 4);
+        prune_old_images(&mut seven, 1, 2, 4);
         assert!(seven[1..=4].iter().all(|m| !is_img(m)));
         assert!(seven[5..=7].iter().all(is_img));
     }

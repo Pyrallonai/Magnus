@@ -218,13 +218,40 @@ fn fetch_profile_and_aliases(get: &mut GmailGet) -> Result<(String, BTreeSet<Str
     Ok((history_id, aliases))
 }
 
-fn enumerate_seed_ids(labels: &[String], get: &mut GmailGet, gaps: &mut Vec<CoverageGap>) -> Result<Vec<String>, Failure> {
+enum GmailResume {
+    Seed { anchor_hid: String, page_token: String },
+    History { start_hid: String, page_token: String },
+}
+
+impl GmailResume {
+    fn parse(raw: &str) -> Option<Self> {
+        let mut parts = raw.splitn(3, ':');
+        let kind = parts.next()?;
+        let id = parts.next().filter(|s| !s.is_empty())?;
+        let tok = parts.next().filter(|s| !s.is_empty())?;
+        match kind {
+            "seed" => Some(Self::Seed { anchor_hid: id.to_string(), page_token: tok.to_string() }),
+            "history" => Some(Self::History { start_hid: id.to_string(), page_token: tok.to_string() }),
+            _ => None,
+        }
+    }
+
+    fn seed(anchor_hid: &str, page_token: &str) -> String {
+        format!("seed:{anchor_hid}:{page_token}")
+    }
+
+    fn history(start_hid: &str, page_token: &str) -> String {
+        format!("history:{start_hid}:{page_token}")
+    }
+}
+
+fn enumerate_seed_ids(labels: &[String], start_page_token: Option<&str>, get: &mut GmailGet) -> Result<(Vec<String>, Option<String>), Failure> {
     let mut ids = Vec::new();
     let mut seen = BTreeSet::new();
-    let mut page_token: Option<String> = None;
+    let mut page_token: Option<String> = start_page_token.map(String::from);
     let label_qs: String = labels.iter().map(|l| format!("&labelIds={}", enc(l))).collect();
 
-    for page_idx in 0..MAX_SEED_PAGES {
+    for _ in 0..MAX_SEED_PAGES {
         let mut path = format!("/messages?maxResults={LIST_PAGE_SIZE}{label_qs}");
         if let Some(ref tok) = page_token {
             path.push_str(&format!("&pageToken={}", enc(tok)));
@@ -242,30 +269,27 @@ fn enumerate_seed_ids(labels: &[String], get: &mut GmailGet, gaps: &mut Vec<Cove
         }
         page_token = resp.json["nextPageToken"].as_str().filter(|s| !s.is_empty()).map(String::from);
         if page_token.is_none() {
-            return Ok(ids);
-        }
-        if page_idx + 1 == MAX_SEED_PAGES {
-            gaps.push(CoverageGap::new("incomplete_range", "seed enumeration reached page cap", true));
+            return Ok((ids, None));
         }
     }
-    Ok(ids)
+    Ok((ids, page_token))
 }
 
 enum HistoryOutcome {
-    Ok { terminal_history_id: String, touched_ids: Vec<String>, deleted_ids: Vec<String> },
+    Ok { terminal_history_id: String, touched_ids: Vec<String>, deleted_ids: Vec<String>, next_page_token: Option<String> },
     ExpiredHistoryId,
 }
 
-fn replay_history(start_history_id: &str, labels: &[String], get: &mut GmailGet, gaps: &mut Vec<CoverageGap>) -> Result<HistoryOutcome, Failure> {
+fn replay_history(start_history_id: &str, labels: &[String], start_page_token: Option<&str>, get: &mut GmailGet) -> Result<HistoryOutcome, Failure> {
     let mut touched = Vec::new();
     let mut touched_set = BTreeSet::new();
     let mut deleted = Vec::new();
     let mut deleted_set = BTreeSet::new();
     let mut terminal = start_history_id.to_string();
-    let mut page_token: Option<String> = None;
+    let mut page_token: Option<String> = start_page_token.map(String::from);
     let label_filter = if labels.len() == 1 { format!("&labelId={}", enc(&labels[0])) } else { String::new() };
 
-    for page_idx in 0..MAX_HISTORY_PAGES {
+    for _ in 0..MAX_HISTORY_PAGES {
         let mut path = format!("/history?startHistoryId={}&maxResults=500{label_filter}", enc(start_history_id));
         if let Some(ref tok) = page_token {
             path.push_str(&format!("&pageToken={}", enc(tok)));
@@ -300,13 +324,10 @@ fn replay_history(start_history_id: &str, labels: &[String], get: &mut GmailGet,
         }
         page_token = resp.json["nextPageToken"].as_str().filter(|s| !s.is_empty()).map(String::from);
         if page_token.is_none() {
-            return Ok(HistoryOutcome::Ok { terminal_history_id: terminal, touched_ids: touched, deleted_ids: deleted });
-        }
-        if page_idx + 1 == MAX_HISTORY_PAGES {
-            gaps.push(CoverageGap::new("incomplete_range", "history replay reached page cap", true));
+            return Ok(HistoryOutcome::Ok { terminal_history_id: terminal, touched_ids: touched, deleted_ids: deleted, next_page_token: None });
         }
     }
-    Ok(HistoryOutcome::Ok { terminal_history_id: terminal, touched_ids: touched, deleted_ids: deleted })
+    Ok(HistoryOutcome::Ok { terminal_history_id: terminal, touched_ids: touched, deleted_ids: deleted, next_page_token: page_token })
 }
 
 fn hydrate_message(id: &str, fallback_rev: &str, aliases: &BTreeSet<String>, get: &mut GmailGet, gaps: &mut Vec<CoverageGap>) -> Result<ChangeV1, Failure> {
@@ -412,41 +433,116 @@ pub(crate) fn observe_with(req: &ObserveV1, get: &mut GmailGet) -> Result<Observ
     let observed_start = now_iso_ms();
     let labels = selector_labels(&req.resource_selector);
     let mut gaps: Vec<CoverageGap> = Vec::new();
+    let resume = match req.page_ref.as_deref() {
+        Some(raw) => match GmailResume::parse(raw) {
+            Some(parsed) => Some(parsed),
+            None => {
+                gaps.push(CoverageGap::new("incomplete_range", "malformed Gmail continuation_ref", true));
+                return Ok(ObservationPageV1 {
+                    feed_ref: req.feed_ref.clone(),
+                    adapter_kind: ADAPTER_GMAIL_HISTORY_V1.into(),
+                    observed_start,
+                    observed_finish: now_iso_ms(),
+                    changes: vec![],
+                    continuation_ref: None,
+                    terminal_cursor_ref: None,
+                    gaps,
+                    complete: false,
+                    completeness_basis: "incomplete".into(),
+                    provider_sequence: None,
+                });
+            }
+        },
+        None => None,
+    };
+
     let (anchor_history_id, aliases) = fetch_profile_and_aliases(get)?;
 
-    let mut need_full_seed = req.expected_checkpoint.is_none() || req.mode == "seed";
+    let mut need_full_seed = false;
     let mut terminal_history_id = anchor_history_id.clone();
     let mut touched_ids: Vec<String> = Vec::new();
     let mut deleted_ids: Vec<String> = Vec::new();
+    let mut continuation_ref: Option<String> = None;
 
-    if !need_full_seed {
-        if let Some(ref start_hid) = req.expected_checkpoint {
-            match replay_history(start_hid, &labels, get, &mut gaps)? {
-                HistoryOutcome::Ok { terminal_history_id: th, touched_ids: t, deleted_ids: d } => {
-                    terminal_history_id = th;
-                    touched_ids = t;
-                    deleted_ids = d;
+    match resume {
+        Some(GmailResume::Seed { anchor_hid, page_token }) => {
+            terminal_history_id = anchor_hid.clone();
+            let (seeded, next_tok) = enumerate_seed_ids(&labels, Some(&page_token), get)?;
+            touched_ids.extend(seeded);
+            if let Some(tok) = next_tok {
+                continuation_ref = Some(GmailResume::seed(&anchor_hid, &tok));
+            } else {
+                match replay_history(&anchor_hid, &labels, None, get)? {
+                    HistoryOutcome::Ok { terminal_history_id: th, touched_ids: catchup, deleted_ids: catchup_del, next_page_token } => {
+                        terminal_history_id = th;
+                        touched_ids.extend(catchup);
+                        deleted_ids.extend(catchup_del);
+                        if let Some(ctok) = next_page_token {
+                            continuation_ref = Some(GmailResume::history(&anchor_hid, &ctok));
+                        }
+                    }
+                    HistoryOutcome::ExpiredHistoryId => {
+                        gaps.push(CoverageGap::new("history_lost", "Gmail anchor historyId expired during seed catch-up", false));
+                    }
                 }
-                HistoryOutcome::ExpiredHistoryId => {
-                    gaps.push(CoverageGap::new("history_lost", format!("Gmail startHistoryId {start_hid} expired; performed full resync"), false));
-                    need_full_seed = true;
+            }
+        }
+        Some(GmailResume::History { start_hid, page_token }) => match replay_history(&start_hid, &labels, Some(&page_token), get)? {
+            HistoryOutcome::Ok { terminal_history_id: th, touched_ids: t, deleted_ids: d, next_page_token } => {
+                terminal_history_id = th;
+                touched_ids = t;
+                deleted_ids = d;
+                if let Some(tok) = next_page_token {
+                    continuation_ref = Some(GmailResume::history(&start_hid, &tok));
+                }
+            }
+            HistoryOutcome::ExpiredHistoryId => {
+                gaps.push(CoverageGap::new("history_lost", format!("Gmail startHistoryId {start_hid} expired during continuation; performed full resync"), false));
+                need_full_seed = true;
+            }
+        },
+        None => {
+            need_full_seed = req.expected_checkpoint.is_none() || req.mode == "seed";
+            if !need_full_seed {
+                if let Some(ref start_hid) = req.expected_checkpoint {
+                    match replay_history(start_hid, &labels, None, get)? {
+                        HistoryOutcome::Ok { terminal_history_id: th, touched_ids: t, deleted_ids: d, next_page_token } => {
+                            terminal_history_id = th;
+                            touched_ids = t;
+                            deleted_ids = d;
+                            if let Some(tok) = next_page_token {
+                                continuation_ref = Some(GmailResume::history(start_hid, &tok));
+                            }
+                        }
+                        HistoryOutcome::ExpiredHistoryId => {
+                            gaps.push(CoverageGap::new("history_lost", format!("Gmail startHistoryId {start_hid} expired; performed full resync"), false));
+                            need_full_seed = true;
+                        }
+                    }
                 }
             }
         }
     }
 
     if need_full_seed {
-        // Anchor was captured via `/profile` BEFORE enumeration; enumerate all pages then replay from anchor.
-        let seeded = enumerate_seed_ids(&labels, get, &mut gaps)?;
+        // Anchor was captured via `/profile` BEFORE enumeration; enumerate pages then replay from anchor once complete.
+        let (seeded, next_tok) = enumerate_seed_ids(&labels, None, get)?;
         touched_ids.extend(seeded);
-        match replay_history(&anchor_history_id, &labels, get, &mut gaps)? {
-            HistoryOutcome::Ok { terminal_history_id: th, touched_ids: catchup, deleted_ids: catchup_del } => {
-                terminal_history_id = th;
-                touched_ids.extend(catchup);
-                deleted_ids.extend(catchup_del);
-            }
-            HistoryOutcome::ExpiredHistoryId => {
-                gaps.push(CoverageGap::new("history_lost", "Gmail anchor historyId expired during seed catch-up", false));
+        if let Some(tok) = next_tok {
+            continuation_ref = Some(GmailResume::seed(&anchor_history_id, &tok));
+        } else {
+            match replay_history(&anchor_history_id, &labels, None, get)? {
+                HistoryOutcome::Ok { terminal_history_id: th, touched_ids: catchup, deleted_ids: catchup_del, next_page_token } => {
+                    terminal_history_id = th;
+                    touched_ids.extend(catchup);
+                    deleted_ids.extend(catchup_del);
+                    if let Some(ctok) = next_page_token {
+                        continuation_ref = Some(GmailResume::history(&anchor_history_id, &ctok));
+                    }
+                }
+                HistoryOutcome::ExpiredHistoryId => {
+                    gaps.push(CoverageGap::new("history_lost", "Gmail anchor historyId expired during seed catch-up", false));
+                }
             }
         }
     }
@@ -494,7 +590,7 @@ pub(crate) fn observe_with(req: &ObserveV1, get: &mut GmailGet) -> Result<Observ
     }
 
     let observed_finish = now_iso_ms();
-    let complete = !gaps.iter().any(|g| g.kind == "incomplete_range");
+    let complete = continuation_ref.is_none() && !gaps.iter().any(|g| g.kind == "incomplete_range");
     let completeness_basis = if complete && gaps.is_empty() { "history_replay_complete" } else { "incomplete" };
 
     Ok(ObservationPageV1 {
@@ -503,7 +599,7 @@ pub(crate) fn observe_with(req: &ObserveV1, get: &mut GmailGet) -> Result<Observ
         observed_start,
         observed_finish,
         changes: by_id.into_values().collect(),
-        continuation_ref: None,
+        continuation_ref,
         terminal_cursor_ref: complete.then_some(terminal_history_id.clone()),
         gaps,
         complete,

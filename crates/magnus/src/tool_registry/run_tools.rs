@@ -311,7 +311,7 @@ pub(super) static DECLS: &[Decl] = &[
                 "unless_reply": { "type": "boolean", "description": "true when a reply on its thread, or from one of its recipients, first stops it" },
                 "before_dispatch": { "type": "boolean", "description": "true when no reply may arrive before dispatch itself" },
                 "thread": { "type": "string", "description": "the thread or conversation id a reply would come on" },
-                "work": { "type": "string", "description": "the open item it carries on, when more than one is open here" }
+                "work": { "type": "string", "description": "explicit open-work item id, if linked" }
             }),
             &["tool", "input", "at"],
         )

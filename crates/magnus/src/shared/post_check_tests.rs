@@ -47,7 +47,8 @@ async fn answer(says: Arc<Mutex<Says>>, req: Request, mut sink: proto::Sink) -> 
                     sink.send(&Event::ToolCall { id: "c1".into(), name: tool, input: json!({ "decision": decision, "reason": "the stand-in reviewer says so" }) }).await?
                 }
                 ("review", None) => return sink.error(ErrorClass::Unavailable, "the reviewer is down").await,
-                _ => sink.send(&Event::Text { text: "ok".into() }).await?,
+                ("", _) => sink.send(&Event::Text { text: "ok".into() }).await?,
+                _ => return sink.error(ErrorClass::InvalidRequest, "not served here").await,
             }
             sink.send(&Event::ServedModel { id: p.model }).await?;
             sink.send(&Event::Done { stop: "end".into() }).await

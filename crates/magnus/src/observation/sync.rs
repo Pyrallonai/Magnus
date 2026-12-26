@@ -12,7 +12,7 @@ use crate::kernel::Kernel;
 #[cfg(test)]
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::sync::Arc;
 
 /// Maximum continuation pages fetched in a single native sync round.
@@ -32,6 +32,8 @@ pub struct FeedState {
     pub definition_revision: String,
     pub cursor_ref: Option<String>,
     pub cursor_secret: Option<String>,
+    /// Persisted resumable pagination token for multi-slice syncs (>64 pages or restart mid-sync).
+    pub continuation_ref: Option<String>,
     /// Unresolved gaps accumulated on this binding (preserved across cursor resets).
     pub active_gaps: Vec<String>,
     pub last_complete_at: Option<DateTime<Utc>>,
@@ -42,6 +44,7 @@ pub struct FeedState {
     pub last_round_id: Option<String>,
     pub total_changes_committed: u64,
     pub seen_revisions: BTreeSet<(String, String)>,
+    seen_order: VecDeque<(String, String)>,
 }
 
 /// Projection of `FeedAdvancedV1` events keyed by canonical `binding_id`.
@@ -61,6 +64,7 @@ impl Ledger {
             definition_revision: p.definition_revision.clone(),
             cursor_ref: None,
             cursor_secret: None,
+            continuation_ref: None,
             active_gaps: Vec::new(),
             last_complete_at: None,
             last_read_start: None,
@@ -70,6 +74,7 @@ impl Ledger {
             last_round_id: None,
             total_changes_committed: 0,
             seen_revisions: BTreeSet::new(),
+            seen_order: VecDeque::new(),
         });
         entry.connection_generation = p.connection_generation;
         entry.definition_revision = p.definition_revision.clone();
@@ -91,17 +96,23 @@ impl Ledger {
             if let Some(ref secret) = p.cursor_secret {
                 entry.cursor_secret = Some(secret.clone());
             }
+            entry.continuation_ref = None;
             entry.last_complete_at = Some(p.observed_finish);
+        } else {
+            entry.continuation_ref = p.continuation_ref.clone();
         }
         entry.total_changes_committed = entry.total_changes_committed.saturating_add(p.change_count);
         for c in &p.changes {
             if let (Some(id), Some(rev)) = (c["object_id"].as_str(), c["revision"].as_str()) {
-                if entry.seen_revisions.len() >= MAX_SEEN_REVISIONS_PER_BINDING {
-                    if let Some(first) = entry.seen_revisions.iter().next().cloned() {
-                        entry.seen_revisions.remove(&first);
+                let pair = (id.to_string(), rev.to_string());
+                if entry.seen_revisions.insert(pair.clone()) {
+                    entry.seen_order.push_back(pair);
+                    while entry.seen_order.len() > MAX_SEEN_REVISIONS_PER_BINDING {
+                        if let Some(oldest) = entry.seen_order.pop_front() {
+                            entry.seen_revisions.remove(&oldest);
+                        }
                     }
                 }
-                entry.seen_revisions.insert((id.to_string(), rev.to_string()));
             }
         }
     }
@@ -178,8 +189,8 @@ impl Kernel {
         let subject_ref = conn.subject_ref.clone().ok_or("connection has no subject_ref")?;
         let key = FeedKey::from_descriptor(&owner, app, &slot, conn.generation, &subject_ref, desc);
         let binding_id = key.binding_id();
-        let (expected_cursor_ref, expected_cursor_secret) =
-            self.read(|s| s.observation.get(&binding_id).map(|f| (f.cursor_ref.clone(), f.cursor_secret.clone())).unwrap_or((None, None)));
+        let (expected_cursor_ref, expected_cursor_secret, persisted_continuation) =
+            self.read(|s| s.observation.get(&binding_id).map(|f| (f.cursor_ref.clone(), f.cursor_secret.clone(), f.continuation_ref.clone())).unwrap_or((None, None, None)));
 
         let secret = self.connector_secret(&c, &account).await.map_err(|e| format!("{e:#}"))?.ok_or("no active credential")?;
         let host = self.connection_store(app, &account);
@@ -203,10 +214,9 @@ impl Kernel {
         let round_id = crate::kernel::new_id("obs");
         let is_seed = expected_cursor_secret.is_none();
         let mode = if is_seed { "seed" } else { "incremental" };
-        let mut page_ref: Option<String> = None;
+        let mut page_ref: Option<String> = persisted_continuation;
         let mut expected_cur = expected_cursor_ref;
         let mut seen_ids: Vec<String> = Vec::new();
-        let mut saw_complete = false;
         let before = now;
 
         for _ in 0..MAX_OBSERVE_PAGES_PER_ROUND {
@@ -248,15 +258,11 @@ impl Kernel {
                 .map_err(|conflict| format!("observation commit conflict: {conflict:?}"))?;
             expected_cur = receipt.resulting_cursor_ref;
             if page.complete || page.continuation_ref.is_none() {
-                saw_complete = page.complete;
                 break;
             }
             page_ref = page.continuation_ref;
         }
 
-        if saw_complete && !is_seed {
-            self.answered_polls.note(person, app, &w.tool, now);
-        }
         self.drain_pending_deliveries(Utc::now()).await;
         Ok(())
     }

@@ -15,8 +15,10 @@ use std::sync::Arc;
 /// Lease duration in seconds for a claimed delivery batch before expiration reclamation.
 pub const DELIVERY_LEASE_TTL_SECS: i64 = 900;
 
-/// Maximum number of individual changed source references inlined into a wake prompt.
-pub const MAX_DELIVERY_REFS_INLINE: usize = 25;
+/// Maximum number of delivery links claimed and inlined into a single wake (Change 6 / R18).
+/// Any pending links beyond this cap remain `Pending` with their original `eligible_at` age
+/// so unsurfaced items are never claimed or settled.
+pub const MAX_VISIBLE_REFS_PER_CLAIM: usize = 25;
 
 /// Pending durable links bundled to be claimed atomically with a wake run.
 #[derive(Clone, Debug)]
@@ -47,17 +49,17 @@ impl DeliveryClaim {
 }
 
 /// Format neutral, bounded source reference lines from durable delivery links so
-/// Magnus sees the actual changed IDs/revisions rather than a bare item count.
-pub(crate) fn format_delivery_refs(items: &[DeliveryItem]) -> String {
+/// Magnus sees every claimed `(source_id, source_revision, feed)` reference.
+pub(crate) fn format_delivery_refs(items: &[DeliveryItem], remaining_pending: usize) -> String {
     if items.is_empty() {
         return String::new();
     }
     let mut lines = Vec::new();
-    for item in items.iter().take(MAX_DELIVERY_REFS_INLINE) {
+    for item in items.iter().take(MAX_VISIBLE_REFS_PER_CLAIM) {
         lines.push(format!("- source={} rev={} feed={}", item.source_id, item.source_revision, item.binding_id));
     }
-    if items.len() > MAX_DELIVERY_REFS_INLINE {
-        lines.push(format!("- ({} additional references omitted; page or read source for full list)", items.len() - MAX_DELIVERY_REFS_INLINE));
+    if remaining_pending > 0 {
+        lines.push(format!("- ({remaining_pending} additional pending items remain queued for subsequent wakes)"));
     }
     format!("Changed source references:\n{}\n\n", lines.join("\n"))
 }
@@ -76,15 +78,16 @@ fn app_from_binding(binding_id: &str) -> &str {
     "connected source"
 }
 
-fn build_claim(owner: &str, items: &[DeliveryItem], now: DateTime<Utc>) -> DeliveryClaim {
-    let max_gen = items.iter().map(|i| i.claim_generation).max().unwrap_or(0);
-    let max_attempt = items.iter().map(|i| i.attempt).max().unwrap_or(0);
+pub(crate) fn build_claim(owner: &str, items: &[DeliveryItem], now: DateTime<Utc>) -> DeliveryClaim {
+    let capped: Vec<&DeliveryItem> = items.iter().take(MAX_VISIBLE_REFS_PER_CLAIM).collect();
+    let max_gen = capped.iter().map(|i| i.claim_generation).max().unwrap_or(0);
+    let max_attempt = capped.iter().map(|i| i.attempt).max().unwrap_or(0);
     DeliveryClaim {
         claim_id: new_id("dclaim"),
         owner: owner.to_string(),
         generation: max_gen.saturating_add(1),
         attempt: max_attempt.saturating_add(1),
-        link_ids: items.iter().map(|i| i.link_id.clone()).collect(),
+        link_ids: capped.iter().map(|i| i.link_id.clone()).collect(),
         expires_at: now + Duration::seconds(DELIVERY_LEASE_TTL_SECS),
     }
 }
@@ -132,78 +135,6 @@ impl Kernel {
         }
     }
 
-    /// Settle or abandon every durable delivery link bound to `run_id` when
-    /// that run reaches a terminal state (Revision 2 §2.2, §2.4):
-    /// - Completed with a response -> `Responded` + `DeliverySettled`
-    /// - Failed/cancelled before response -> `Abandoned` (returns to `Pending`).
-    pub(crate) async fn settle_run_deliveries(&self, run_id: &str) {
-        let (responded, groups): (bool, Vec<LeaseGroup>) = self.read(|s| {
-            let responded = s.runs.get(run_id).is_some_and(|r| r.status == Status::Completed && !r.replies.is_empty());
-            let mut grouped: BTreeMap<(String, String, u64, u32), Vec<String>> = BTreeMap::new();
-            for item in s.attention.claimed_for_run(run_id) {
-                let Some(ref claim_id) = item.claim_id else { continue };
-                grouped.entry((claim_id.clone(), item.owner.clone(), item.claim_generation, item.attempt)).or_default().push(item.link_id.clone());
-            }
-            (responded, grouped.into_iter().map(|((cid, owner, gen, att), links)| (cid, owner, gen, att, links)).collect())
-        });
-        if groups.is_empty() {
-            return;
-        }
-        let now = Utc::now();
-        for (claim_id, owner, generation, attempt, link_ids) in groups {
-            let evs = if responded {
-                vec![
-                    (
-                        "kernel",
-                        Ev::Attention(Change::DeliveryLease {
-                            v: 1,
-                            claim_id: claim_id.clone(),
-                            owner: owner.clone(),
-                            generation,
-                            attempt,
-                            link_ids: link_ids.clone(),
-                            expires_at: now,
-                            run_id: Some(run_id.to_string()),
-                            state: LeaseState::Responded,
-                            reason: None,
-                        }),
-                    ),
-                    (
-                        "kernel",
-                        Ev::Attention(Change::DeliverySettled {
-                            v: 1,
-                            claim_id,
-                            owner,
-                            generation,
-                            covered_link_ids: link_ids,
-                            uncovered_link_ids: Vec::new(),
-                            receipt_kind: "run_completed".into(),
-                        }),
-                    ),
-                ]
-            } else {
-                vec![(
-                    "kernel",
-                    Ev::Attention(Change::DeliveryLease {
-                        v: 1,
-                        claim_id,
-                        owner,
-                        generation,
-                        attempt,
-                        link_ids,
-                        expires_at: now,
-                        run_id: Some(run_id.to_string()),
-                        state: LeaseState::Abandoned,
-                        reason: Some("run_ended_without_response".into()),
-                    }),
-                )]
-            };
-            if let Err(e) = self.emit_all(evs).await {
-                tracing::warn!("delivery settlement for run {run_id} failed: {e:#}");
-            }
-        }
-    }
-
     /// Return a cached rebuildable `DueIndex` covering `RegisteredReply`,
     /// `WaitDue`, `AmbientBatch`, `Initiative`, and `Poll` entries, rebuilt
     /// only when the event log sequence or people/connector set changes.
@@ -219,8 +150,6 @@ impl Kernel {
                 return guard.1.clone();
             }
         }
-        let init_map: BTreeMap<String, Option<DateTime<Utc>>> =
-            self.initiative_states.lock().unwrap_or_else(|e| e.into_inner()).iter().map(|(k, v)| (k.clone(), v.next_eligible_at)).collect();
         let idx = self.read(|s| {
             let mut idx = s.attention.rebuild_due_index();
             if self.cfg.proactive.on {
@@ -245,7 +174,7 @@ impl Kernel {
                         }
                     }
                 }
-                // Index Initiative windows for active non-halted people from cadence + backoff state.
+                // Index Initiative windows for active non-halted people from durable cadence + backoff state.
                 for person in &people {
                     let held = crate::halts::may_proceed(s, &crate::halts::Subject::new_work(person), crate::halts::Phase::Start).is_some();
                     if held || s.reviewing(person) {
@@ -254,7 +183,7 @@ impl Kernel {
                     let prefs = s.identity.preferences_of(person).unwrap_or(&serde_json::Value::Null);
                     let st = crate::proactive::settings(&self.cfg.proactive, prefs);
                     let cadence_next = s.inbox.reviews_last().get(person).map(|t| *t + Duration::minutes(i64::from(st.every_minutes.max(1))));
-                    let backoff_next = init_map.get(person).copied().flatten();
+                    let backoff_next = s.attention.initiative(person).and_then(|st| st.next_eligible_at);
                     let raw_eligible = match (cadence_next, backoff_next) {
                         (Some(c), Some(b)) => c.max(b),
                         (Some(c), None) => c,
@@ -300,8 +229,8 @@ impl Kernel {
 
     /// Drain eligible pending durable deliveries and due waits from the ordered
     /// `DueIndex` (`RegisteredReply` -> `WaitDue` -> `AmbientBatch`, Revision 2 §2.2–§2.3).
-    /// Links whose launch is deferred by capacity or active review remain
-    /// `Pending` in `s.attention` across subsequent empty provider pages.
+    /// Each claim is strictly capped at [`MAX_VISIBLE_REFS_PER_CLAIM`] oldest items so
+    /// unsurfaced links remain `Pending` with their original `eligible_at` age.
     pub(crate) async fn drain_pending_deliveries(self: &Arc<Self>, now: DateTime<Utc>) {
         if !self.cfg.proactive.on {
             return;
@@ -318,7 +247,8 @@ impl Kernel {
                     DueKind::RegisteredReply => {
                         let Some(item) = s.attention.link(&entry.target) else { continue };
                         if item.state == DeliveryState::Pending {
-                            reply_map.entry((item.owner.clone(), item.target_id.clone())).or_default().push(item.clone());
+                            let obj_id = item.reply_objective_id().unwrap_or(&item.target_id).to_string();
+                            reply_map.entry((item.owner.clone(), obj_id)).or_default().push(item.clone());
                         }
                     }
                     DueKind::WaitDue => {
@@ -338,13 +268,20 @@ impl Kernel {
                     DueKind::Initiative | DueKind::Poll => {}
                 }
             }
-            let replies = reply_map.into_iter().map(|((owner, target), items)| (owner, target, items)).collect();
+            let replies = reply_map
+                .into_iter()
+                .map(|((owner, target), mut items)| {
+                    items.sort_by(|a, b| (a.eligible_at, &a.link_id).cmp(&(b.eligible_at, &b.link_id)));
+                    (owner, target, items)
+                })
+                .collect();
             let mut ambient = Vec::new();
             for owner in ambient_owners {
                 if s.reviewing(&owner) || crate::wake_budget::gathering(s, &owner, now, gather) {
                     continue;
                 }
-                let items: Vec<DeliveryItem> = s.attention.pending_for_owner(&owner).into_iter().filter(|i| i.cause == "ambient" && i.eligible_at <= now).cloned().collect();
+                let mut items: Vec<DeliveryItem> = s.attention.pending_for_owner(&owner).into_iter().filter(|i| i.is_ambient() && i.eligible_at <= now).cloned().collect();
+                items.sort_by(|a, b| (a.eligible_at, &a.link_id).cmp(&(b.eligible_at, &b.link_id)));
                 if !items.is_empty() {
                     ambient.push((owner, items));
                 }
@@ -353,8 +290,11 @@ impl Kernel {
         });
 
         for (owner, work_id, items) in reply_groups {
-            let refs = format_delivery_refs(&items);
-            let claim = build_claim(&owner, &items, now);
+            let total = items.len();
+            let claimed_items: Vec<DeliveryItem> = items.into_iter().take(MAX_VISIBLE_REFS_PER_CLAIM).collect();
+            let remaining = total.saturating_sub(claimed_items.len());
+            let refs = format_delivery_refs(&claimed_items, remaining);
+            let claim = build_claim(&owner, &claimed_items, now);
             let why = crate::open_work::Why::Replied;
             let _ = self.start_review_with_delivery(&owner, crate::open_work::reason(&work_id, why), None, Some((work_id, why)), Some(refs), Some(claim)).await;
         }
@@ -365,10 +305,13 @@ impl Kernel {
         }
 
         for (owner, items) in ambient_groups {
-            let refs = format_delivery_refs(&items);
-            let app = items.first().map(|i| app_from_binding(&i.binding_id)).unwrap_or("connected source");
-            let reason = format!("{} new in {app}", items.len());
-            let claim = build_claim(&owner, &items, now);
+            let total = items.len();
+            let claimed_items: Vec<DeliveryItem> = items.into_iter().take(MAX_VISIBLE_REFS_PER_CLAIM).collect();
+            let remaining = total.saturating_sub(claimed_items.len());
+            let refs = format_delivery_refs(&claimed_items, remaining);
+            let app = claimed_items.first().map(|i| app_from_binding(&i.binding_id)).unwrap_or("connected source");
+            let reason = format!("{} new in {app}", claimed_items.len());
+            let claim = build_claim(&owner, &claimed_items, now);
             let _ = self.start_review_with_delivery(&owner, reason, None, None, Some(refs), Some(claim)).await;
         }
     }
@@ -419,14 +362,14 @@ impl Kernel {
     }
 
     /// Whether an independent cadence initiative window is currently eligible for
-    /// `person` under `InitiativeState` empty-window backoff (Revision 2 §2.3).
+    /// `person` under durable `InitiativeState` empty-window backoff (Change 6 / R20).
     pub(crate) fn initiative_eligible(&self, person: &str, now: DateTime<Utc>) -> bool {
-        self.initiative_states.lock().unwrap_or_else(|e| e.into_inner()).get(person).is_none_or(|st| st.is_eligible(now))
+        self.read(|s| s.attention.initiative(person).is_none_or(|st| st.is_eligible(now)))
     }
 
-    /// Record completion of an independent cadence run so consecutive empty
-    /// yields back off up to `empty_window_max_intervals` cadence intervals.
-    pub(crate) fn record_initiative_completion(&self, run_id: &str, now: DateTime<Utc>) {
+    /// Persist updated `InitiativeState` after an independent cadence run ends so
+    /// consecutive empty yields back off across restarts up to `empty_window_max_intervals`.
+    pub(crate) async fn record_initiative_completion(&self, run_id: &str, now: DateTime<Utc>) {
         let info = self.read(|s| {
             let r = s.runs.get(run_id)?;
             let t = s.tasks.get(&r.task)?;
@@ -436,29 +379,21 @@ impl Kernel {
             let prefs = s.identity.preferences_of(&r.person).unwrap_or(&serde_json::Value::Null);
             let cadence_minutes = crate::proactive::settings(&self.cfg.proactive, prefs).every_minutes;
             let empty = r.results.is_empty();
-            Some((r.person.clone(), empty, cadence_minutes))
+            let mut next_state = s.attention.initiative(&r.person).cloned().unwrap_or_default();
+            let max_intervals = self.cfg.proactive.capacity.empty_window_max_intervals;
+            next_state.record_yield(now, empty, cadence_minutes, max_intervals);
+            Some((r.person.clone(), next_state))
         });
-        let Some((person, empty, cadence_minutes)) = info else { return };
-        let max_intervals = self.cfg.proactive.capacity.empty_window_max_intervals;
-        self.initiative_states.lock().unwrap_or_else(|e| e.into_inner()).entry(person).or_default().record_yield(now, empty, cadence_minutes, max_intervals);
-        self.due_index_cache.lock().unwrap_or_else(|e| e.into_inner()).0 .0 = -1;
-    }
-
-    /// Advance `InitiativeState` after an idle cadence check with unchanged state
-    /// so `DueIndex` schedules the next check instead of pinning `next_sweep_wait` to 500ms.
-    pub(crate) fn record_initiative_idle(&self, person: &str, now: DateTime<Utc>) {
-        let cadence_minutes = self.read(|s| {
-            let prefs = s.identity.preferences_of(person).unwrap_or(&serde_json::Value::Null);
-            crate::proactive::settings(&self.cfg.proactive, prefs).every_minutes
+        let Some((person, next_state)) = info else { return };
+        let ev = Ev::Attention(Change::InitiativeUpdated {
+            v: 1,
+            owner: person,
+            consecutive_empty_yields: next_state.consecutive_empty_yields,
+            last_yield_at: next_state.last_yield_at,
+            next_eligible_at: next_state.next_eligible_at,
         });
-        let max_intervals = self.cfg.proactive.capacity.empty_window_max_intervals;
-        self.initiative_states.lock().unwrap_or_else(|e| e.into_inner()).entry(person.to_string()).or_default().record_yield(now, true, cadence_minutes, max_intervals);
-        self.due_index_cache.lock().unwrap_or_else(|e| e.into_inner()).0 .0 = -1;
-    }
-
-    /// Reset `InitiativeState` backoff when a new connection or durable batch arrives.
-    pub(crate) fn reset_initiative_scope(&self, person: &str, now: DateTime<Utc>) {
-        self.initiative_states.lock().unwrap_or_else(|e| e.into_inner()).entry(person.to_string()).or_default().reset_for_new_scope(now);
-        self.due_index_cache.lock().unwrap_or_else(|e| e.into_inner()).0 .0 = -1;
+        if let Err(e) = self.emit("kernel", ev).await {
+            tracing::warn!("failed to persist initiative completion for {run_id}: {e:#}");
+        }
     }
 }

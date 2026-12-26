@@ -1,7 +1,7 @@
 {
   "task_complete": "Ends the task, with the deliverable itself. The server attaches the receipts (what was sent, created, changed or booked, from its own log) and what it read back after each irreversible action. An action whose read-back did not match is not done. not_done holds what is not done, a check that could not run or failed included.",
   "task_fail": "Declare that you cannot finish the task, with the reason and what you observed.",
-  "ask_principal": "Ask the person a question bound to an optional operation_id or work_id.",
+  "ask_principal": "Send a question to the principal, optionally bound to an operation_id or work_id.",
   "propose_policy": "Propose a policy change (Cedar rules for a layer such as org or user/<id>) to the person who owns that layer, citing evidence. It changes nothing until they accept it.",
   "wait_until": "Pause the task until a time (RFC 3339), for example to wait for a reply or a scheduled moment.",
   "notify": "Send the person a short note without waiting for an answer.",
@@ -22,7 +22,7 @@
   "record_commitment": "Record a commitment the person made: what, optional to/by, verbatim quote from this conversation or a tool result (with call id). Own continuing work belongs in the work tool.",
   "work": "Read, create, amend, link evidence to, or resolve continuing work items owned by the person. Mutations require explicit target id.",
   "attention": "Read, register, amend, or cancel a dependency on an authorized source event (app + thread/from), a due time (by), or both.",
-  "plan_send": "Plan a message to go later: tool (e.g. gmail__send_message), input (exact payload), and at (RFC 3339 or relative time). unless_reply true: a reply on its thread (give thread) or from a recipient stops it (watched apps only). Requires owner approval; unconditional plans send on time, while conditional plans need certified negative coverage or hold visibly for the owner. A stopping reply wakes its open work (give work if multiple).",
+  "plan_send": "Stage a message to go later: tool (e.g. gmail__send_message), input (exact payload), and at (RFC 3339 or relative time). Requires owner approval; unconditional plans send on time. unless_reply true is supported only when every bound source certifies strict negative reply coverage; pass work explicitly when linking open work.",
   "update_commitment": "Mark one of the person's open commitments done when you learn it was done, or released when it no longer holds (they said it is off, or someone let them off it). id: its id, from your context. note: how you learned it, in a sentence.",
   "relationship_note": "Record how the person wants you to work with them: tone (\"fewer jokes\"), brevity, priorities, routine shorthand (\"check my email\" means list unread messages), delegated rules, or standing decisions. action: add (text), change (note, text), or remove (note). Shown in every run of theirs; private. Facts about them go to memory_write.",
   "memory_search": "Search the facts remembered about the person and from earlier work. An empty query lists everything remembered, newest first.",

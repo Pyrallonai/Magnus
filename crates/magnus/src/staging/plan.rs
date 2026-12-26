@@ -184,11 +184,20 @@ impl Kernel {
         let before_dispatch = unless_reply && a.input["before_dispatch"].as_bool().unwrap_or(false);
         let thread = a.input["thread"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(String::from);
         let work = self.plan_work(&run, a.input["work"].as_str());
-        if unless_reply && self.reply_apps(&run.person, &f.app, work.as_deref()).is_empty() {
-            return no(format!(
-                "a reply stops a plan only in a watched app, and neither {} nor the app its open work waits in is watched for this person: plan it without unless_reply",
-                f.app
-            ));
+        if before_dispatch {
+            return no("strict before_dispatch conditional sending is not supported by any connected source".into());
+        }
+        if unless_reply {
+            let reply_apps = self.reply_apps(&run.person, &f.app, work.as_deref());
+            if reply_apps.is_empty() {
+                return no(format!("strict reply monitoring requires a watched source, and neither {} nor the app its open work waits in is watched for this person", f.app));
+            }
+            if !self.strict_conditional_supported(&run.person, &f.app, work.as_deref()) {
+                return no(format!(
+                    "strict unattended conditional sending (`unless_reply`) is not supported for {}: no bound observation source certifies strict negative absence",
+                    f.app
+                ));
+            }
         }
         let send = Action { run: a.run.clone(), call_id: a.call_id.clone(), step_id: a.step_id.clone(), tool: tool.to_string(), input, issuer: a.issuer };
         let shown = match self.read_destinations(&send, &f, &run, &person).await {
@@ -217,19 +226,34 @@ impl Kernel {
         ))
     }
 
-    /// The open work a plan carries on: the one named, else the one open
-    /// where the run works.
+    /// Resolve an explicitly named open-work item for a planned send.
+    /// Never guesses a target solely because one open item exists in the thread.
     fn plan_work(&self, run: &crate::state::Run, named: Option<&str>) -> Option<String> {
-        let thread = self.read(|s| s.tasks.get(&run.task).and_then(|t| t.chat.as_ref().map(|c| c.thread.clone())));
+        let id = named.map(str::trim).filter(|i| !i.is_empty())?;
+        self.read(|s| s.open_work.open_of(&run.person).find(|i| i.id == id).map(|i| i.id.clone()))
+    }
+
+    /// Whether every reply app for `(person, app, work)` has at least one bound
+    /// active observation source certified for `Predicate::StrictNegativeAbsence`.
+    fn strict_conditional_supported(&self, person: &str, app: &str, work: Option<&str>) -> bool {
         self.read(|s| {
-            let open: Vec<&crate::open_work::Item> = s.open_work.open_of(&run.person).collect();
-            if let Some(id) = named.map(str::trim).filter(|i| !i.is_empty()) {
-                return open.iter().find(|i| i.id == id).map(|i| i.id.clone());
+            let apps = self.reply_apps_in(s, person, app, work);
+            if apps.is_empty() {
+                return false;
             }
-            match open.iter().filter(|i| i.concerns(&run.id, &run.task, thread.as_deref())).collect::<Vec<_>>().as_slice() {
-                [one] => Some(one.id.clone()),
-                _ => None,
-            }
+            apps.iter().all(|target_app| {
+                self.connectors_in(s).iter().any(|c| {
+                    crate::open_work::same_app(Some(&c.name), target_app)
+                        && self.connected(c, person)
+                        && !self.lapsed(c, person)
+                        && c.watch.iter().any(|w| {
+                            w.observation.as_ref().is_some_and(|desc| {
+                                crate::observation::effective_predicates(&desc.adapter_kind, &desc.supported_predicates, true)
+                                    .contains(&crate::observation::Predicate::StrictNegativeAbsence)
+                            })
+                        })
+                })
+            })
         })
     }
 

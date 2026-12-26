@@ -217,3 +217,48 @@ fn s16_observe_rpc_never_exposed_in_agent_tool_catalog() {
     .unwrap();
     assert_eq!(call_resp["result"]["isError"], true, "tools/call must reject observe");
 }
+
+/// R16: A 65-page Outlook delta sync resumes via `continuation_ref` across slices,
+/// preserving items 1..=65 and advancing `terminal_cursor_ref` only on the final slice.
+#[test]
+fn r16_outlook_65_page_resumable_sync() {
+    let mut mock_graph = |path: &str, headers: &[(&str, &str)]| -> Result<GraphReply, Failure> {
+        assert!(headers.contains(&PREFER_IMMUTABLE_ID));
+        if path.starts_with("/v1.0/me?$select=") {
+            return Ok(GraphReply { status: 200, json: json!({ "mail": "mo@contoso.com" }), retry_after: None });
+        }
+        let page_num: usize = path.split("skiptoken=p").nth(1).and_then(|s| s.split('&').next()).and_then(|s| s.parse().ok()).unwrap_or(1);
+        let item = graph_msg(&format!("imm_p{page_num}"), &format!("ck{page_num}"), &format!("conv_{page_num}"), "client@vendor.com", "Update", false);
+        let body = if page_num < 65 {
+            json!({
+                "value": [item],
+                "@odata.nextLink": format!("https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$skiptoken=p{}", page_num + 1)
+            })
+        } else {
+            json!({
+                "value": [item],
+                "@odata.deltaLink": "https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=final_65"
+            })
+        };
+        Ok(GraphReply { status: 200, json: body, retry_after: None })
+    };
+
+    let slice1 = observe_with(&req("seed", None), &mut mock_graph).unwrap();
+    assert!(!slice1.complete);
+    assert!(slice1.terminal_cursor_ref.is_none(), "terminal cursor must not advance before final deltaLink");
+    assert!(slice1.gaps.is_empty(), "resumable slice must not record permanent gap");
+    assert_eq!(slice1.changes.len(), 64);
+    let cont = slice1.continuation_ref.clone().expect("slice 1 must return continuation_ref");
+    assert!(cont.contains("skiptoken=p65"), "continuation_ref must point to page 65: {cont}");
+
+    let mut r2 = req("seed", None);
+    r2.page_ref = Some(cont);
+    let slice2 = observe_with(&r2, &mut mock_graph).unwrap();
+    assert!(slice2.complete);
+    assert!(slice2.continuation_ref.is_none());
+    assert!(slice2.gaps.is_empty());
+    assert_eq!(slice2.completeness_basis, "eventual_delta");
+    assert_eq!(slice2.terminal_cursor_ref.as_deref(), Some("https://graph.microsoft.com/v1.0/me/mailFolders/inbox/messages/delta?$deltatoken=final_65"));
+    assert_eq!(slice2.changes.len(), 1);
+    assert_eq!(slice2.changes[0].object_id, "imm_p65");
+}

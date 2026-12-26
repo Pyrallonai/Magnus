@@ -59,7 +59,7 @@ pub const CONTENT: &[(&str, &[&str])] = &[
     ("workflow", &["title", "spec", "inputs", "output", "error"]),
     ("web_push", &["endpoint", "p256dh", "auth", "label"]),
     ("connection_changed", &["provider_subject", "account_label"]),
-    ("feed_advanced", &["cursor_secret", "changes"]),
+    ("feed_advanced", &["cursor_secret", "continuation_ref", "changes"]),
     ("attention", &["selector", "source_refs"]),
 ];
 

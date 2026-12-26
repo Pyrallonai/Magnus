@@ -411,6 +411,20 @@ impl Ledger {
         })
     }
 
+    /// Whether `staged_id` holds a consumed, uncancelled reservation matching
+    /// `(reservation_id, operation_id, generation)` with a prior dispatch attempt
+    /// eligible for an authorized recovery resend.
+    pub fn has_resendable_reservation(&self, staged_id: &str, reservation_id: &str, operation_id: &str, generation: u64) -> bool {
+        self.items.get(staged_id).is_some_and(|item| {
+            item.resolution.is_none()
+                && item
+                    .reservation
+                    .as_ref()
+                    .is_some_and(|r| r.consumed && !r.cancelled && r.reservation_id == reservation_id && r.operation_id == operation_id && r.generation == generation)
+                && item.dispatch_attempt.as_ref().is_some_and(|a| a.reservation_id == reservation_id && a.operation_id == operation_id)
+        })
+    }
+
     pub fn open_for(&self, person: &str) -> Vec<&StagedItem> {
         self.items.values().filter(|i| i.person == person && i.resolution.is_none()).collect()
     }

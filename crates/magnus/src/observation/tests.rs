@@ -315,8 +315,80 @@ async fn first_read_seed_evaluates_baseline_reply_and_cancels_conditional_plan()
     // First read ever (window is None): must cancel the conditional plan on baseline reply
     // without flooding historical ambient items, and seed WatchedSeen in the same transaction.
     let answered = s.k.note_watched("mo", "gmail", "list_messages", &[watch], &data).await;
-    assert!(!answered, "legacy first-read seed retains bd341b8e distinction for answered_polls");
+    assert!(!answered, "legacy first-read seed does not count as incremental change");
     assert_eq!(s.k.read(|st| st.staged.get(&staged_id).and_then(|i| i.resolution)), Some(Resolution::Replied), "first-read seed must cancel matching conditional send");
     assert!(s.k.read(|st| st.watch.window("mo", "gmail", "list_messages").is_some()), "WatchedSeen must be committed with the seed");
-    assert!(s.k.read(|st| st.attention.pending_for_owner("mo").iter().all(|d| d.cause != "ambient")), "seed must not emit ambient delivery links for historical items");
+    assert!(s.k.read(|st| st.attention.pending_for_owner("mo").iter().all(|d| !d.is_ambient())), "seed must not emit ambient delivery links for historical items");
+}
+
+/// R16: Kernel FeedState persists `continuation_ref` across incomplete slices
+/// and clears it on completion, and evicts `seen_revisions` in FIFO insertion order.
+#[test]
+fn r16_continuation_ref_persists_until_complete_and_fifo_seen_eviction() {
+    let mut ledger = crate::observation::Ledger::default();
+    let now = chrono::Utc::now();
+    // Slice 1: incomplete with continuation_ref -> cursor stays None, continuation_ref stored.
+    ledger.apply(
+        &crate::events::FeedAdvancedPayload {
+            v: 1,
+            owner: "mo".into(),
+            connector: "google".into(),
+            slot: "primary".into(),
+            source_id: "gmail_inbox".into(),
+            binding_id: "feed_r16".into(),
+            connection_generation: 1,
+            definition_revision: "d1".into(),
+            expected_cursor_ref: None,
+            resulting_cursor_ref: None,
+            round_id: "obs_1".into(),
+            observed_start: now,
+            observed_finish: now,
+            complete: false,
+            gaps: vec![],
+            change_count: 2,
+            provider_sequence: None,
+            cursor_secret: None,
+            continuation_ref: Some("seed:900:p65".into()),
+            changes: vec![json!({ "object_id": "zzz_first", "revision": "1" }), json!({ "object_id": "aaa_second", "revision": "1" })],
+        },
+        now,
+        1,
+    );
+    let st1 = ledger.get("feed_r16").unwrap();
+    assert_eq!(st1.continuation_ref.as_deref(), Some("seed:900:p65"));
+    assert!(st1.cursor_ref.is_none());
+
+    // Slice 2: complete -> continuation_ref cleared, terminal cursor committed.
+    ledger.apply(
+        &crate::events::FeedAdvancedPayload {
+            v: 1,
+            owner: "mo".into(),
+            connector: "google".into(),
+            slot: "primary".into(),
+            source_id: "gmail_inbox".into(),
+            binding_id: "feed_r16".into(),
+            connection_generation: 1,
+            definition_revision: "d1".into(),
+            expected_cursor_ref: None,
+            resulting_cursor_ref: Some("cur_final".into()),
+            round_id: "obs_1".into(),
+            observed_start: now,
+            observed_finish: now,
+            complete: true,
+            gaps: vec![],
+            change_count: 4095,
+            provider_sequence: Some("905".into()),
+            cursor_secret: Some("905".into()),
+            continuation_ref: None,
+            changes: (0..4095).map(|i| json!({ "object_id": format!("m_{i:04}"), "revision": "1" })).collect(),
+        },
+        now,
+        2,
+    );
+    let st2 = ledger.get("feed_r16").unwrap();
+    assert!(st2.continuation_ref.is_none(), "completed slice must clear continuation_ref");
+    assert_eq!(st2.cursor_ref.as_deref(), Some("cur_final"));
+    // 2 + 4095 = 4097 inserted; cap is 4096 -> oldest inserted ("zzz_first") evicted, NOT lexicographically smallest ("aaa_second")!
+    assert!(!ledger.has_seen_revision("feed_r16", "zzz_first", "1"), "FIFO eviction must drop oldest inserted key");
+    assert!(ledger.has_seen_revision("feed_r16", "aaa_second", "1"), "newer lexicographically smaller key must be retained");
 }

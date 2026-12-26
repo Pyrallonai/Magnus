@@ -41,6 +41,17 @@ pub(super) fn digest_command(op: &str, payload: &Value) -> String {
     hex::encode(&Sha256::digest(&bytes)[..16])
 }
 
+pub(crate) struct WorkBlockerSpec<'a> {
+    pub person: &'a str,
+    pub run_id: &'a str,
+    pub work_id: &'a str,
+    pub request_id: &'a str,
+    pub operation_id: Option<String>,
+    pub kind: &'a str,
+    pub summary: &'a str,
+    pub blocks_all_branches: bool,
+}
+
 #[derive(Debug)]
 pub(super) enum CommandConflict {
     NotFound,
@@ -340,7 +351,7 @@ impl Kernel {
                     return Ok((serde_json::to_string_pretty(&view)?, false, Some(view)));
                 }
                 let list = self.open_work_json(&run.person).await?;
-                return Ok((serde_json::to_string_pretty(&list)?, false, Some(list)));
+                Ok((serde_json::to_string_pretty(&list)?, false, Some(list)))
             }
             "create" => {
                 let Some(what) = clean_text(&a.input["what"]) else {
@@ -381,12 +392,12 @@ impl Kernel {
                         CheckedPlan::Emit(vec![("kernel".into(), ev)], receipt)
                     })
                     .await?;
-                return match out {
+                match out {
                     WriteOutcome::Committed { receipt, .. } | WriteOutcome::Replayed(receipt) => {
                         Ok((format!("Created work item {id} (revision {}).", receipt.revision), false, Some(receipt_json(&id, &receipt))))
                     }
                     WriteOutcome::Conflict(c) => no(format!("conflict: {c:?}")),
-                };
+                }
             }
             "amend" | "link_evidence" | "resolve" => {
                 // Explicit target id is mandatory: never infer from thread context.
@@ -465,7 +476,7 @@ impl Kernel {
                         CheckedPlan::Emit(evs, receipt)
                     })
                     .await?;
-                return match out {
+                match out {
                     WriteOutcome::Committed { receipt, .. } | WriteOutcome::Replayed(receipt) => {
                         // Resolving work does NOT close linked approved plans automatically.
                         Ok((format!("Updated work item {id} (revision {}, status {}).", receipt.revision, status_str(receipt.status)), false, Some(receipt_json(&id, &receipt))))
@@ -473,7 +484,7 @@ impl Kernel {
                     WriteOutcome::Conflict(CommandConflict::NotFound) => no(format!("work item {id} not found")),
                     WriteOutcome::Conflict(CommandConflict::StaleRevision { expected, current }) => no(format!("stale revision for {id}: expected {expected}, current {current}")),
                     WriteOutcome::Conflict(c) => no(format!("conflict: {c:?}")),
-                };
+                }
             }
             "pause" | "resume" | "cancel" | "take_over" | "reassign" | "delete" | "drop" | "hand_back" | "handed_back" | "needs_you" => {
                 no(format!("operation '{action}' is owner-only and cannot be invoked by the model"))
@@ -484,25 +495,17 @@ impl Kernel {
 
     /// Bind a concrete principal blocker (e.g. `ask_principal`) to a continuing
     /// work item. Sets `NeedsYou` only when `blocks_all_branches == true`.
-    pub(crate) async fn bind_work_blocker(
-        &self,
-        person: &str,
-        run_id: &str,
-        work_id: &str,
-        request_id: &str,
-        operation_id: Option<String>,
-        kind: &str,
-        summary: &str,
-        blocks_all_branches: bool,
-    ) -> anyhow::Result<Option<u64>> {
-        let wid = work_id.to_string();
-        let owner = person.to_string();
-        let rid = run_id.to_string();
-        let req_id = request_id.to_string();
-        let kind_s = kind.to_string();
-        let summary_s = clean_text(&Value::String(summary.to_string())).unwrap_or_default();
-        let cmd_id = format!("blocker:{request_id}");
-        let digest = digest_command("set_blocker", &json!({ "request_id": request_id, "operation_id": operation_id, "blocks_all_branches": blocks_all_branches }));
+    pub(crate) async fn bind_work_blocker(&self, spec: WorkBlockerSpec<'_>) -> anyhow::Result<Option<u64>> {
+        let wid = spec.work_id.to_string();
+        let owner = spec.person.to_string();
+        let rid = spec.run_id.to_string();
+        let req_id = spec.request_id.to_string();
+        let kind_s = spec.kind.to_string();
+        let summary_s = clean_text(&Value::String(spec.summary.to_string())).unwrap_or_default();
+        let cmd_id = format!("blocker:{}", spec.request_id);
+        let operation_id = spec.operation_id;
+        let blocks_all_branches = spec.blocks_all_branches;
+        let digest = digest_command("set_blocker", &json!({ "request_id": spec.request_id, "operation_id": operation_id, "blocks_all_branches": blocks_all_branches }));
         let out = self
             .try_emit_all::<u64, CommandConflict>(move |s| {
                 let Some(item) = s.open_work.get(&wid) else {

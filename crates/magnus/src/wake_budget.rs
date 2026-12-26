@@ -147,7 +147,7 @@ pub fn refused_for_class_with_holds(s: &State, person: &str, class: WakeClass, c
         if foreground_active {
             return Some("deferring non-owed background work while a foreground run is active".into());
         }
-        let owed_waiting = s.attention.pending_for_owner(person).into_iter().any(|i| i.cause != "ambient" && i.eligible_at <= now);
+        let owed_waiting = s.attention.pending_for_owner(person).into_iter().any(|i| !i.is_ambient() && i.eligible_at <= now);
         if owed_waiting {
             return Some("reserving next free background slot for eligible owed work".into());
         }

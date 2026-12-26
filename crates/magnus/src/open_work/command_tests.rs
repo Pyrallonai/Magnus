@@ -95,10 +95,34 @@ async fn r04_r05_work_and_attention_capabilities_enforce_ownership_explicit_id_a
     assert!(srv.k.read(|s| s.attention.wait(&wait_id).is_some_and(|w| w.active && w.due_at.is_none())));
 
     // 5. Partial blocker keeps item Active (not NeedsYou); full blocker derives NeedsYou.
-    srv.k.bind_work_blocker("mo", "r1", &wid, "item_partial", Some("op_a".into()), "question", "Pick option", false).await.unwrap();
+    srv.k
+        .bind_work_blocker(crate::open_work::WorkBlockerSpec {
+            person: "mo",
+            run_id: "r1",
+            work_id: &wid,
+            request_id: "item_partial",
+            operation_id: Some("op_a".into()),
+            kind: "question",
+            summary: "Pick option",
+            blocks_all_branches: false,
+        })
+        .await
+        .unwrap();
     assert_eq!(srv.k.read(|s| s.open_work.get(&wid).unwrap().status), Status::Active, "partial blocker must keep item active");
 
-    srv.k.bind_work_blocker("mo", "r1", &wid, "item_all", Some("op_b".into()), "question", "Need approval", true).await.unwrap();
+    srv.k
+        .bind_work_blocker(crate::open_work::WorkBlockerSpec {
+            person: "mo",
+            run_id: "r1",
+            work_id: &wid,
+            request_id: "item_all",
+            operation_id: Some("op_b".into()),
+            kind: "question",
+            summary: "Need approval",
+            blocks_all_branches: true,
+        })
+        .await
+        .unwrap();
     assert_eq!(srv.k.read(|s| s.open_work.get(&wid).unwrap().status), Status::NeedsYou, "full blocker derives needs_you");
 
     // Clearing the bound blocker restores Waiting (since wait_id is still active).

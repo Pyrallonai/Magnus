@@ -17,10 +17,10 @@ fn many_to_many_delivery_persists_all_four_links_and_rebuilds_due_index() {
         cause: "registered_reply".into(),
         eligible_at: now,
         links: vec![
-            DeliveryLink { link_id: "l_ax".into(), source_id: "msg_A".into(), source_revision: "r1".into(), target_id: "work_X".into(), wait_generation: 1 },
-            DeliveryLink { link_id: "l_ay".into(), source_id: "msg_A".into(), source_revision: "r1".into(), target_id: "work_Y".into(), wait_generation: 1 },
-            DeliveryLink { link_id: "l_by".into(), source_id: "msg_B".into(), source_revision: "r1".into(), target_id: "work_Y".into(), wait_generation: 1 },
-            DeliveryLink { link_id: "l_bz".into(), source_id: "msg_B".into(), source_revision: "r1".into(), target_id: "work_Z".into(), wait_generation: 1 },
+            DeliveryLink { link_id: "l_ax".into(), source_id: "msg_A".into(), source_revision: "r1".into(), target_id: "work_X".into(), wait_generation: 1, target: None },
+            DeliveryLink { link_id: "l_ay".into(), source_id: "msg_A".into(), source_revision: "r1".into(), target_id: "work_Y".into(), wait_generation: 1, target: None },
+            DeliveryLink { link_id: "l_by".into(), source_id: "msg_B".into(), source_revision: "r1".into(), target_id: "work_Y".into(), wait_generation: 1, target: None },
+            DeliveryLink { link_id: "l_bz".into(), source_id: "msg_B".into(), source_revision: "r1".into(), target_id: "work_Z".into(), wait_generation: 1, target: None },
         ],
         ambient_count: 0,
         source_refs: vec!["msg_A".into(), "msg_B".into()],
@@ -57,14 +57,43 @@ fn partial_settlement_splits_covered_and_uncovered_links_and_fences_stale_leases
             cause: "registered_reply".into(),
             eligible_at: now,
             links: vec![
-                DeliveryLink { link_id: "l1".into(), source_id: "m1".into(), source_revision: "1".into(), target_id: "w1".into(), wait_generation: 1 },
-                DeliveryLink { link_id: "l2".into(), source_id: "m2".into(), source_revision: "1".into(), target_id: "w1".into(), wait_generation: 1 },
+                DeliveryLink {
+                    link_id: "l1".into(),
+                    source_id: "m1".into(),
+                    source_revision: "rev_1".into(),
+                    target_id: "w1".into(),
+                    wait_generation: 1,
+                    target: Some(DeliveryTarget::Reply { objective_id: "w1".into(), wait_id: "wait_1".into(), wait_generation: 1 }),
+                },
+                DeliveryLink {
+                    link_id: "l2".into(),
+                    source_id: "m2".into(),
+                    source_revision: "rev_2".into(),
+                    target_id: "w1".into(),
+                    wait_generation: 1,
+                    target: Some(DeliveryTarget::Reply { objective_id: "w1".into(), wait_id: "wait_1".into(), wait_generation: 1 }),
+                },
             ],
             ambient_count: 0,
             source_refs: vec!["m1".into(), "m2".into()],
         },
         now,
     );
+
+    // R19: Unclaimed link cannot be settled by a forged DeliverySettled event.
+    ledger.apply(
+        &Change::DeliverySettled {
+            v: 1,
+            claim_id: "c_forged".into(),
+            owner: "mo".into(),
+            generation: 1,
+            covered_link_ids: vec!["l1".into()],
+            uncovered_link_ids: vec![],
+            receipt_kind: "forged".into(),
+        },
+        now,
+    );
+    assert_eq!(ledger.link("l1").unwrap().state, DeliveryState::Pending, "unclaimed link must ignore DeliverySettled");
 
     // Worker generation 2 claims both links.
     ledger.apply(
@@ -101,7 +130,22 @@ fn partial_settlement_splits_covered_and_uncovered_links_and_fences_stale_leases
     assert_eq!(ledger.link("l1").unwrap().state, DeliveryState::Claimed);
     assert_eq!(ledger.link("l1").unwrap().claim_generation, 2);
 
-    // Partial settlement: l1 covered -> Settled; l2 uncovered -> Pending.
+    // R19: Wrong generation (higher OR lower) or wrong claim_id cannot settle active claim.
+    ledger.apply(
+        &Change::DeliverySettled {
+            v: 1,
+            claim_id: "c_gen2".into(),
+            owner: "mo".into(),
+            generation: 3,
+            covered_link_ids: vec!["l1".into()],
+            uncovered_link_ids: vec![],
+            receipt_kind: "wrong_gen".into(),
+        },
+        now + Duration::seconds(5),
+    );
+    assert_eq!(ledger.link("l1").unwrap().state, DeliveryState::Claimed, "mismatched higher generation must not settle");
+
+    // Partial settlement with exact claim_id + generation: l1 covered -> Settled; l2 uncovered -> Pending.
     ledger.apply(
         &Change::DeliverySettled {
             v: 1,
@@ -145,7 +189,14 @@ fn ambient_gathering_anchors_to_first_pending_item_and_zero_disables() {
         binding_id: "bind_1".into(),
         cause: "ambient".into(),
         eligible_at: at,
-        links: vec![DeliveryLink { link_id: format!("l_{id}"), source_id: id.into(), source_revision: "1".into(), target_id: "ambient".into(), wait_generation: 0 }],
+        links: vec![DeliveryLink {
+            link_id: format!("l_{id}"),
+            source_id: id.into(),
+            source_revision: "r1".into(),
+            target_id: "ambient".into(),
+            wait_generation: 0,
+            target: Some(DeliveryTarget::Ambient { audience: "private".into() }),
+        }],
         ambient_count: 1,
         source_refs: vec![id.into()],
     };
@@ -159,7 +210,7 @@ fn ambient_gathering_anchors_to_first_pending_item_and_zero_disables() {
 }
 
 #[test]
-fn initiative_backoff_caps_at_max_intervals_and_resets_on_new_scope() {
+fn initiative_backoff_caps_at_max_intervals_and_persists_via_event_replay() {
     let t0 = Utc::now();
     let mut init = InitiativeState::default();
     assert!(init.is_eligible(t0));
@@ -171,9 +222,26 @@ fn initiative_backoff_caps_at_max_intervals_and_resets_on_new_scope() {
         init.record_yield(t0, true, 15, 4);
     }
     assert_eq!(init.next_eligible_at, Some(t0 + Duration::minutes(60)), "capped at 4 * 15m");
-    init.reset_for_new_scope(t0 + Duration::minutes(5));
-    assert_eq!(init.consecutive_empty_yields, 0);
-    assert!(init.is_eligible(t0 + Duration::minutes(5)));
+
+    // R20: Durable Change::InitiativeUpdated survives full event replay and resets on new DeliveryBatch.
+    let mut ledger = Ledger::default();
+    let ev = Change::InitiativeUpdated {
+        v: 1,
+        owner: "mo".into(),
+        consecutive_empty_yields: init.consecutive_empty_yields,
+        last_yield_at: init.last_yield_at,
+        next_eligible_at: init.next_eligible_at,
+    };
+    let wire = serde_json::to_value(&ev).unwrap();
+    let decoded: Change = serde_json::from_value(wire).unwrap();
+    ledger.apply(&decoded, t0);
+    assert_eq!(ledger.initiative("mo").unwrap().consecutive_empty_yields, init.consecutive_empty_yields);
+    assert!(!ledger.initiative("mo").unwrap().is_eligible(t0 + Duration::minutes(30)));
+    assert!(ledger.initiative("mo").unwrap().is_eligible(t0 + Duration::minutes(60)));
+
+    ledger.reset_initiative_for_new_scope("mo", t0 + Duration::minutes(5));
+    assert_eq!(ledger.initiative("mo").unwrap().consecutive_empty_yields, 0);
+    assert!(ledger.initiative("mo").unwrap().is_eligible(t0 + Duration::minutes(5)));
 }
 
 #[test]
@@ -198,11 +266,11 @@ fn attention_content_fields_strip_and_replay_cleanly() {
 }
 
 #[test]
-fn format_delivery_refs_emits_exact_source_ids_revisions_and_omitted_count() {
+fn r18_build_claim_caps_to_25_visible_refs_leaving_remainder_pending() {
     let now = Utc::now();
     let items: Vec<DeliveryItem> = (0..30)
         .map(|i| DeliveryItem {
-            link_id: format!("dlink_{i}"),
+            link_id: format!("dlink_{i:02}"),
             batch_id: "dbatch_1".into(),
             owner: "mo".into(),
             audience: "private".into(),
@@ -212,7 +280,8 @@ fn format_delivery_refs_emits_exact_source_ids_revisions_and_omitted_count() {
             source_revision: format!("rev_{i}"),
             target_id: "ambient".into(),
             wait_generation: 0,
-            eligible_at: now,
+            target: DeliveryTarget::Ambient { audience: "private".into() },
+            eligible_at: now + Duration::seconds(i),
             state: DeliveryState::Pending,
             claim_id: None,
             claim_generation: 0,
@@ -221,9 +290,14 @@ fn format_delivery_refs_emits_exact_source_ids_revisions_and_omitted_count() {
             attempt: 0,
         })
         .collect();
-    let formatted = super::runtime::format_delivery_refs(&items);
+    let claim = super::runtime::build_claim("mo", &items, now);
+    assert_eq!(claim.link_ids.len(), super::runtime::MAX_VISIBLE_REFS_PER_CLAIM, "claim must never exceed 25 visible refs");
+    assert_eq!(claim.link_ids.first().map(String::as_str), Some("dlink_00"));
+    assert_eq!(claim.link_ids.last().map(String::as_str), Some("dlink_24"));
+
+    let formatted = super::runtime::format_delivery_refs(&items[..25], 5);
     assert!(formatted.contains("source=msg_0 rev=rev_0 feed=legacy:mo:gmail:list_messages"), "{formatted}");
-    assert!(formatted.contains("5 additional references omitted"), "{formatted}");
+    assert!(formatted.contains("5 additional pending items remain queued"), "{formatted}");
 }
 
 #[tokio::test]

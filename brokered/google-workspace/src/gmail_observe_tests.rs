@@ -230,3 +230,89 @@ fn s15_observe_rpc_never_exposed_in_agent_tool_catalog() {
     .unwrap();
     assert_eq!(call_resp["result"]["isError"], true, "tools/call must reject observe");
 }
+
+/// R16: A 65-page Gmail sync resumes across slices via `continuation_ref`,
+/// preserving every item on pages 1..=65 without advancing `terminal_cursor_ref`
+/// until the final slice finishes.
+#[test]
+fn r16_gmail_65_page_resumable_sync() {
+    let ts_ms: i64 = 1_798_113_600_000;
+    let date_ok = "Thu, 24 Dec 2026 12:00:00 +0000";
+
+    let mut mock_gmail = |path: &str| -> Result<GmailReply, Failure> {
+        if path == "/profile" {
+            return Ok(GmailReply { status: 200, json: json!({ "emailAddress": "mo@company.com", "historyId": "900" }) });
+        }
+        if path == "/settings/sendAs" {
+            return Ok(GmailReply { status: 200, json: json!({ "sendAs": [{ "sendAsEmail": "mo@company.com", "isPrimary": true }] }) });
+        }
+        if path.starts_with("/messages?") {
+            let page_num: usize = path.split("pageToken=p").nth(1).and_then(|s| s.split('&').next()).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let mut body = json!({ "messages": [{ "id": format!("seed_m_{page_num}") }] });
+            if page_num < 65 {
+                body["nextPageToken"] = json!(format!("p{}", page_num + 1));
+            }
+            return Ok(GmailReply { status: 200, json: body });
+        }
+        if path.starts_with("/history?startHistoryId=900") {
+            return Ok(GmailReply {
+                status: 200,
+                json: json!({
+                    "historyId": "905",
+                    "history": [{ "messagesAdded": [{ "message": { "id": "catchup_m" } }] }]
+                }),
+            });
+        }
+        if path.starts_with("/history?startHistoryId=905") {
+            let page_num: usize = path.split("pageToken=hp").nth(1).and_then(|s| s.split('&').next()).and_then(|s| s.parse().ok()).unwrap_or(1);
+            let mut body = json!({
+                "historyId": format!("{}", 905 + page_num),
+                "history": [{ "messagesAdded": [{ "message": { "id": format!("hist_m_{page_num}") } }] }]
+            });
+            if page_num < 65 {
+                body["nextPageToken"] = json!(format!("hp{}", page_num + 1));
+            }
+            return Ok(GmailReply { status: 200, json: body });
+        }
+        if let Some(rest) = path.strip_prefix("/messages/") {
+            let id = rest.split('?').next().unwrap();
+            return Ok(GmailReply { status: 200, json: msg_json(id, &format!("t_{id}"), "970", "client@vendor.com", "Update", &["INBOX"], ts_ms, date_ok) });
+        }
+        panic!("unexpected path: {path}");
+    };
+
+    // 1. 65-page seed: slice 1 yields 64 items + continuation_ref, complete=false, terminal_cursor_ref=None.
+    let slice1 = observe_with(&req("seed", None), &mut mock_gmail).unwrap();
+    assert!(!slice1.complete);
+    assert!(slice1.terminal_cursor_ref.is_none(), "terminal cursor must not advance on partial slice");
+    assert!(slice1.gaps.is_empty(), "clean resumable slice must not record permanent gap");
+    assert_eq!(slice1.changes.len(), 64);
+    let cont1 = slice1.continuation_ref.clone().expect("slice 1 must return continuation_ref");
+
+    // Slice 2 resumes from continuation_ref, yields page 65 + anchor catch-up, complete=true, terminal_cursor_ref=905.
+    let mut r2 = req("seed", None);
+    r2.page_ref = Some(cont1);
+    let slice2 = observe_with(&r2, &mut mock_gmail).unwrap();
+    assert!(slice2.complete);
+    assert!(slice2.continuation_ref.is_none());
+    assert!(slice2.gaps.is_empty());
+    assert_eq!(slice2.terminal_cursor_ref.as_deref(), Some("905"));
+    assert!(slice2.changes.iter().any(|c| c.object_id == "seed_m_65"));
+    assert!(slice2.changes.iter().any(|c| c.object_id == "catchup_m"));
+
+    // 2. 65-page incremental history replay resumes across slices too.
+    let h1 = observe_with(&req("incremental", Some("905")), &mut mock_gmail).unwrap();
+    assert!(!h1.complete);
+    assert!(h1.terminal_cursor_ref.is_none());
+    assert_eq!(h1.changes.len(), 64);
+    let hcont = h1.continuation_ref.clone().expect("history slice 1 must return continuation_ref");
+
+    let mut hr2 = req("incremental", Some("905"));
+    hr2.page_ref = Some(hcont);
+    let h2 = observe_with(&hr2, &mut mock_gmail).unwrap();
+    assert!(h2.complete);
+    assert!(h2.continuation_ref.is_none());
+    assert_eq!(h2.terminal_cursor_ref.as_deref(), Some("970"));
+    assert_eq!(h2.changes.len(), 1);
+    assert_eq!(h2.changes[0].object_id, "hist_m_65");
+}

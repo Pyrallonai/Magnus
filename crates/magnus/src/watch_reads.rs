@@ -79,33 +79,6 @@ pub fn args(w: &Watch, now: DateTime<Utc>) -> Value {
     input(w, now).unwrap_or_else(|| json!({}))
 }
 
-/// The scheduled polls that answered: when the latest of each began, by
-/// person, app and tool. A poll is here only once its new items were
-/// matched to the plans and work waiting on a reply, so a plan a reply
-/// could stop goes on what was really read (`staging/plan.rs`). Kept in
-/// memory: after a restart the next poll says it again.
-#[derive(Default)]
-pub(crate) struct Answered {
-    began: std::sync::Mutex<std::collections::HashMap<(String, String, String), DateTime<Utc>>>,
-}
-
-impl Answered {
-    /// The poll that began at `began` answered. One that began earlier and
-    /// answers later takes nothing back.
-    pub(crate) fn note(&self, person: &str, app: &str, tool: &str, began: DateTime<Utc>) {
-        if let Ok(mut m) = self.began.lock() {
-            let last = m.entry((person.into(), app.into(), tool.into())).or_insert(began);
-            *last = (*last).max(began);
-        }
-    }
-
-    /// Whether a poll that began at `t` or later answered.
-    #[cfg(test)]
-    pub(crate) fn past(&self, person: &str, app: &str, tool: &str, t: DateTime<Utc>) -> bool {
-        self.began.lock().is_ok_and(|m| m.get(&(person.into(), app.into(), tool.into())).is_some_and(|b| *b >= t))
-    }
-}
-
 impl crate::kernel::Kernel {
     /// Poll one watched read for the person: call it once, exactly with
     /// the watch's arguments, through their own sign-in, with no model
@@ -137,9 +110,7 @@ impl crate::kernel::Kernel {
             Refused::Call(e) => format!("{e:?}"),
             Refused::Audit(e) => format!("{e:#}"),
         })?;
-        if self.note_watched(person, app, &w.tool, &c.watch, &data).await {
-            self.answered_polls.note(person, app, &w.tool, now);
-        }
+        let _ = self.note_watched(person, app, &w.tool, &c.watch, &data).await;
         Ok(())
     }
 }
@@ -215,19 +186,6 @@ pub fn fault(app: &str, watches: &[Watch], class_of: impl Fn(&str) -> Option<Str
 mod tests {
     use super::*;
     use serde_json::json;
-
-    #[test]
-    fn only_a_poll_that_began_by_then_and_answered_counts() {
-        let a = Answered::default();
-        let t = Utc::now();
-        assert!(!a.past("sam", "mail", "list", t), "nothing answered");
-        a.note("sam", "mail", "list", t - Duration::seconds(1));
-        assert!(!a.past("sam", "mail", "list", t), "it began before");
-        a.note("sam", "mail", "list", t + Duration::seconds(5));
-        a.note("sam", "mail", "list", t - Duration::seconds(1));
-        assert!(a.past("sam", "mail", "list", t), "an older poll answering late took a newer one back");
-        assert!(!a.past("sam", "mail", "other", t) && !a.past("emely", "mail", "list", t));
-    }
 
     fn w(tool: &str, items: &str, id: &str, input: Option<Value>) -> Watch {
         Watch { tool: tool.into(), items: items.into(), id: id.into(), poll_minutes: Some(5), input, observation: None }

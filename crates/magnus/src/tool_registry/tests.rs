@@ -109,10 +109,11 @@ fn dispatch_does_not_match_a_tool_by_name() {
     }
 }
 
-/// Stored calls of a retired record still read as a record.
+/// Retired records are absent from active RECORDS and live tool declarations,
+/// while every active registry record remains in RECORDS.
 #[test]
 fn a_retired_record_still_reads_as_one() {
-    assert!(crate::tools::RECORDS.contains(&"task_contract"));
+    assert!(!crate::tools::RECORDS.contains(&"task_contract"), "a retired record stayed in active RECORDS");
     assert!(decl("task_contract").is_none(), "a retired record is offered again");
     for r in records() {
         assert!(crate::tools::RECORDS.contains(&r), "{r}");

@@ -3,7 +3,7 @@
 //! backoff, and rebuildable `DueIndex` construction (Revision 2 §2.1–§2.4).
 
 use super::dispatch::{DueEntry, DueIndex, DueKind};
-use super::{Change, LeaseState};
+use super::{Change, DeliveryTarget, LeaseState};
 use chrono::{DateTime, Duration, Utc};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -44,6 +44,7 @@ pub struct DeliveryItem {
     pub source_revision: String,
     pub target_id: String,
     pub wait_generation: u64,
+    pub target: DeliveryTarget,
     pub eligible_at: DateTime<Utc>,
     pub state: DeliveryState,
     pub claim_id: Option<String>,
@@ -53,7 +54,20 @@ pub struct DeliveryItem {
     pub attempt: u32,
 }
 
-/// Per-owner initiative backoff tracker (Revision 2 §2.3).
+impl DeliveryItem {
+    pub fn is_ambient(&self) -> bool {
+        matches!(self.target, DeliveryTarget::Ambient { .. })
+    }
+
+    pub fn reply_objective_id(&self) -> Option<&str> {
+        match &self.target {
+            DeliveryTarget::Reply { objective_id, .. } => Some(objective_id.as_str()),
+            DeliveryTarget::Ambient { .. } => None,
+        }
+    }
+}
+
+/// Per-owner initiative backoff tracker (Revision 2 §2.3, Change 6 / R20).
 /// Backs off after consecutive empty independent yields up to `max_intervals`
 /// (initially 4 cadence intervals), resetting on any non-empty yield or new scope.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -100,7 +114,7 @@ pub struct Ledger {
     /// Per-owner timestamp of the earliest currently pending ambient arrival
     /// (Revision 2 §2.3: sustained arrivals never reset the gathering window).
     first_pending_ambient: BTreeMap<String, DateTime<Utc>>,
-    /// Per-owner initiative backoff state.
+    /// Per-owner durable initiative backoff state (projected from `Change::InitiativeUpdated`).
     initiative: BTreeMap<String, InitiativeState>,
 }
 
@@ -131,15 +145,34 @@ impl Ledger {
                 if !*active {
                     // Close pending/claimed links tied to cancelled wait generation.
                     for item in self.links.values_mut() {
-                        if item.target_id == *objective_id && item.wait_generation <= *generation && matches!(item.state, DeliveryState::Pending | DeliveryState::Claimed) {
+                        let matches_wait = match &item.target {
+                            DeliveryTarget::Reply { objective_id: oid, wait_generation: wg, .. } => oid == objective_id && *wg <= *generation,
+                            DeliveryTarget::Ambient { .. } => false,
+                        };
+                        if matches_wait && matches!(item.state, DeliveryState::Pending | DeliveryState::Claimed) {
                             item.state = DeliveryState::Closed;
                         }
                     }
                 }
             }
             Change::DeliveryBatch { batch_id, owner, audience, binding_id, cause, eligible_at, links, ambient_count, .. } => {
+                let mut saw_ambient = *ambient_count > 0;
                 for l in links {
-                    let key = (binding_id.clone(), l.source_id.clone(), l.source_revision.clone(), l.target_id.clone(), l.wait_generation);
+                    let resolved_target = l.target.clone().unwrap_or_else(|| {
+                        if l.target_id == "ambient" || cause == "ambient" {
+                            DeliveryTarget::Ambient { audience: audience.clone() }
+                        } else {
+                            DeliveryTarget::Reply { objective_id: l.target_id.clone(), wait_id: l.target_id.clone(), wait_generation: l.wait_generation }
+                        }
+                    });
+                    if matches!(resolved_target, DeliveryTarget::Ambient { .. }) {
+                        saw_ambient = true;
+                    }
+                    let dedupe_target = match &resolved_target {
+                        DeliveryTarget::Ambient { audience: aud } => format!("ambient:{aud}"),
+                        DeliveryTarget::Reply { objective_id, wait_id, .. } => format!("reply:{objective_id}:{wait_id}"),
+                    };
+                    let key = (binding_id.clone(), l.source_id.clone(), l.source_revision.clone(), dedupe_target, l.wait_generation);
                     if !self.seen_links.insert(key) {
                         continue;
                     }
@@ -156,6 +189,7 @@ impl Ledger {
                             source_revision: l.source_revision.clone(),
                             target_id: l.target_id.clone(),
                             wait_generation: l.wait_generation,
+                            target: resolved_target,
                             eligible_at: *eligible_at,
                             state: DeliveryState::Pending,
                             claim_id: None,
@@ -166,10 +200,11 @@ impl Ledger {
                         },
                     );
                 }
-                if *ambient_count > 0 || cause == "ambient" {
+                if saw_ambient {
                     // Anchor gathering strictly to the FIRST pending ambient arrival; never reset on later arrivals.
                     self.first_pending_ambient.entry(owner.clone()).or_insert(at);
                 }
+                self.reset_initiative_for_new_scope(owner, at);
             }
             Change::DeliveryLease { claim_id, generation, attempt, link_ids, expires_at, run_id, state, .. } => {
                 for id in link_ids {
@@ -211,21 +246,25 @@ impl Ledger {
                 }
             }
             Change::DeliverySettled { claim_id, owner, generation, covered_link_ids, uncovered_link_ids, .. } => {
+                // Exact claim fence (Change 6 / R19): only the currently active
+                // (claim_id, claim_generation) holder may settle or release a link.
                 for id in covered_link_ids {
                     if let Some(item) = self.links.get_mut(id) {
                         if item.state == DeliveryState::Settled {
                             continue;
                         }
-                        if *generation >= item.claim_generation && (item.claim_id.is_none() || item.claim_id.as_deref() == Some(claim_id.as_str())) {
+                        if matches!(item.state, DeliveryState::Claimed | DeliveryState::Responded)
+                            && *generation == item.claim_generation
+                            && item.claim_id.as_deref() == Some(claim_id.as_str())
+                        {
                             item.state = DeliveryState::Settled;
                         }
                     }
                 }
                 for id in uncovered_link_ids {
                     if let Some(item) = self.links.get_mut(id) {
-                        // Previously settled links stay settled; uncovered claimed/responded links return to Pending.
                         if matches!(item.state, DeliveryState::Claimed | DeliveryState::Responded)
-                            && *generation >= item.claim_generation
+                            && *generation == item.claim_generation
                             && item.claim_id.as_deref() == Some(claim_id.as_str())
                         {
                             item.state = DeliveryState::Pending;
@@ -235,7 +274,7 @@ impl Ledger {
                     }
                 }
                 // Refresh ambient anchor for owner based on earliest remaining pending ambient item.
-                let earliest_ambient = self.links.values().filter(|i| i.owner == *owner && i.cause == "ambient" && i.state == DeliveryState::Pending).map(|i| i.eligible_at).min();
+                let earliest_ambient = self.links.values().filter(|i| i.owner == *owner && i.is_ambient() && i.state == DeliveryState::Pending).map(|i| i.eligible_at).min();
                 match earliest_ambient {
                     Some(t) => {
                         self.first_pending_ambient.insert(owner.clone(), t);
@@ -245,7 +284,19 @@ impl Ledger {
                     }
                 }
             }
+            Change::InitiativeUpdated { owner, consecutive_empty_yields, last_yield_at, next_eligible_at, .. } => {
+                self.initiative.insert(
+                    owner.clone(),
+                    InitiativeState { consecutive_empty_yields: *consecutive_empty_yields, last_yield_at: *last_yield_at, next_eligible_at: *next_eligible_at },
+                );
+            }
         }
+    }
+
+    /// Deterministically reset initiative backoff during event projection when
+    /// a new observation batch or active connection arrives.
+    pub fn reset_initiative_for_new_scope(&mut self, owner: &str, at: DateTime<Utc>) {
+        self.initiative.entry(owner.to_string()).or_default().reset_for_new_scope(at);
     }
 
     pub fn wait(&self, wait_id: &str) -> Option<&WaitRecord> {
@@ -268,8 +319,15 @@ impl Ledger {
         self.links.values().filter(|i| i.owner == owner && i.state == DeliveryState::Pending).collect()
     }
 
+    #[cfg(test)]
     pub fn pending_for_target(&self, target_id: &str) -> Vec<&DeliveryItem> {
-        self.links.values().filter(|i| i.target_id == target_id && i.state == DeliveryState::Pending).collect()
+        self.links.values().filter(|i| i.reply_objective_id() == Some(target_id) && i.state == DeliveryState::Pending).collect()
+    }
+
+    /// All persisted reply delivery links targeting `objective_id` (regardless of
+    /// whether already claimed/settled), excluding closed/cancelled links.
+    pub fn reply_links_for_objective(&self, objective_id: &str) -> Vec<&DeliveryItem> {
+        self.links.values().filter(|i| i.reply_objective_id() == Some(objective_id) && i.state != DeliveryState::Closed).collect()
     }
 
     /// Expired claimed links eligible for lease reclamation at `now`.
@@ -297,10 +355,6 @@ impl Ledger {
         self.first_pending_ambient.get(owner).is_some_and(|first| now < *first + Duration::minutes(i64::from(gather_minutes)))
     }
 
-    pub fn initiative_mut(&mut self, owner: &str) -> &mut InitiativeState {
-        self.initiative.entry(owner.to_string()).or_default()
-    }
-
     pub fn initiative(&self, owner: &str) -> Option<&InitiativeState> {
         self.initiative.get(owner)
     }
@@ -314,7 +368,7 @@ impl Ledger {
             }
         }
         for item in self.links.values().filter(|i| i.state == DeliveryState::Pending) {
-            let kind = if item.cause == "ambient" { DueKind::AmbientBatch } else { DueKind::RegisteredReply };
+            let kind = if item.is_ambient() { DueKind::AmbientBatch } else { DueKind::RegisteredReply };
             idx.insert(DueEntry { eligible_at: item.eligible_at, owner: item.owner.clone(), kind, target: item.link_id.clone(), generation: item.wait_generation });
         }
         idx

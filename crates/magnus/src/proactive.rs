@@ -150,11 +150,7 @@ impl crate::kernel::Kernel {
             if let Some((reason, ended, open)) = immediate {
                 self.start_review(&person, reason, ended, open).await;
             } else if check_cadence && due_init.contains(&person) && self.initiative_eligible(&person, now) {
-                if !self.state_unchanged(&person, now) {
-                    self.start_review(&person, "cadence".into(), None, None).await;
-                } else {
-                    self.record_initiative_idle(&person, now);
-                }
+                self.start_review(&person, "cadence".into(), None, None).await;
             }
         }
     }
@@ -355,7 +351,6 @@ impl crate::kernel::Kernel {
         if open.as_ref().is_some_and(|(id, _)| self.read(|s| s.reviewing(person) || !s.open_work.get(id).is_some_and(|i| i.status.open()))) {
             return false;
         }
-        self.note_reviewed_state(person, Utc::now());
         let woke = match &open {
             Some((id, why)) => self.open_work_woke(person, id, *why, "review").await,
             None => String::new(),
@@ -394,11 +389,11 @@ impl crate::kernel::Kernel {
     }
 
     /// The review's context: the ended task that woke it, if any, then
-    /// unfinished work, schedules, approvals and open commitments (#237, #383).
-    /// Automatic replay of historical disagreements and prior notices is omitted
-    /// (Revision 2 §1).
+    /// unfinished work, schedules, approvals, open commitments, and
+    /// attributable prior notification receipts as factual data.
     async fn review_context(&self, person: &str, ended: Option<&Ended>) -> String {
-        let (tasks, schedules, approvals, commitment_meta) = self.read(|s| {
+        let now = Utc::now();
+        let (tasks, schedules, approvals, commitment_meta, prior_receipts) = self.read(|s| {
             let tasks = s
                 .tasks
                 .values()
@@ -431,11 +426,16 @@ impl crate::kernel::Kernel {
                 .filter(|c| c.person == person && c.status == "open")
                 .map(|c| {
                     let zone = s.identity.zone(person);
-                    let overdue = c.by.as_deref().and_then(|b| crate::commitments::due(b, zone)).is_some_and(|d| d < Utc::now());
+                    let overdue = c.by.as_deref().and_then(|b| crate::commitments::due(b, zone)).is_some_and(|d| d < now);
                     (c.id.clone(), c.seq, c.by.clone(), overdue)
                 })
                 .collect::<Vec<_>>();
-            (tasks, schedules, approvals, commitment_meta)
+            let prior_receipts = crate::review_news::told(s, person, now)
+                .into_iter()
+                .take(10)
+                .map(|i| format!("{} ({}, {}): {}", i.id, i.kind, i.created_at.to_rfc3339(), i.summary.chars().take(160).collect::<String>()))
+                .collect::<Vec<_>>();
+            (tasks, schedules, approvals, commitment_meta, prior_receipts)
         });
         let c_seqs: Vec<i64> = commitment_meta.iter().map(|(_, seq, ..)| *seq).collect();
         let c_content = if c_seqs.is_empty() { std::collections::HashMap::new() } else { self.recall.content(person, &c_seqs).await.unwrap_or_default() };
@@ -473,11 +473,12 @@ impl crate::kernel::Kernel {
         // and the review cannot judge the failure without it (#383).
         let woke = ended.map(|e| format!("The task that woke this review:\n- {}: {}\n\n", e.task, e.outcome.chars().take(500).collect::<String>())).unwrap_or_default();
         format!(
-            "{woke}{}{}{}{}",
+            "{woke}{}{}{}{}{}",
             section("Unfinished work", open),
             section("Schedules", schedules),
             section("Approvals waiting", approvals),
-            section("Open commitments", commitments)
+            section("Open commitments", commitments),
+            section("Prior notification receipts", prior_receipts)
         )
         .chars()
         .take(6000)
@@ -507,9 +508,6 @@ impl crate::kernel::Kernel {
         let prefs = self.read(|s| s.identity.preferences_of(&run.person).cloned().unwrap_or(serde_json::Value::Null));
         let st = settings(&self.cfg.proactive, &prefs);
         let now = Utc::now();
-        if let Some(told) = self.already_told(&run.person, what, why, "") {
-            return Ok((told, false));
-        }
         if let Some(denied) = self.loop_deny(run, "interrupt", None) {
             // Denied like a spent budget: the news waits as an
             // observation when suggestions are allowed, else nothing is

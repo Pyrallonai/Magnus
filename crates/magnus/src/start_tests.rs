@@ -63,13 +63,13 @@ async fn each_origin_names_who_starts_the_run_and_where_it_sits() {
 
     let a = admitted(&s, Start::new("mo", "do it", Origin::Delegated { thread: "th".into(), turn: "r_turn".into(), conversation: vec![] })).await;
     let c = a.chat.expect("a delegated task posts to its thread");
-    assert_eq!((a.by.as_str(), c.turn, c.from_run.as_deref(), a.config.instructions.as_str()), ("chat:r_turn", false, Some("r_turn"), task.as_str()));
+    assert_eq!((a.by.as_str(), c.turn, c.from_run.as_deref(), a.config.instructions.as_str()), ("chat:r_turn", false, Some("r_turn"), v.as_str()));
     let a = admitted(&s, Start::new("mo", "do it", Origin::FromThread { thread: "th".into(), from_run: None, conversation: vec![] })).await;
     assert_eq!((a.by.as_str(), a.chat.map(|c| c.turn)), ("person:mo", Some(false)));
 
     let a = admitted(&s, Start::new("mo", "welcome", Origin::Welcome { thread: "th_w".into() })).await;
     let c = a.chat.expect("the welcome is a conversation");
-    assert_eq!((a.by.as_str(), c.turn, c.opener.is_some(), a.config.instructions.as_str()), ("kernel", true, true, chat.as_str()));
+    assert_eq!((a.by.as_str(), c.turn, c.opener.is_some(), a.config.instructions.as_str()), ("kernel", true, true, v.as_str()));
     s.done().await;
 }
 

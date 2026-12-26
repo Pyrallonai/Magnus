@@ -3,7 +3,7 @@
 use crate::admin_app::tests::server_with;
 use crate::events::Ev;
 use crate::state::Status;
-use crate::tools_core::tests::{idle_run, POLLS, POLL_EVERY};
+use crate::tools_core::tests::{POLLS, POLL_EVERY};
 use axum::Router;
 use chrono::Utc;
 use serde_json::json;
@@ -34,69 +34,30 @@ async fn act(s: &crate::admin_app::tests::Server, run: &str, n: usize, tool: &st
     s.k.read(|st| st.runs[run].results.get(&call).map(|r| (r.text.clone(), r.is_error))).unwrap()
 }
 
-/// Production, 2026-11-27: review after review queued the same two paused
-/// schedules in other words. The second telling is refused; news that
-/// names something new is not.
+/// Change 6: `observe` and `interrupt` never silently discard updated news via
+/// substring/ID repeat suppression; prior notifications remain attributable data via `told()`.
 #[tokio::test(flavor = "multi_thread")]
-async fn the_same_news_is_queued_once_in_any_words() {
+async fn observe_does_not_suppress_changed_news_and_keeps_prior_receipts() {
     let s = server_with("", |_| Router::new()).await;
     let run = review_run(&s).await;
     let first = json!({
-        "what": "Two schedules are paused after three consecutive failures each: the daily 9:00 a.m. run and the 30-minute run.",
-        "why": "Neither has a next run scheduled.",
-        "evidence": "Schedules: sched_8a2d625bfcc18998e2e2769db2b05dc1 and sched_de1642f842544516a2c0932c3690e071."
+        "what": "Daily schedule paused after three failures.",
+        "why": "No next run scheduled.",
+        "evidence": "sched_8a2d625bfcc18998e2e2769db2b05dc1"
     });
-    let (text, _) = act(&s, &run, 0, "observe", first).await;
-    assert!(text.starts_with("Queued"), "{text}");
-    let again = json!({
-        "what": "Both Magnus schedules—the daily run and the every-30-minute run—are paused.",
-        "why": "If you still rely on either, check its latest failed run.",
-        "evidence": "sched_8a2d625bfcc18998e2e2769db2b05dc; sched_de1642f842544516a2c0932c3690e071"
+    let (text, is_error) = act(&s, &run, 0, "observe", first).await;
+    assert!(!is_error && text.starts_with("Queued"), "{text}");
+
+    let updated = json!({
+        "what": "Daily schedule resumed and failed on a different step.",
+        "why": "New failure cause on the same schedule.",
+        "evidence": "sched_8a2d625bfcc18998e2e2769db2b05dc1"
     });
-    let (text, is_error) = act(&s, &run, 1, "observe", again).await;
-    assert!(!is_error && text.starts_with("Already told"), "a dropped last character is the same id: {text}");
-    let same_words = json!({ "what": "Two schedules are paused after three consecutive failures each: the daily 9:00 a.m. run and the 30-minute run.", "why": "x", "evidence": "the schedules list" });
-    let (text, _) = act(&s, &run, 2, "observe", same_words).await;
-    assert!(text.starts_with("Already told"), "the same words without ids: {text}");
-    let (text, _) = act(
-        &s,
-        &run,
-        3,
-        "interrupt",
-        json!({ "what": "Two schedules are paused after three consecutive failures each: the daily 9:00 a.m. run and the 30-minute run.", "why": "now" }),
-    )
-    .await;
-    assert!(text.starts_with("Already told"), "an interruption is a telling too: {text}");
-    assert_eq!(queued(&s), 1);
-    let news = json!({
-        "what": "The daily schedule failed again after it was resumed.",
-        "why": "It will pause again.",
-        "evidence": "sched_8a2d625bfcc18998e2e2769db2b05dc1, task_7747cb6732614914aa237820ccd00110"
-    });
-    let (text, _) = act(&s, &run, 4, "observe", news).await;
-    assert!(text.starts_with("Queued"), "a new failure is news: {text}");
+    let (text, is_error) = act(&s, &run, 1, "observe", updated).await;
+    assert!(!is_error && text.starts_with("Queued"), "changed news sharing an ID must not be suppressed: {text}");
     assert_eq!(queued(&s), 2);
     let told_count = s.k.read(|st| super::told(st, "mo", Utc::now()).len());
-    assert_eq!(told_count, 2, "both observations are tracked in the dedup ledger");
-    s.done().await;
-}
-
-/// A cadence review over the state the last review read has nothing new to
-/// read; what reviews told is not a change of state.
-#[tokio::test(flavor = "multi_thread")]
-async fn a_review_over_the_same_state_waits_for_a_change() {
-    let s = server_with("", |_| Router::new()).await;
-    let now = Utc::now();
-    assert!(!s.k.state_unchanged("mo", now), "a server just started knows no last review");
-    s.k.note_reviewed_state("mo", now);
-    assert!(s.k.state_unchanged("mo", now));
-    let _task = idle_run(&s).await;
-    assert!(!s.k.state_unchanged("mo", now), "a task going is a change");
-    let review = review_run(&s).await;
-    s.k.note_reviewed_state("mo", now);
-    let (text, _) = act(&s, &review, 0, "observe", json!({ "what": "Mo's notes task is going.", "why": "w", "evidence": "e" })).await;
-    assert!(text.starts_with("Queued"), "{text}");
-    assert!(s.k.state_unchanged("mo", now), "what a review told is not news to the next");
+    assert_eq!(told_count, 2, "prior receipts remain attributable data");
     s.done().await;
 }
 

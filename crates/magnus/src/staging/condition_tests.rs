@@ -397,6 +397,7 @@ async fn verify_dispatch_fence_rejects_stale_generation_and_active_gaps_and_pers
                 change_count: 0,
                 provider_sequence: None,
                 cursor_secret: None,
+                continuation_ref: None,
                 changes: vec![],
             }),
         )
@@ -616,6 +617,27 @@ async fn r09_bound_recovery_resend_requires_checked_attempt_generation_and_block
     assert_eq!(srv.k.read(|s| s.staged.get(&sid).and_then(|i| i.dispatch_attempt.as_ref()).map(|a| a.attempt_generation)), Some(2));
 
     // Once cancelled/resolved, a recovery resend MUST be rejected before any network I/O.
-    srv.k.emit("kernel", Ev::Staged(Change::ReservationCancelled { id: sid.clone(), reservation_id: "resv_r09".into(), reason: "replied".into() })).await.unwrap();
+    srv.k.emit("kernel", Ev::Staged(Change::ReservationCancelled { id: sid.clone(), reservation_id: "resv_r09".into(), reason: "replied".into(), at: Utc::now() })).await.unwrap();
     assert!(srv.k.commit_bound_dispatch_attempt(&binding, None, "k_r09", true).await.unwrap().is_err(), "cancelled reservation must reject recovery resend");
+}
+
+#[tokio::test]
+async fn r21_no_gen1_wait_fallback_and_immediate_terminal_hold_without_waiting_60m() {
+    use crate::events::Ev;
+    use crate::staging::Change;
+    let srv = crate::admin_app::tests::server_with("", |_| axum::Router::new()).await;
+    let now = Utc::now();
+    // Stage a conditional item whose due time is now (deadline is still +60 minutes away).
+    let sid = stage_conditional_item(&srv.k, now - Duration::seconds(5)).await;
+    srv.k.emit("person:mo", Ev::Staged(Change::Approved { id: sid.clone(), by: "person:mo".into(), input: None, hash: None })).await.unwrap();
+
+    // Without a projected wait in s.attention, build_reply_condition_bound MUST NOT fabricate generation 1.
+    let cond = srv.k.read(|s| srv.k.build_reply_condition_bound(s, s.staged.get(&sid).unwrap(), 1)).unwrap();
+    assert!(cond.linked_wait_generations.is_empty(), "must never fabricate generation 1 without a real WaitRecord");
+
+    // Evaluating an approved conditional plan with AmbiguousScope / missing source MUST hold immediately (not wait 60 minutes).
+    let item = srv.k.read(|s| s.staged.get(&sid).cloned()).unwrap();
+    srv.k.execute_conditional_plan(&item, "person:mo", now).await;
+    let held = srv.k.read(|s| s.staged.get(&sid).and_then(|i| i.plan.as_ref()).and_then(|p| p.hold.clone()));
+    assert!(held.is_some(), "terminal UnknownReason must hold immediately instead of waiting 60 minutes");
 }

@@ -25,6 +25,16 @@ fn schema_v1() -> u32 {
     1
 }
 
+/// Explicit typed destination of a durable delivery link (Change 6 / R17).
+/// New batches always populate this field; historical events with `target: None`
+/// continue to decode and fall back cleanly during replay.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DeliveryTarget {
+    Ambient { audience: String },
+    Reply { objective_id: String, wait_id: String, wait_generation: u64 },
+}
+
 /// One durable link tying an observed source revision to a waiting target
 /// (or an ambient delivery slot). Supports full many-to-many matching:
 /// one message may match multiple targets and multiple messages may match one target.
@@ -35,6 +45,8 @@ pub struct DeliveryLink {
     pub source_revision: String,
     pub target_id: String,
     pub wait_generation: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<DeliveryTarget>,
 }
 
 /// Lifecycle transition of a delivery lease (Revision 2 §2.4).
@@ -123,13 +135,28 @@ pub enum Change {
         uncovered_link_ids: Vec<String>,
         receipt_kind: String,
     },
+    /// `InitiativeUpdatedV1`: durable per-owner initiative backoff state surviving restarts (Change 6 / R20).
+    InitiativeUpdated {
+        #[serde(default = "schema_v1")]
+        v: u32,
+        owner: String,
+        consecutive_empty_yields: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        last_yield_at: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        next_eligible_at: Option<DateTime<Utc>>,
+    },
 }
 
 impl Change {
     /// Owner person id for erasable `public.content` attribution.
     pub fn owner(&self) -> &str {
         match self {
-            Self::WaitChanged { owner, .. } | Self::DeliveryBatch { owner, .. } | Self::DeliveryLease { owner, .. } | Self::DeliverySettled { owner, .. } => owner,
+            Self::WaitChanged { owner, .. }
+            | Self::DeliveryBatch { owner, .. }
+            | Self::DeliveryLease { owner, .. }
+            | Self::DeliverySettled { owner, .. }
+            | Self::InitiativeUpdated { owner, .. } => owner,
         }
     }
 }

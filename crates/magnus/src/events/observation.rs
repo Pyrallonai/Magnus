@@ -91,6 +91,9 @@ pub struct FeedAdvancedPayload {
     /// Erasable provider cursor / historyId / deltaLink (stored in `public.content`).
     #[serde(default)]
     pub cursor_secret: Option<String>,
+    /// Erasable resumable pagination token for incomplete multi-slice syncs (stored in `public.content`).
+    #[serde(default)]
+    pub continuation_ref: Option<String>,
     /// Erasable validated change records from this page/round (stored in `public.content`).
     #[serde(default)]
     pub changes: Vec<Value>,

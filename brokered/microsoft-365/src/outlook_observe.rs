@@ -296,6 +296,7 @@ pub(crate) fn observe_with(req: &ObserveV1, get: &mut GraphGet) -> Result<Observ
     // Keep latest change per (object_id, revision) while handling repeated/out-of-order updates.
     let mut changes_by_key: BTreeMap<(String, String), ChangeV1> = BTreeMap::new();
     let mut terminal_delta_link: Option<String> = None;
+    let mut pending_next_link: Option<String> = None;
     let mut resynced_once = false;
     let mut complete = false;
 
@@ -338,6 +339,10 @@ pub(crate) fn observe_with(req: &ObserveV1, get: &mut GraphGet) -> Result<Observ
         if let Some(next_link) = reply.json["@odata.nextLink"].as_str().filter(|s| !s.is_empty()) {
             match validate_graph_link(next_link) {
                 Ok(valid_next) => {
+                    if pages >= MAX_DELTA_PAGES {
+                        pending_next_link = Some(format!("{GRAPH_ORIGIN}{valid_next}"));
+                        break;
+                    }
                     current_path = valid_next;
                     continue;
                 }
@@ -369,7 +374,7 @@ pub(crate) fn observe_with(req: &ObserveV1, get: &mut GraphGet) -> Result<Observ
         break;
     }
 
-    if pages >= MAX_DELTA_PAGES && !complete && !gaps.iter().any(|g| g.kind == "foreign_link" || g.kind == "provider_lag") {
+    if pages >= MAX_DELTA_PAGES && !complete && pending_next_link.is_none() && !gaps.iter().any(|g| g.kind == "foreign_link" || g.kind == "provider_lag") {
         gaps.push(CoverageGap::new("incomplete_range", "Graph delta pagination reached page cap", true));
     }
 
@@ -384,7 +389,7 @@ pub(crate) fn observe_with(req: &ObserveV1, get: &mut GraphGet) -> Result<Observ
         observed_start,
         observed_finish,
         changes: changes_by_key.into_values().collect(),
-        continuation_ref: None,
+        continuation_ref: pending_next_link,
         terminal_cursor_ref: terminal_delta_link,
         gaps,
         complete,

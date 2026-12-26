@@ -180,7 +180,7 @@ pub(crate) fn classify_model_reply(kind: RunKind, stop_raw: &str, has_call: bool
 
 /// Build atomic `DeliverySettled` events for any active delivery leases bound
 /// to `run_id` inside the same checked terminal commit.
-fn build_atomic_settlement_events(s: &crate::state::State, run_id: &str, mark_covered: bool) -> Vec<(String, Ev)> {
+pub(crate) fn build_atomic_settlement_events(s: &crate::state::State, run_id: &str, mark_covered: bool) -> Vec<(String, Ev)> {
     let mut evs = Vec::new();
     let Some(run) = s.runs.get(run_id) else { return evs };
     let mut grouped: BTreeMap<(String, String, u64), Vec<String>> = BTreeMap::new();

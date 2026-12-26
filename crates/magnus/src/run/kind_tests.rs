@@ -2,7 +2,7 @@
 //! the two places authority was read off the run's own task instead of
 //! through its parents (2026-11-13-run-kind).
 
-use super::{OutcomeReturn, Prompt, RunKind};
+use super::{OutcomeReturn, RunKind};
 use crate::events::Ev;
 use crate::log::Event;
 use crate::state::State;

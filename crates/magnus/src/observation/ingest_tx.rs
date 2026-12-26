@@ -92,7 +92,7 @@ fn append_match_and_delivery_events(
 
     let rest: Vec<&(String, Value)> = if include_ambient { news.iter().filter(|(id, _)| !replies.iter().any(|(_, r)| r == id)).collect() } else { Vec::new() };
     let fresh_ids: Vec<&String> = if include_ambient { news.iter().map(|(id, _)| id).collect() } else { replies.iter().map(|(_, src)| src).collect() };
-    if let Some(batch) = crate::attention::ingest::build_watch_batch_for(person, binding_id, &replies, &rest, &fresh_ids, Some(state)) {
+    if let Some(batch) = crate::attention::ingest::build_watch_batch_for(person, binding_id, &replies, news, &rest, &fresh_ids, Some(state)) {
         evs.push(("kernel".into(), Ev::Attention(batch)));
     }
 }
@@ -155,6 +155,7 @@ impl Kernel {
                 let gaps: Vec<String> = page_c.gaps.iter().map(|g| g.kind.clone()).collect();
                 let resulting_cursor_ref = if page_c.complete { page_c.terminal_cursor_ref.as_deref().map(cursor_ref).or(cur_cursor.clone()) } else { cur_cursor.clone() };
                 let cursor_secret = if page_c.complete { page_c.terminal_cursor_ref.clone() } else { None };
+                let continuation_ref = if page_c.complete { None } else { page_c.continuation_ref.clone() };
                 let receipt = CommitReceipt {
                     binding_id: binding_id.clone(),
                     resulting_cursor_ref: resulting_cursor_ref.clone(),
@@ -182,6 +183,7 @@ impl Kernel {
                         change_count: fresh_changes.len() as u64,
                         provider_sequence: page_c.provider_sequence.clone(),
                         cursor_secret,
+                        continuation_ref,
                         changes: fresh_changes,
                     }),
                 )];

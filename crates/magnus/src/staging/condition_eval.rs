@@ -26,10 +26,13 @@ fn digest_hex(raw: &str) -> String {
     format!("sha256:{}", hex::encode(Sha256::digest(raw.as_bytes())))
 }
 
-/// Final atomic boundary fence rechecked inside `try_emit_all` right before
-/// committing `Ev::Intent` and `Change::DispatchAttempted` (Revision 2 §1.3).
-pub(crate) fn verify_dispatch_fence(s: &State, b: &DispatchBinding) -> std::result::Result<(), &'static str> {
-    if !s.staged.has_active_reservation(&b.staged_id, &b.reservation_id, &b.operation_id, b.generation) {
+fn verify_bound_condition_and_item<'a>(s: &'a State, b: &DispatchBinding, resend: bool) -> std::result::Result<&'a StagedItem, &'static str> {
+    let valid_resv = if resend {
+        s.staged.has_resendable_reservation(&b.staged_id, &b.reservation_id, &b.operation_id, b.generation)
+    } else {
+        s.staged.has_active_reservation(&b.staged_id, &b.reservation_id, &b.operation_id, b.generation)
+    };
+    if !valid_resv {
         return Err("staged dispatch reservation was invalidated before intent commit");
     }
     let Some(item) = s.staged.get(&b.staged_id) else {
@@ -38,7 +41,7 @@ pub(crate) fn verify_dispatch_fence(s: &State, b: &DispatchBinding) -> std::resu
     if item.resolution.is_some() {
         return Err("staged item was resolved before intent commit");
     }
-    if is_dispatch_unresolved(s, item) {
+    if !resend && is_dispatch_unresolved(s, item) {
         if let Some(prev) = &item.dispatch_attempt {
             if prev.attempt_generation != b.generation {
                 return Err("prior dispatch attempt is unresolved; reconcile before retrying");
@@ -70,7 +73,13 @@ pub(crate) fn verify_dispatch_fence(s: &State, b: &DispatchBinding) -> std::resu
             }
         }
     }
-    Ok(())
+    Ok(item)
+}
+
+/// Final atomic boundary fence rechecked inside `try_emit_all` right before
+/// committing `Ev::Intent` and `Change::DispatchAttempted` (Revision 2 §1.3).
+pub(crate) fn verify_dispatch_fence(s: &State, b: &DispatchBinding) -> std::result::Result<(), &'static str> {
+    verify_bound_condition_and_item(s, b, false).map(|_| ())
 }
 
 /// Checked fence for EVERY bound transmission (initial send AND recovery resend).
@@ -79,10 +88,7 @@ pub(crate) fn verify_dispatch_fence(s: &State, b: &DispatchBinding) -> std::resu
 /// - recovery (`resend`): `prev.attempt_generation + 1`, ONLY if reservation,
 ///   connection generations, coverage, and unresolved state remain valid.
 pub(crate) fn verify_dispatch_fence_for_attempt(s: &State, b: &DispatchBinding, resend: bool) -> std::result::Result<u64, &'static str> {
-    verify_dispatch_fence(s, b)?;
-    let Some(item) = s.staged.get(&b.staged_id) else {
-        return Err("staged item no longer exists");
-    };
+    let item = verify_bound_condition_and_item(s, b, resend)?;
     if !resend {
         return Ok(b.generation);
     }
@@ -145,36 +151,43 @@ impl Kernel {
             if !apps.iter().any(|a| crate::open_work::same_app(Some(&c.name), a)) {
                 continue;
             }
-            let account = self.watch_account_in(s, &c, &item.person).unwrap_or_else(|| crate::connectors::AccountRef::primary(&item.person));
+            let Some(account) = self.watch_account_in(s, &c, &item.person) else {
+                continue;
+            };
             let slot = account.slot_name().to_string();
             let owner = account.owner.key();
             let conn = s.connections.get(&owner, &c.name, &slot);
-            let conn_gen = conn.map_or(0, |r| r.generation);
-            let selector_rev = conn.map_or(0, |r| r.selector_revision);
-            let subject_ref = conn.and_then(|r| r.subject_ref.clone()).unwrap_or_else(|| format!("unbound:{owner}:{}:{slot}", c.name));
             for w in &c.watch {
                 if let Some(desc) = &w.observation {
-                    let key = FeedKey::from_descriptor(&owner, &c.name, &slot, conn_gen, &subject_ref, desc);
+                    let Some(rec) = conn.filter(|r| r.lifecycle == ConnectionLifecycle::Active) else {
+                        continue;
+                    };
+                    let Some(subject_ref) = rec.subject_ref.clone() else {
+                        continue;
+                    };
+                    let key = FeedKey::from_descriptor(&owner, &c.name, &slot, rec.generation, &subject_ref, desc);
                     sources.push(BoundSource {
                         connector: c.name.clone(),
                         slot: slot.clone(),
-                        connection_generation: conn_gen,
-                        subject_ref: subject_ref.clone(),
+                        connection_generation: rec.generation,
+                        subject_ref,
                         source_id: desc.source_id.clone(),
                         binding_id: key.binding_id(),
-                        selector_revision: selector_rev,
+                        selector_revision: rec.selector_revision,
                         adapter_kind: desc.adapter_kind.clone(),
                         advertised_predicates: desc.supported_predicates.clone(),
                     });
                 } else if w.poll_minutes.is_some() {
+                    let Some(rec) = conn else { continue };
+                    let Some(subject_ref) = rec.subject_ref.clone() else { continue };
                     sources.push(BoundSource {
                         connector: c.name.clone(),
                         slot: slot.clone(),
-                        connection_generation: conn_gen,
-                        subject_ref: subject_ref.clone(),
+                        connection_generation: rec.generation,
+                        subject_ref,
                         source_id: w.tool.clone(),
                         binding_id: format!("legacy:{owner}:{}:{}", c.name, w.tool),
-                        selector_revision: selector_rev,
+                        selector_revision: rec.selector_revision,
                         adapter_kind: LEGACY_TOOL_WATCH_ADAPTER.into(),
                         advertised_predicates: Vec::new(),
                     });
@@ -185,7 +198,7 @@ impl Kernel {
     }
 
     /// Build a [`ReplyConditionV1`] populated with live bound sources and
-    /// linked wait generations from `State`.
+    /// real projected wait generations from `State::attention` (no generation-1 fallback).
     pub(crate) fn build_reply_condition_bound(&self, s: &State, item: &StagedItem, approval_revision: u64) -> Option<ReplyConditionV1> {
         let plan = item.plan.as_ref()?;
         if !plan.unless_reply {
@@ -196,17 +209,11 @@ impl Kernel {
         let payload_digest = item.hash.clone().unwrap_or_else(|| digest_hex(&item.input.to_string()));
         let tz = s.identity.zone(&item.person).name("UTC");
         let bound_sources = self.resolve_bound_sources(s, item);
-        let mut linked_wait_generations: Vec<(String, u64)> = Vec::new();
-        if let Some(work_id) = &plan.work {
-            let from_attention: Vec<(String, u64)> = s.attention.active_waits_for_objective(work_id).into_iter().map(|w| (w.wait_id.clone(), w.generation)).collect();
-            if from_attention.is_empty() {
-                if s.open_work.get(work_id).is_some_and(|w| w.status.open()) {
-                    linked_wait_generations.push((work_id.clone(), 1));
-                }
-            } else {
-                linked_wait_generations = from_attention;
-            }
-        }
+        let linked_wait_generations: Vec<(String, u64)> = plan
+            .work
+            .as_deref()
+            .map(|work_id| s.attention.active_waits_for_objective(work_id).into_iter().map(|w| (w.wait_id.clone(), w.generation)).collect())
+            .unwrap_or_default();
         Some(ReplyConditionV1 {
             staged_id: item.id.clone(),
             approval_revision,
@@ -238,9 +245,10 @@ impl Kernel {
         } else {
             plan.and_then(|p| p.work.as_deref()).and_then(|work| {
                 s.attention
-                    .pending_for_target(work)
+                    .reply_links_for_objective(work)
                     .into_iter()
-                    .find(|d| d.cause == "registered_reply")
+                    .filter(|d| d.eligible_at >= cond.start_at && (cond.bound_sources.is_empty() || cond.bound_sources.iter().any(|b| b.binding_id == d.binding_id)))
+                    .min_by_key(|d| d.eligible_at)
                     .map(|d| PositiveReply { source_ref: d.source_id.clone(), at: d.eligible_at })
             })
         };
@@ -252,7 +260,7 @@ impl Kernel {
             let connector_ok = self.connector_in(s, &bound.connector).is_some_and(|c| self.connected(&c, &cond.owner) && !self.lapsed(&c, &cond.owner));
             let halted = crate::halts::may_proceed(s, &crate::halts::Subject::person_app(&cond.owner, Some(&bound.connector)), crate::halts::Phase::Call).is_some();
             let (connection_active, connection_pending, connection_generation) = if bound.adapter_kind == LEGACY_TOOL_WATCH_ADAPTER {
-                (connector_ok && !halted, false, Some(conn.map_or(0, |r| r.generation)))
+                (connector_ok && !halted, false, conn.map(|r| r.generation))
             } else {
                 (
                     conn.is_some_and(|r| r.lifecycle == ConnectionLifecycle::Active) && connector_ok && !halted,
@@ -331,12 +339,10 @@ impl Kernel {
                     tracing::warn!("conditional plan {} replied resolution failed: {e:#}", item.id);
                 }
             }
-            ConditionDecision::Unknown { reason, .. } => {
+            ConditionDecision::Unknown { reason, retry_at } => {
                 let hold_reason = if apps.is_empty() {
                     Some("missing_source")
-                } else if now >= deadline_at
-                    || matches!(reason, UnknownReason::Revoked | UnknownReason::StaleGeneration | UnknownReason::WrongAccount | UnknownReason::HistoryLost | UnknownReason::Expired)
-                {
+                } else if now >= deadline_at || retry_at.is_none() || !reason.is_transient() {
                     Some(reason.as_str())
                 } else {
                     None

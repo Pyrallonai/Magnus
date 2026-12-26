@@ -21,6 +21,7 @@ pub(crate) mod discovery;
 pub(crate) mod generation;
 mod gone;
 mod personal_mcp;
+pub(crate) mod reconcile;
 pub(crate) mod relay;
 pub(crate) mod requests;
 mod routes;
