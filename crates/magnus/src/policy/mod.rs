@@ -21,6 +21,7 @@ pub mod admin;
 pub mod layers;
 pub mod outside;
 mod sides;
+pub mod templates;
 
 pub(crate) use sides::policy_sides;
 use sides::{partition_layer, Side};

@@ -37,6 +37,11 @@ pub(super) fn routes() -> Router<Arc<Kernel>> {
         .route("/v1/admin/policy/apply", post(pass(Some("policy_applied"))))
         .route("/v1/admin/policy/test", post(pass(None)))
         .route("/v1/admin/policy/history", get(pass(None)))
+        .route("/v1/admin/policy/templates", get(policy_templates))
+}
+
+async fn policy_templates() -> Response {
+    Json(json!({ "templates": crate::policy::templates::all() })).into_response()
 }
 
 async fn list(State(k): State<Arc<Kernel>>) -> Response {

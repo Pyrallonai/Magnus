@@ -246,7 +246,8 @@ impl Kernel {
             msgs.extend(transcript::messages(&c.conversation));
         }
         let mut first = vec![];
-        // The person's apps, as they stand at this call, before what they said.
+        // Stable cacheable prefix first: server-static/scoped context that stays
+        // byte-for-byte identical across steps of a run (and turns of a thread).
         if let Some(index) = self.index_for(run) {
             first.push(Block::Text { text: index });
         }
@@ -263,27 +264,9 @@ impl Kernel {
             let attr = crate::context::SourceAttribution::principal(&run.person, "person_context");
             first.push(Block::Text { text: crate::context::render::render_data_block(&attr, "person_context", person.trim()) });
         }
-        let harness_state = self.harness_state_context(run);
-        if !harness_state.trim().is_empty() {
-            let attr = crate::context::SourceAttribution::principal(&run.person, "harness_state");
-            first.push(Block::Text { text: crate::context::render::render_data_block(&attr, "harness_state", harness_state.trim()) });
-        }
-        first.push(Block::Text { text: said.clone() });
-        // The time is the run's own: in the system context it would make
-        // every turn's system context differ, and no turn could read the
-        // last one's from the provider's cache.
-        first.push(Block::Text { text: self.time_line(run) });
-        if chat.as_ref().is_some_and(|c| c.spoken) {
-            first.push(Block::Text { text: SPOKEN_TURN.into() });
-        }
-        // A schedule's run keeps to the scope the person confirmed for it;
-        // a one-off task from an accepted card was approved, not scheduled.
-        if let Some(scope) = scope {
-            let scheduled = task.as_ref().is_some_and(|t| t.schedule.is_some());
-            first.push(Block::Text { text: scope_line(scheduled, &scope) });
-        }
-        // The project's instructions are the person's own words, for
-        // everything in it; its files are data, read when needed (M2).
+        // Static project instructions and reference file list stay in the stable prefix;
+        // mutable recent completed work is appended in the tail-delta block below.
+        let mut recent_done_block: Option<String> = None;
         if let Some(p) = &project {
             let mut t = format!("This is in the person's project \"{}\".", p.name);
             if let Some(i) = p.instructions.as_deref().map(str::trim).filter(|i| !i.is_empty()) {
@@ -295,6 +278,7 @@ impl Kernel {
                     t.push_str(&format!("- {name} ({media}, {} KB)\n", size.div_ceil(1024)));
                 }
             }
+            first.push(Block::Text { text: t });
             let recent_done: Vec<(String, chrono::DateTime<chrono::Utc>)> = self.read(|s| {
                 let mut rows: Vec<(String, chrono::DateTime<chrono::Utc>)> = s
                     .tasks
@@ -319,19 +303,13 @@ impl Kernel {
                 rows
             });
             if !recent_done.is_empty() {
-                t.push_str("\n\nRecent completed work in this project (for continuity):\n");
+                let mut rt = String::from("Recent completed work in this project (for continuity):\n");
                 for (line, at) in recent_done {
-                    t.push_str(&format!("- [{}] {line}\n", at.format("%Y-%m-%d")));
+                    rt.push_str(&format!("- [{}] {line}\n", at.format("%Y-%m-%d")));
                 }
+                recent_done_block = Some(rt);
             }
-            first.push(Block::Text { text: t });
         }
-        if let Some(c) = chat.as_ref().filter(|c| !c.turn && !c.conversation.is_empty()) {
-            // Preserve prior conversation turns with authorship rather than flattening into prose.
-            msgs.extend(transcript::messages(&c.conversation));
-            first.push(Block::Text { text: format!("Goal: {said}") });
-        }
-        first.extend(crate::attachment::prompt_blocks(&attachments));
         let (playbook, untrusted_playbook) = self.playbook_for(run);
         if !playbook.is_empty() || untrusted_playbook > 0 {
             let mut t = format!("Your playbook (version {}): lessons you recorded in earlier tasks. Change it with playbook_update.\n", run.config.playbook);
@@ -343,6 +321,35 @@ impl Kernel {
                 t.push_str(&format!("({untrusted_playbook} more playbook {noun} from untrusted sources; use playbook_search to read them.)\n"));
             }
             first.push(Block::Text { text: t });
+        }
+        first.extend(crate::attachment::prompt_blocks(&attachments));
+        first.push(Block::Text { text: said.clone() });
+        // A schedule's run keeps to the scope the person confirmed for it;
+        // a one-off task from an accepted card was approved, not scheduled.
+        if let Some(scope) = scope {
+            let scheduled = task.as_ref().is_some_and(|t| t.schedule.is_some());
+            first.push(Block::Text { text: scope_line(scheduled, &scope) });
+        }
+        if let Some(c) = chat.as_ref().filter(|c| !c.turn && !c.conversation.is_empty()) {
+            // Preserve prior conversation turns with authorship rather than flattening into prose.
+            msgs.extend(transcript::messages(&c.conversation));
+            first.push(Block::Text { text: format!("Goal: {said}") });
+        }
+        // Mutable tail-delta blocks placed AFTER the stable cacheable prefix so
+        // run clock, connector/halt changes, and recent project completions never
+        // invalidate provider prompt caches on the static prefix (Phase 5A).
+        first.push(Block::Text { text: self.time_line(run) });
+        let harness_state = self.harness_state_context(run);
+        if !harness_state.trim().is_empty() {
+            let attr = crate::context::SourceAttribution::principal(&run.person, "harness_state");
+            first.push(Block::Text { text: crate::context::render::render_data_block(&attr, "harness_state", harness_state.trim()) });
+        }
+        if let Some(rt) = recent_done_block {
+            let attr = crate::context::SourceAttribution::principal(&run.person, "recent_project_work");
+            first.push(Block::Text { text: crate::context::render::render_data_block(&attr, "recent_project_work", rt.trim()) });
+        }
+        if chat.as_ref().is_some_and(|c| c.spoken) {
+            first.push(Block::Text { text: SPOKEN_TURN.into() });
         }
         for (_, _, text) in run.notices.iter().filter(|(s, _, _)| *s == 0) {
             first.push(Block::Text { text: text.clone() });

@@ -69,9 +69,13 @@ registerOverviewCard("roi", async el => {
   const cost = typeof r.cost_per_completed_task_usd === "number" ? `$${r.cost_per_completed_task_usd.toFixed(2)}/task` : "–";
   const hours = typeof r.estimated_hours_saved === "number" ? r.estimated_hours_saved.toFixed(1) : "–";
   const value = typeof r.estimated_value_usd === "number" ? `$${Math.round(r.estimated_value_usd)}` : "–";
+  const extra = [
+    typeof r.ecr_pct === "number" ? `${Math.round(r.ecr_pct)}% ECR` : "",
+    typeof r.cache_hit_ratio_pct === "number" ? `${Math.round(r.cache_hit_ratio_pct)}% cache hit` : "",
+  ].filter(Boolean).join(" · ");
   paint(el, `<h3>ROI &amp; autonomy (${esc(r.month || "this month")})</h3>
     <p class="stat"><strong>${esc(overviewNumber(r.completed_tasks))}</strong> completed tasks · ${esc(hours)} hrs saved (${esc(value)})</p>
-    <p class="small muted">${esc(overviewNumber(r.autonomy_rate_pct))}% auto-handled · ${esc(overviewNumber(r.workflow_zero_llm_pct))}% zero-LLM workflow steps · ${esc(cost)}</p>`);
+    <p class="small muted">${esc(overviewNumber(r.autonomy_rate_pct))}% auto-handled · ${esc(overviewNumber(r.workflow_zero_llm_pct))}% zero-LLM workflow steps · ${esc(cost)}${extra ? ` · ${esc(extra)}` : ""}</p>`);
 });
 
 registerAdminSection("overview", async el => {

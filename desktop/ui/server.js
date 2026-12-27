@@ -627,6 +627,7 @@ const Server = (() => {
       removePerson: (id, body) => del(person(id), body),
       workspaces: () => get("/v1/admin/workspaces"),
       policy: () => get("/v1/admin/policy"),
+      policyTemplates: () => get("/v1/admin/policy/templates"),
       policyHistory: (/** @type {string} */ layer) => get(`/v1/admin/policy/history${query({ layer })}`),
       draftPolicy: (/** @type {string} */ layer, /** @type {string} */ cedar) => post("/v1/admin/policy/draft", { layer, cedar }),
       applyPolicy: (/** @type {string} */ layer, /** @type {string} */ cedar) => post("/v1/admin/policy/apply", { layer, cedar }),

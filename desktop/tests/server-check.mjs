@@ -337,6 +337,7 @@ const table = [
   ["admin.removePerson", ["a1", { keep: "b" }], "DELETE", "/v1/admin/people/a1", { keep: "b" }],
   ["admin.workspaces", [], "GET", "/v1/admin/workspaces", undefined],
   ["admin.policy", [], "GET", "/v1/admin/policy", undefined],
+  ["admin.policyTemplates", [], "GET", "/v1/admin/policy/templates", undefined],
   ["admin.policyHistory", ["org"], "GET", "/v1/admin/policy/history?layer=org", undefined],
   ["admin.draftPolicy", ["org", "permit"], "POST", "/v1/admin/policy/draft", { layer: "org", cedar: "permit" }],
   ["admin.applyPolicy", ["org", "permit"], "POST", "/v1/admin/policy/apply", { layer: "org", cedar: "permit" }],

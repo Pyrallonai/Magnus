@@ -58,10 +58,12 @@ const ASKED_BY: &[Source] = &[Source::Person, Source::Other, Source::Schedule];
 /// around it (a chat task's goal, its replies in the conversation).
 const SHOWN: &[Source] = &[Source::Person, Source::Other, Source::Schedule, Source::Model];
 
-/// Whether a run of this kind has its level chosen: a person's request, not
-/// Magnus's own work nor a sub-agent (which carries its parent's level).
+/// Whether a run of this kind participates in adaptive reasoning selection:
+/// user requests, scheduled work, and continuing autonomous work turns/tasks
+/// (excluding openers without person words, polls, reviews, and sub-agents
+/// which inherit their parent's level).
 fn chooses_for(kind: &RunKind) -> bool {
-    matches!(kind, RunKind::ChatTurn | RunKind::Task | RunKind::Scheduled)
+    matches!(kind, RunKind::ChatTurn | RunKind::Task | RunKind::Scheduled | RunKind::WorkTurn | RunKind::AutonomousTask)
 }
 
 fn choice_tool() -> ToolSpec {
@@ -113,7 +115,8 @@ impl Kernel {
         if let Some(chosen) = &run.auto_reasoning {
             return Ok(chosen.clone());
         }
-        if !chooses_for(&self.run_kind(&run.id)) {
+        let kind = self.run_kind(&run.id);
+        if !chooses_for(&kind) {
             return Ok(None);
         }
         let (adapter, model) = run.model();
@@ -123,7 +126,9 @@ impl Kernel {
             return Ok(None);
         }
         let words = self.run_words(run).await?;
-        if words.request_by(ASKED_BY).next().is_none() {
+        let autonomous = matches!(kind, RunKind::WorkTurn | RunKind::AutonomousTask);
+        let has_words = if autonomous { words.request_by(SHOWN).next().is_some() } else { words.request_by(ASKED_BY).next().is_some() };
+        if !has_words {
             return Ok(None);
         }
         let (level, why) = match self.choose_reasoning(run, &words).await {

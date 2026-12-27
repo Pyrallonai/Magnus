@@ -40,15 +40,36 @@ function rulesHtml(v) {
     <details data-policy><summary>The policy, in Cedar</summary><div data-policy-body><p class="small muted">Loading…</p></div></details>`;
 }
 
-/** The org layer's history, and a draft to test and apply. @param {HTMLElement} box */
+/** The org layer's history, validated rollout presets, and a draft to test and apply. @param {HTMLElement} box */
 async function rulesPolicy(box) {
-  const [sets, history] = await Promise.all([Server.admin.policy(), Server.admin.policyHistory("org")]);
+  const [sets, history, tplRes] = await Promise.all([
+    Server.admin.policy(),
+    Server.admin.policyHistory("org"),
+    Server.admin.policyTemplates?.().catch(() => ({ templates: [] })) || Promise.resolve({ templates: [] }),
+  ]);
   const org = (sets.sets || []).find(s => s.id === "org") || {};
-  paint(box, `<form class="stack" data-policy-form>
+  const templates = Array.isArray(tplRes?.templates) ? tplRes.templates : [];
+  const tplBar = templates.length
+    ? `<div class="row" style="flex-wrap:wrap;margin-bottom:8px" data-policy-templates>
+        <span class="small muted">Rollout presets:</span>
+        ${templates.map(t => `<button type="button" class="small" data-policy-tpl="${esc(t.id)}" title="${esc(t.summary || "")}">${esc(t.title || t.id)}</button>`).join("")}
+      </div>`
+    : "";
+  paint(box, `${tplBar}<form class="stack" data-policy-form>
       <textarea name="cedar" rows="10" class="mono" aria-label="The organisation's policy">${esc(org.draft ?? org.live ?? "")}</textarea>
       <div class="row"><button type="button" data-policy-draft>Save draft</button><button class="primary" type="submit">Apply</button></div></form>
     <h4>History</h4><ul class="small">${(history.versions || []).slice(-10).reverse().map(h => `<li>Version ${esc(h.version)} by ${esc(h.by || "")}, ${esc(when(h.at))}</li>`).join("") || "<li class=muted>No versions yet.</li>"}</ul>`);
   const form = /** @type {HTMLFormElement} */ ($("[data-policy-form]", box));
+  const area = /** @type {?HTMLTextAreaElement} */ ($("textarea[name=\"cedar\"]", form));
+  for (const btn of (typeof box.querySelectorAll === "function" ? box.querySelectorAll("[data-policy-tpl]") : [])) {
+    /** @type {HTMLButtonElement} */ (btn).onclick = () => {
+      const tpl = templates.find(t => t.id === btn.getAttribute("data-policy-tpl"));
+      if (tpl && area) {
+        area.value = tpl.cedar || "";
+        toast(`Loaded preset: ${tpl.title}. Review and click Apply to activate.`);
+      }
+    };
+  }
   const cedar = () => String(new FormData(form).get("cedar") || "");
   $("[data-policy-draft]", box).onclick = () => Server.admin.draftPolicy("org", cedar()).then(() => toast("Draft saved."), e => e.cancelled || toast(e.body?.error || e.message));
   form.onsubmit = e => { e.preventDefault(); Server.admin.applyPolicy("org", cedar()).then(() => toast("Applied."), err => err.cancelled || toast(err.body?.error || err.message)); };
