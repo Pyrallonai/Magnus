@@ -35,7 +35,12 @@ impl crate::forget::Forget for StreakTracker {
 
 impl StreakTracker {
     /// Update streaks from one staged item resolution.
-    pub fn record_resolution(&mut self, item: &StagedItem, outcome: Resolution) {
+    /// Unattended kernel dispatches (`kernel`, `kernel:grace`) never count as
+    /// manual human approvals.
+    pub fn record_resolution(&mut self, item: &StagedItem, outcome: Resolution, by: &str) {
+        if !by.starts_with("person:") {
+            return;
+        }
         let targets = item_targets(item);
         if targets.is_empty() {
             return;

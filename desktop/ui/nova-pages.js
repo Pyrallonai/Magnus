@@ -60,7 +60,7 @@ const NovaPages = (() => {
         ? `<div class="card"><span class="small muted">Spend This Month</span><strong class="nova-metric-val">${esc(usd(spend.spent_usd))}</strong><span class="small muted">${Number.isFinite(spend.limit_usd) ? `of ${esc(usd(spend.limit_usd))} limit` : "No limit set"}</span></div>`
         : "";
       const ecrCard = telemetry && typeof telemetry.ecr_pct === "number"
-        ? `<div class="card" data-brief-ecr><span class="small muted">Autonomous Completion</span><strong class="nova-metric-val">${esc(String(Math.round(telemetry.ecr_pct)))}%</strong><span class="small muted">${esc(String(telemetry.autonomous_completed || 0))} of ${esc(String(telemetry.completed || 0))} completed hands-free</span></div>`
+        ? `<div class="card" data-brief-ecr><span class="small muted">Autonomous Completion</span><strong class="nova-metric-val">${esc(String(Math.round(telemetry.ecr_pct)))}%</strong><span class="small muted">${esc(String(telemetry.autonomous_completed_objectives || 0))} of ${esc(String(telemetry.completed_objectives || 0))} completed hands-free</span></div>`
         : "";
 
       const graceStaged = staged.filter(st => !!st.grace);
@@ -149,10 +149,11 @@ const NovaPages = (() => {
               <div class="small muted">${esc(onItLine(w))}</div>
               ${branchesHtml(w)}</div>
               <div class="row" style="flex-wrap:wrap">
+                <button type="button" class="small" data-ow-details="${esc(w.id)}">Details</button>
                 <button type="button" class="small" data-ow-op="${w.paused ? "resume" : "pause"}" data-ow-id="${esc(w.id)}" data-ow-rev="${esc(String(w.revision || 0))}">${w.paused ? "Resume" : "Pause"}</button>
                 <button type="button" class="small" data-ow-op="take_over" data-ow-id="${esc(w.id)}" data-ow-rev="${esc(String(w.revision || 0))}">Take over</button>
                 <button type="button" class="small" data-ow-op="cancel" data-ow-id="${esc(w.id)}" data-ow-rev="${esc(String(w.revision || 0))}">Cancel</button>
-              </div></div>`).join("")}</div>
+              </div><div class="small muted" data-ow-detail-pane="${esc(w.id)}" hidden></div></div>`).join("")}</div>
           </section>`
         : "";
 
@@ -262,6 +263,25 @@ const NovaPages = (() => {
             toast("Standing rule saved with 5-minute undo window.");
             await draw();
           } catch (err) { toast(err.message); gradBtn.disabled = false; }
+          return;
+        }
+        const owDetailBtn = /** @type {?HTMLButtonElement} */ (t.closest?.("[data-ow-details]"));
+        if (owDetailBtn && Server.memory?.getOpenWork) {
+          const wid = owDetailBtn.dataset.owDetails || "";
+          const pane = /** @type {?HTMLElement} */ (main.querySelector?.(`[data-ow-detail-pane="${wid}"]`) || null);
+          if (pane && !pane.hidden) {
+            pane.hidden = true;
+            return;
+          }
+          try {
+            const detail = await Server.memory.getOpenWork(wid);
+            if (pane) {
+              const evs = Array.isArray(detail.evidence_refs) ? detail.evidence_refs.length : 0;
+              const deps = Array.isArray(detail.dependent_operations) ? detail.dependent_operations.length : 0;
+              pane.textContent = `Rev ${detail.revision ?? 0} · ${evs} evidence ref${evs === 1 ? "" : "s"} · ${deps} active wait${deps === 1 ? "" : "s"}`;
+              pane.hidden = false;
+            }
+          } catch (err) { toast(err.message); }
           return;
         }
         const owOpBtn = /** @type {?HTMLButtonElement} */ (t.closest?.("[data-ow-op]"));

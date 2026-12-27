@@ -117,12 +117,22 @@ async fn grace_window_cancel_is_idempotent_and_revoked_mandate_blocks_dispatch()
     let view = s.k.read(|st| st.staged.get("st_g1").and_then(|i| grace_view(st, i))).expect("pending grace view");
     assert_eq!(view["state"], "pending_grace");
 
+    // Legacy POST /v1/staged/{id} route must conflict while grace window is active.
+    let legacy = s.k.resolve_staged_checked("st_g1", Resolution::Sent, "person:mo", None, None).await.unwrap();
+    assert!(matches!(legacy, super::routes::ResolveOutcome::Conflict(_)), "legacy staged route must reject active grace reservation");
+
     // Stale revision conflicts.
-    let stale = s.k.handle_grace_command("st_g1", "mo", GraceCommandBody { command_id: "cmd_stale".into(), expected_revision: 0, operation: GraceOp::Cancel }).await.unwrap();
+    let stale =
+        s.k.handle_grace_command("st_g1", "mo", GraceCommandBody { command_id: "cmd_stale".into(), expected_revision: 0, operation: GraceOp::Cancel, edited_input: None })
+            .await
+            .unwrap();
     assert!(matches!(stale, GraceCommandResult::Conflict(_)));
 
     // Valid cancel succeeds and replays idempotently.
-    let ok1 = s.k.handle_grace_command("st_g1", "mo", GraceCommandBody { command_id: "cmd_cancel_1".into(), expected_revision: 1, operation: GraceOp::Cancel }).await.unwrap();
+    let ok1 =
+        s.k.handle_grace_command("st_g1", "mo", GraceCommandBody { command_id: "cmd_cancel_1".into(), expected_revision: 1, operation: GraceOp::Cancel, edited_input: None })
+            .await
+            .unwrap();
     let v1 = match ok1 {
         GraceCommandResult::Ok(v) => v,
         GraceCommandResult::Conflict(v) => panic!("expected Ok, got conflict: {v}"),
@@ -130,10 +140,62 @@ async fn grace_window_cancel_is_idempotent_and_revoked_mandate_blocks_dispatch()
     assert_eq!(v1["cancelled"], true);
     assert_eq!(v1["outcome"], "discarded");
 
-    let replay = s.k.handle_grace_command("st_g1", "mo", GraceCommandBody { command_id: "cmd_cancel_1".into(), expected_revision: 1, operation: GraceOp::Cancel }).await.unwrap();
+    let replay =
+        s.k.handle_grace_command("st_g1", "mo", GraceCommandBody { command_id: "cmd_cancel_1".into(), expected_revision: 1, operation: GraceOp::Cancel, edited_input: None })
+            .await
+            .unwrap();
     assert!(matches!(replay, GraceCommandResult::Ok(v) if v == v1));
 
-    // 2. Revoking the standing mandate before dispatch_at prevents dispatch when dispatch_grace_due runs.
+    // 2. GraceOp::Edit cancels active grace reservation and creates a fresh plain restaged item.
+    let item_edit = staged_mail("st_edit", "mo", "carol@acme.example");
+    s.k.emit_all(vec![
+        ("kernel", Ev::Staged(Change::Created(Box::new(item_edit)))),
+        (
+            "kernel",
+            Ev::Staged(Change::EffectReserved {
+                id: "st_edit".into(),
+                reservation_id: "resv_edit".into(),
+                operation_id: "op_edit".into(),
+                generation: 1,
+                approval_revision: 1,
+                by: "person:mo".into(),
+                reserved_at: now,
+                unconditional: true,
+                dispatch_at: Some(now + Duration::seconds(180)),
+                mandate_rule_id: Some("rule_g1".into()),
+            }),
+        ),
+    ])
+    .await
+    .unwrap();
+    let edit_res =
+        s.k.handle_grace_command(
+            "st_edit",
+            "mo",
+            GraceCommandBody { command_id: "cmd_edit_1".into(), expected_revision: 1, operation: GraceOp::Edit, edited_input: Some(json!({ "body": "Updated during grace" })) },
+        )
+        .await
+        .unwrap();
+    let edit_v = match edit_res {
+        GraceCommandResult::Ok(v) => v,
+        GraceCommandResult::Conflict(v) => panic!("expected edit Ok, got {v}"),
+    };
+    let restaged_id = edit_v["restaged_id"].as_str().expect("restaged_id must be returned");
+    let restaged = s.k.read(|st| st.staged.get(restaged_id).cloned()).expect("restaged item exists");
+    assert_eq!(restaged.input["body"], "Updated during grace");
+    assert!(restaged.reservation.is_none(), "edited item must require fresh review without auto-dispatch");
+
+    // 3. Unattended kernel:grace auto-sends must NOT increment human approval streaks.
+    let item_auto = staged_mail("st_auto", "mo", "auto@acme.example");
+    s.k.emit_all(vec![
+        ("kernel", Ev::Staged(Change::Created(Box::new(item_auto)))),
+        ("kernel", Ev::Staged(Change::Resolved { id: "st_auto".into(), outcome: Resolution::Sent, by: "kernel:grace".into(), grant_id: Some("rule_g1".into()) })),
+    ])
+    .await
+    .unwrap();
+    assert_eq!(s.k.read(|st| st.staged.streaks.streak("mo", "gmail", "gmail__send", "auto@acme.example")), 0);
+
+    // 4. Revoking the standing mandate before dispatch_at prevents dispatch when dispatch_grace_due runs.
     let item2 = staged_mail("st_g2", "mo", "bob@acme.example");
     s.k.emit_all(vec![
         ("kernel", Ev::Staged(Change::Created(Box::new(item2)))),

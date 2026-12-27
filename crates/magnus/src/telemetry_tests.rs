@@ -101,7 +101,14 @@ fn objectives_for_person_measures_ecr_interventions_and_isolation() {
             "cmd1",
             0,
             1,
-            WorkOp::Create { goal_ref: Some("Finish report".into()), task: Some("t1".into()), thread: Some("th1".into()), label: Label::default() },
+            WorkOp::Create {
+                goal_ref: Some("Finish report".into()),
+                task: Some("t1".into()),
+                thread: Some("th1".into()),
+                label: Label::default(),
+                max_lineage_usd: None,
+                channel_origin: None,
+            },
         ),
     );
     apply(
@@ -134,7 +141,14 @@ fn objectives_for_person_measures_ecr_interventions_and_isolation() {
             "cmd3",
             0,
             1,
-            WorkOp::Create { goal_ref: Some("Send mail".into()), task: Some("t2".into()), thread: Some("th2".into()), label: Label::default() },
+            WorkOp::Create {
+                goal_ref: Some("Send mail".into()),
+                task: Some("t2".into()),
+                thread: Some("th2".into()),
+                label: Label::default(),
+                max_lineage_usd: None,
+                channel_origin: None,
+            },
         ),
     );
     apply(
@@ -160,7 +174,15 @@ fn objectives_for_person_measures_ecr_interventions_and_isolation() {
         &mut s,
         12,
         t0,
-        work_cmd("w-bob", "bob", None, "cmd-bob", 0, 1, WorkOp::Create { goal_ref: Some("Bob secret".into()), task: None, thread: None, label: Label::default() }),
+        work_cmd(
+            "w-bob",
+            "bob",
+            None,
+            "cmd-bob",
+            0,
+            1,
+            WorkOp::Create { goal_ref: Some("Bob secret".into()), task: None, thread: None, label: Label::default(), max_lineage_usd: None, channel_origin: None },
+        ),
     );
 
     let alice = objectives_for_person(&s, "alice", t2);
@@ -180,4 +202,121 @@ fn objectives_for_person_measures_ecr_interventions_and_isolation() {
     assert_eq!(win.objectives_autonomous_completed, 1);
     assert_eq!(win.cache_read_tokens, 800);
     assert_eq!(win.cache_hit_ratio_pct, 80.0);
+}
+
+#[test]
+fn unattended_grace_and_shared_thread_do_not_corrupt_ecr_or_double_count() {
+    let mut s = State::default();
+    let t0 = Utc::now() - Duration::seconds(30);
+    let t1 = Utc::now();
+
+    apply(&mut s, 1, t0, task_created("t_a", "r_a", "alice", "th_shared"));
+    apply(&mut s, 2, t0, task_created("t_b", "r_b", "alice", "th_shared"));
+    apply(&mut s, 3, t0, task_created("t_extra", "r_extra", "alice", "th_shared"));
+    for (seq, run_id) in [(4, "r_a"), (5, "r_b"), (6, "r_extra")] {
+        apply(
+            &mut s,
+            seq,
+            t0,
+            Ev::ModelReply(ModelReplyPayload {
+                run: run_id.into(),
+                step: 0,
+                blocks: vec![],
+                state: None,
+                usage: Usage { input_tokens: 100, output_tokens: 50, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.01 },
+                served_model: "a/m".into(),
+                stop: "end_turn".into(),
+            }),
+        );
+    }
+    apply(
+        &mut s,
+        7,
+        t0,
+        work_cmd(
+            "w_a",
+            "alice",
+            Some("r_a"),
+            "cmd_a",
+            0,
+            1,
+            WorkOp::Create {
+                goal_ref: Some("A".into()),
+                task: Some("t_a".into()),
+                thread: Some("th_shared".into()),
+                label: Label::default(),
+                max_lineage_usd: None,
+                channel_origin: None,
+            },
+        ),
+    );
+    apply(
+        &mut s,
+        8,
+        t0,
+        work_cmd(
+            "w_b",
+            "alice",
+            Some("r_b"),
+            "cmd_b",
+            0,
+            1,
+            WorkOp::Create {
+                goal_ref: Some("B".into()),
+                task: Some("t_b".into()),
+                thread: Some("th_shared".into()),
+                label: Label::default(),
+                max_lineage_usd: None,
+                channel_origin: None,
+            },
+        ),
+    );
+    apply(
+        &mut s,
+        9,
+        t0,
+        Ev::Staged(crate::staging::Change::Created(Box::new(crate::staging::StagedItem {
+            id: "st_grace_1".into(),
+            run: "r_a".into(),
+            task: "t_a".into(),
+            person: "alice".into(),
+            tool: "gmail__send".into(),
+            app: "gmail".into(),
+            app_title: None,
+            account: None,
+            kind: crate::staging::StageKind::NativeDraft { draft_id: None },
+            sentence: "Send email".into(),
+            input: json!({}),
+            shown: None,
+            provenance: vec![],
+            created_at: t0,
+            resolution: None,
+            grant_id: None,
+            hash: None,
+            plan: None,
+            revision: 0,
+            condition: None,
+            condition_deadline: None,
+            reservation: None,
+            dispatch_attempt: None,
+            commands: Default::default(),
+        }))),
+    );
+    apply(
+        &mut s,
+        10,
+        t1,
+        Ev::Staged(crate::staging::Change::Resolved { id: "st_grace_1".into(), outcome: crate::staging::Resolution::Sent, by: "kernel:grace".into(), grant_id: None }),
+    );
+    apply(&mut s, 11, t1, work_cmd("w_a", "alice", Some("r_a"), "cmd_a2", 1, 2, WorkOp::Resolve { evidence_refs: vec!["msg_1".into()] }));
+    apply(&mut s, 12, t1, work_cmd("w_b", "alice", Some("r_b"), "cmd_b2", 1, 2, WorkOp::Resolve { evidence_refs: vec!["doc_1".into()] }));
+    apply(&mut s, 13, t1, Ev::Completed { run: "r_a".into(), summary: "Done A".into(), view: None, spoken: None });
+    apply(&mut s, 14, t1, Ev::Completed { run: "r_b".into(), summary: "Done B".into(), view: None, spoken: None });
+
+    let summary = objectives_for_person(&s, "alice", t1);
+    assert_eq!(summary.total_interventions, 0, "unattended kernel:grace auto-send must not count as human intervention");
+    assert_eq!(summary.autonomous_completed_objectives, 2);
+    assert_eq!(summary.ecr_pct, 100.0);
+    assert_eq!(summary.input_tokens, 300, "shared thread runs must never be double-counted across objectives");
+    assert_eq!(summary.total_spend_usd, 0.03);
 }

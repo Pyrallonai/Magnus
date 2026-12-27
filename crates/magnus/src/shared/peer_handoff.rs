@@ -101,7 +101,8 @@ impl Kernel {
 
         if standing {
             let objective = peer_objective(&requester.name, &scoped_request);
-            let (task, peer_run) = match self.reply_in_room_peer(ws, &channel, to_person, &objective, None).await {
+            let meta = super::PeerHandoffMeta { requester: requester.id.clone(), work_id: work_id.clone(), disclosure_scope: disclosure_scope.to_string() };
+            let (task, peer_run) = match self.reply_in_room_peer(ws, &channel, to_person, &objective, None, Some(meta)).await {
                 Ok(started) => started,
                 Err(e) => return no(format!("could not start peer run: {e:#}")),
             };

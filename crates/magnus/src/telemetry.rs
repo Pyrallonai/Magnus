@@ -99,7 +99,7 @@ pub fn cache_hit_ratio_pct(input_tokens: u64, cache_read_tokens: u64) -> f64 {
     }
 }
 
-fn collect_lineage_runs(s: &State, item: &WorkItem) -> BTreeSet<String> {
+fn collect_direct_runs(s: &State, item: &WorkItem) -> BTreeSet<String> {
     let mut ids = BTreeSet::new();
     if !item.run.is_empty() && s.runs.contains_key(&item.run) {
         ids.insert(item.run.clone());
@@ -109,6 +109,20 @@ fn collect_lineage_runs(s: &State, item: &WorkItem) -> BTreeSet<String> {
             ids.insert(r.clone());
         }
     }
+    for b in &item.branches {
+        if let Some(br) = b.run_id.as_deref() {
+            if s.runs.contains_key(br) {
+                ids.insert(br.to_string());
+            }
+        }
+        if let Some(bt) = b.task_id.as_deref() {
+            for r in s.runs.values() {
+                if r.person == item.person && r.task == bt {
+                    ids.insert(r.id.clone());
+                }
+            }
+        }
+    }
     if let Some(task_id) = item.task.as_deref() {
         for r in s.runs.values() {
             if r.person == item.person && r.task == task_id {
@@ -116,15 +130,11 @@ fn collect_lineage_runs(s: &State, item: &WorkItem) -> BTreeSet<String> {
             }
         }
     }
-    if let Some(thread_id) = item.thread.as_deref() {
-        for t in s.tasks.values() {
-            if t.person == item.person && t.chat.as_ref().map(|c| c.thread.as_str()) == Some(thread_id) && s.runs.contains_key(&t.run_id) {
-                ids.insert(t.run_id.clone());
-            }
-        }
-    }
-    // Include descendant sub-agent runs so objective cost and interventions
-    // account for the full execution tree.
+    expand_sub_agent_descendants(s, &mut ids);
+    ids
+}
+
+fn expand_sub_agent_descendants(s: &State, ids: &mut BTreeSet<String>) {
     let mut frontier: Vec<String> = ids.iter().cloned().collect();
     while let Some(parent) = frontier.pop() {
         for (_, child) in s.sub_agents.below(&parent) {
@@ -133,11 +143,32 @@ fn collect_lineage_runs(s: &State, item: &WorkItem) -> BTreeSet<String> {
             }
         }
     }
+}
+
+fn collect_lineage_runs(s: &State, item: &WorkItem, excluded_thread_runs: &mut BTreeSet<String>) -> BTreeSet<String> {
+    let mut ids = collect_direct_runs(s, item);
+    if let Some(thread_id) = item.thread.as_deref() {
+        let mut added = Vec::new();
+        for t in s.tasks.values() {
+            if t.person == item.person
+                && t.chat.as_ref().map(|c| c.thread.as_str()) == Some(thread_id)
+                && s.runs.contains_key(&t.run_id)
+                && !excluded_thread_runs.contains(&t.run_id)
+                && ids.insert(t.run_id.clone())
+            {
+                added.push(t.run_id.clone());
+            }
+        }
+        for r in added {
+            excluded_thread_runs.insert(r);
+        }
+        expand_sub_agent_descendants(s, &mut ids);
+    }
     ids
 }
 
-fn objective_metrics(s: &State, item: &WorkItem, now: DateTime<Utc>) -> ObjectiveTelemetry {
-    let run_ids = collect_lineage_runs(s, item);
+fn objective_metrics(s: &State, item: &WorkItem, now: DateTime<Utc>, excluded_thread_runs: &mut BTreeSet<String>) -> ObjectiveTelemetry {
+    let run_ids = collect_lineage_runs(s, item, excluded_thread_runs);
     let mut input_tokens = 0u64;
     let mut output_tokens = 0u64;
     let mut cache_read_tokens = 0u64;
@@ -151,6 +182,11 @@ fn objective_metrics(s: &State, item: &WorkItem, now: DateTime<Utc>) -> Objectiv
 
     for e in &item.evidence_refs {
         verified_outputs.insert(format!("ev:{e}"));
+    }
+    for b in &item.branches {
+        for e in &b.evidence_refs {
+            verified_outputs.insert(format!("ev:{e}"));
+        }
     }
 
     for run_id in &run_ids {
@@ -208,6 +244,11 @@ fn objective_metrics(s: &State, item: &WorkItem, now: DateTime<Utc>) -> Objectiv
         if !matches {
             continue;
         }
+        // Unattended grace-window auto-sends resolved by `kernel:grace` require
+        // zero human intervention; explicit Cancel/Edit/SendNow by `person:*` still counts.
+        if s.staged.resolved_by(&staged.id) == Some("kernel:grace") {
+            continue;
+        }
         if matches!(staged.resolution, Some(Resolution::Sent | Resolution::Edited | Resolution::Discarded)) {
             intervention_count += 1;
         }
@@ -251,7 +292,11 @@ fn objective_metrics(s: &State, item: &WorkItem, now: DateTime<Utc>) -> Objectiv
 pub fn objectives_for_person(s: &State, person: &str, now: DateTime<Utc>) -> EcrSummary {
     let mut items: Vec<&WorkItem> = s.open_work.of(person).collect();
     items.sort_by_key(|i| (i.at, i.id.clone()));
-    let objectives: Vec<ObjectiveTelemetry> = items.into_iter().map(|i| objective_metrics(s, i, now)).collect();
+    let mut excluded_thread_runs = BTreeSet::new();
+    for item in &items {
+        excluded_thread_runs.extend(collect_direct_runs(s, item));
+    }
+    let objectives: Vec<ObjectiveTelemetry> = items.into_iter().map(|i| objective_metrics(s, i, now, &mut excluded_thread_runs)).collect();
 
     let total_objectives = objectives.len();
     let completed_objectives = objectives.iter().filter(|o| o.status == "done").count();
@@ -307,12 +352,15 @@ pub fn aggregate_for_window(s: &State, start: DateTime<Utc>, end: DateTime<Utc>,
     let mut objectives_completed = 0usize;
     let mut objectives_autonomous_completed = 0usize;
     let mut false_stops = 0usize;
-    for item in s.open_work.all() {
-        if item.at < start || item.at >= end {
-            continue;
-        }
+    let mut items: Vec<&WorkItem> = s.open_work.all().filter(|item| item.at >= start && item.at < end).collect();
+    items.sort_by_key(|i| (i.at, i.id.clone()));
+    let mut excluded_thread_runs = BTreeSet::new();
+    for item in &items {
+        excluded_thread_runs.extend(collect_direct_runs(s, item));
+    }
+    for item in items {
         objectives_total += 1;
-        let m = objective_metrics(s, item, now);
+        let m = objective_metrics(s, item, now, &mut excluded_thread_runs);
         if m.status == "done" {
             objectives_completed += 1;
         }

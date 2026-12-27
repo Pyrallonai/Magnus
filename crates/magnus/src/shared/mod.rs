@@ -146,6 +146,15 @@ pub struct Channel {
     pub project: Option<String>,
 }
 
+/// Durable metadata linking a collaborator's Magnus task back to the requesting
+/// person's objective and approved `disclosure_scope`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerHandoffMeta {
+    pub requester: String,
+    pub work_id: Option<String>,
+    pub disclosure_scope: String,
+}
+
 #[derive(Default, Clone, Debug)]
 pub struct Ledger {
     workspaces: BTreeMap<String, Workspace>,
@@ -153,6 +162,8 @@ pub struct Ledger {
     /// A task, then its working notes.
     notes: BTreeMap<String, Vec<Note>>,
     whispers: BTreeMap<String, Whisper>,
+    /// Peer-handoff bindings keyed by the collaborator's task ID.
+    peer_handoffs: BTreeMap<String, PeerHandoffMeta>,
     /// A message, then the events that hold its text: its own and its edits.
     seqs: BTreeMap<String, Vec<i64>>,
     /// Where messages are read again, or were copied (`copies`).
@@ -231,6 +242,10 @@ impl Ledger {
             if let Some(w) = self.whispers.get_mut(task) {
                 w.held = Some(why.clone());
             }
+            return;
+        }
+        if let Change::PeerHandoffBound { task, requester, work_id, disclosure_scope, .. } = c {
+            self.peer_handoffs.insert(task.clone(), PeerHandoffMeta { requester: requester.clone(), work_id: work_id.clone(), disclosure_scope: disclosure_scope.clone() });
             return;
         }
         if let Change::Deleted { workspace } = c {
@@ -390,6 +405,7 @@ impl Ledger {
             | Change::WhisperShared { .. }
             | Change::AnswerAwaited { .. }
             | Change::AnswerHeld { .. }
+            | Change::PeerHandoffBound { .. }
             | Change::TeamAdmin { .. }
             | Change::TeamAdminsSeeded { .. }
             | Change::Coedit { .. } => {}
@@ -468,6 +484,10 @@ impl Ledger {
 
     pub fn whisper_of(&self, task: &str) -> Option<&Whisper> {
         self.whispers.get(task)
+    }
+
+    pub fn peer_handoff_of(&self, task: &str) -> Option<&PeerHandoffMeta> {
+        self.peer_handoffs.get(task)
     }
 
     pub fn whispers_by(&self, workspace: &str, channel: &str, person: &str) -> Vec<&Whisper> {

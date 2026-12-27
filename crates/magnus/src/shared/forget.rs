@@ -48,6 +48,7 @@ impl Forget for Ledger {
             super::coedit::forget(w, who);
         }
         self.whispers.retain(|task, w| !who.is(&w.owner) && !who.tasks.contains(task));
+        self.peer_handoffs.retain(|task, m| !who.is(&m.requester) && !who.tasks.contains(task));
         self.runs.retain(|task, r| !who.is(&r.requester) && !who.tasks.contains(task));
         let (whispers, runs) = (&self.whispers, &self.runs);
         self.copies.keep(|t| whispers.contains_key(t) || runs.contains_key(t));

@@ -274,6 +274,8 @@ pub struct Ledger {
     /// Historical unresolved `Change::Unplanned` fallbacks replayed from old logs,
     /// quarantined until explicitly discarded or reconciled (Revision 2 §1.3).
     legacy_unplanned: std::collections::BTreeSet<String>,
+    /// Actor that resolved each staged item (`person:...` vs `kernel:grace` / `kernel`).
+    resolved_by: BTreeMap<String, String>,
     /// Consecutive unedited `Resolution::Sent` approval streaks per `(person, app, tool, target)`.
     pub(super) streaks: streaks::StreakTracker,
 }
@@ -282,6 +284,7 @@ impl crate::forget::Forget for Ledger {
     fn forget(&mut self, who: &crate::forget::Erased) {
         self.items.retain(|_, item| item.person != who.person && !who.runs.contains(&item.run));
         self.legacy_unplanned.retain(|id| self.items.contains_key(id));
+        self.resolved_by.retain(|id, _| self.items.contains_key(id));
         self.streaks.forget(who);
     }
 }
@@ -291,13 +294,25 @@ impl Ledger {
         self.legacy_unplanned.contains(id)
     }
 
+    pub(crate) fn resolved_by(&self, id: &str) -> Option<&str> {
+        self.resolved_by.get(id).map(String::as_str)
+    }
+
+    pub(crate) fn has_active_grace_for_rule(&self, rule_id: &str) -> bool {
+        self.items.values().any(|i| {
+            i.resolution.is_none()
+                && i.reservation.as_ref().is_some_and(|r| !r.cancelled && !r.consumed && r.dispatch_at.is_some() && r.mandate_rule_id.as_deref() == Some(rule_id))
+        })
+    }
+
     pub fn apply(&mut self, c: &Change) {
         match c {
             Change::Created(item) => {
                 self.items.insert(item.id.clone(), (**item).clone());
             }
-            Change::Resolved { id, outcome, grant_id, .. } => {
+            Change::Resolved { id, outcome, by, grant_id } => {
                 self.legacy_unplanned.remove(id);
+                self.resolved_by.insert(id.clone(), by.clone());
                 if let Some(item) = self.items.get_mut(id) {
                     item.resolution = Some(*outcome);
                     if grant_id.is_some() {
@@ -310,7 +325,7 @@ impl Ledger {
                         }
                     }
                     let snapshot = item.clone();
-                    self.streaks.record_resolution(&snapshot, *outcome);
+                    self.streaks.record_resolution(&snapshot, *outcome, by);
                 }
             }
             Change::Approved { id, by, input, hash } => {

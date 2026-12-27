@@ -282,3 +282,51 @@ async fn r13_short_messages_are_not_short_circuited_by_coded_phrase_lists_and_cu
     }
     s.done().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn work_turn_triggers_auto_reasoning_with_server_wake_context() {
+    let (s, f) = boot(Choice::Calls(json!({ "level": "high" }))).await;
+    let config = json!({ "adapter": "fake", "model": "m", "max_retries": 0, "max_tokens": 100, "budget": { "max_model_calls": 3, "max_actions": 9, "max_usd": 50.0 }, "verifier": false, "instructions": "", "harness": "" });
+    s.k.emit(
+        "kernel",
+        Ev::OpenWork(crate::open_work::Change::CommandApplied(Box::new(crate::open_work::CommandApplied {
+            v: 1,
+            id: "ow_wt".into(),
+            person: "mo".into(),
+            run: None,
+            command_id: "cmd_wt".into(),
+            command_digest: "d_wt".into(),
+            expected_revision: 0,
+            resulting_revision: 1,
+            operation: crate::open_work::WorkOp::Create {
+                goal_ref: None,
+                task: None,
+                thread: None,
+                label: crate::tools::Label::default(),
+                max_lineage_usd: None,
+                channel_origin: None,
+            },
+            what: "Track vendor quote".into(),
+            waiting_from: String::new(),
+            note: String::new(),
+            reason: String::new(),
+            blocker_summary: String::new(),
+        }))),
+    )
+    .await
+    .unwrap();
+    emit(
+        &s,
+        "kernel",
+        json!({ "kind": "task_created", "task": "t_wt", "run": "r_wt", "person": "mo", "text": "Work item wake: vendor replied with revised quote.", "chat": { "thread": "th_wt", "turn": true }, "config": config }),
+    )
+    .await;
+    s.k.emit("kernel", Ev::OpenWork(crate::open_work::Change::TurnStarted { id: "ow_wt".into(), person: "mo".into(), run: "r_wt".into(), why: crate::open_work::Why::Replied }))
+        .await
+        .unwrap();
+    let r = current(&s, "r_wt");
+    assert_eq!(s.k.run_kind(&r.id), crate::run::kind::RunKind::WorkTurn);
+    assert_eq!(s.k.reasoning_for(&r).await.unwrap().as_deref(), Some("high"), "WorkTurn must choose reasoning via model");
+    assert_eq!(f.asked(Asked::Choice).len(), 1);
+    s.done().await;
+}

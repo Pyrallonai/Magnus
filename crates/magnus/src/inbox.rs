@@ -333,6 +333,11 @@ impl Kernel {
                 evs.push((&actor, resolve(None)));
                 evs.push(("kernel", Ev::Notice { run: run.clone(), step: steps, text: said.to_string() }));
                 evs.extend(self.resume_on(&run, &item));
+                let clear_evs: Vec<Ev> =
+                    self.read(|s| s.open_work.open_of(&item.person).filter_map(|w| Kernel::clear_work_blocker_event(s, &item.person, &w.id, &item.id).map(|(_, ev)| ev)).collect());
+                for clear_ev in clear_evs {
+                    evs.push(("kernel", clear_ev));
+                }
             }
             // Don't allow: that action stops, and the agent carries on with
             // what does not depend on it.

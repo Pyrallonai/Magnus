@@ -57,6 +57,9 @@ const ASKED_BY: &[Source] = &[Source::Person, Source::Other, Source::Schedule];
 /// Whose words the choice call is shown: the request's, and Magnus's lines
 /// around it (a chat task's goal, its replies in the conversation).
 const SHOWN: &[Source] = &[Source::Person, Source::Other, Source::Schedule, Source::Model];
+/// For autonomous `WorkTurn` and `AutonomousTask` runs, server-authored wake
+/// context (`Source::Server`) carries the work item and delivered events.
+const AUTONOMOUS_SHOWN: &[Source] = &[Source::Person, Source::Other, Source::Schedule, Source::Model, Source::Server];
 
 /// Whether a run of this kind participates in adaptive reasoning selection:
 /// user requests, scheduled work, and continuing autonomous work turns/tasks
@@ -97,8 +100,14 @@ fn part(w: &Said) -> Value {
 
 /// What the choice call is shown: the request's latest parts, and the
 /// lines of a chat turn's thread just before it, each cut short.
+#[cfg(test)]
 pub(crate) fn request_doc(words: &RunWords) -> String {
-    let request: Vec<&Said> = words.request_by(SHOWN).collect();
+    request_doc_for(words, false)
+}
+
+pub(crate) fn request_doc_for(words: &RunWords, autonomous: bool) -> String {
+    let sources = if autonomous { AUTONOMOUS_SHOWN } else { SHOWN };
+    let request: Vec<&Said> = words.request_by(sources).collect();
     let request: Vec<Value> = request[request.len().saturating_sub(REQUEST_MAX_PARTS)..].iter().copied().map(part).collect();
     let earlier: Vec<Value> = words.earlier_by(SHOWN, EARLIER_MAX_PARTS).into_iter().map(part).collect();
     json!({ "earlier": earlier, "request": request }).to_string()
@@ -127,11 +136,11 @@ impl Kernel {
         }
         let words = self.run_words(run).await?;
         let autonomous = matches!(kind, RunKind::WorkTurn | RunKind::AutonomousTask);
-        let has_words = if autonomous { words.request_by(SHOWN).next().is_some() } else { words.request_by(ASKED_BY).next().is_some() };
+        let has_words = if autonomous { words.request_by(AUTONOMOUS_SHOWN).next().is_some() } else { words.request_by(ASKED_BY).next().is_some() };
         if !has_words {
             return Ok(None);
         }
-        let (level, why) = match self.choose_reasoning(run, &words).await {
+        let (level, why) = match self.choose_reasoning(run, &words, autonomous).await {
             Ok(level) => (Some(level), None),
             Err(why) => {
                 tracing::warn!("auto reasoning for {}: {why}; the provider's default stands", run.id);
@@ -145,10 +154,10 @@ impl Kernel {
     /// One choice call on the routed nano/fast tier when configured (otherwise the
     /// run's own model), charged to the run: the level it names, or why there
     /// is none.
-    async fn choose_reasoning(&self, run: &Run, words: &RunWords) -> std::result::Result<String, String> {
+    async fn choose_reasoning(&self, run: &Run, words: &RunWords, autonomous: bool) -> std::result::Result<String, String> {
         let target = self.route_for(crate::run::router::TaskClass::AutoReasoning, run.model());
         let model_tag = format!("{}/{}", target.adapter, target.model);
-        let messages = vec![Message { role: Role::User, content: vec![Block::Text { text: request_doc(words) }], state: None }];
+        let messages = vec![Message { role: Role::User, content: vec![Block::Text { text: request_doc_for(words, autonomous) }], state: None }];
         let call = Call {
             payer: Payer::Run(run, Spender::Extra),
             purpose: CHOICE_PURPOSE,

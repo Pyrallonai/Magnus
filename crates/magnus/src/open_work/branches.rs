@@ -102,11 +102,12 @@ pub(super) fn recompute_status_with_branches(item: &mut Item) {
 }
 
 /// Apply a branch or channel-binding `WorkOp` to `item`. Returns `true` if handled.
-pub(super) fn apply_branch_op(item: &mut Item, op: &WorkOp) -> bool {
+pub(super) fn apply_branch_op(item: &mut Item, op: &WorkOp, what: &str, reason: &str) -> bool {
     match op {
-        WorkOp::SpawnBranch { branch_id, label, task_id, run_id, budget_usd } => {
+        WorkOp::SpawnBranch { branch_id, task_id, run_id, budget_usd } => {
+            let label = if what.trim().is_empty() { branch_id.clone() } else { what.trim().to_string() };
             if let Some(existing) = item.branches.iter_mut().find(|b| b.branch_id == *branch_id) {
-                existing.label = label.clone();
+                existing.label = label;
                 existing.task_id = task_id.clone().or_else(|| existing.task_id.clone());
                 existing.run_id = run_id.clone().or_else(|| existing.run_id.clone());
                 existing.budget_usd = budget_usd.or(existing.budget_usd);
@@ -115,7 +116,7 @@ pub(super) fn apply_branch_op(item: &mut Item, op: &WorkOp) -> bool {
             } else if item.branches.len() < MAX_BRANCHES_PER_WORK {
                 item.branches.push(BranchRecord {
                     branch_id: branch_id.clone(),
-                    label: label.clone(),
+                    label,
                     task_id: task_id.clone(),
                     run_id: run_id.clone(),
                     status: BranchStatus::Active,
@@ -149,11 +150,11 @@ pub(super) fn apply_branch_op(item: &mut Item, op: &WorkOp) -> bool {
             recompute_status_with_branches(item);
             true
         }
-        WorkOp::FailBranch { branch_id, reason } => {
+        WorkOp::FailBranch { branch_id } => {
             if let Some(b) = item.branches.iter_mut().find(|b| b.branch_id == *branch_id) {
                 b.status = BranchStatus::Failed;
                 b.blocker_request_id = None;
-                b.failure_reason = Some(reason.clone());
+                b.failure_reason = (!reason.trim().is_empty()).then(|| reason.trim().to_string());
             }
             recompute_status_with_branches(item);
             true
@@ -193,10 +194,10 @@ pub(crate) fn branch_completion_events(s: &State, run_id: &str, completed: bool,
             let op_name = if completed { "complete_branch" } else { "fail_branch" };
             let cmd_id = format!("branch_done:{}:{}:{run_id}", item.id, b.branch_id);
             let digest = super::command::digest_command(op_name, &json!({ "branch_id": b.branch_id, "run_id": run_id, "completed": completed }));
-            let operation = if completed {
-                WorkOp::CompleteBranch { branch_id: b.branch_id.clone(), evidence_refs: evidence_refs.to_vec() }
+            let (operation, fail_reason) = if completed {
+                (WorkOp::CompleteBranch { branch_id: b.branch_id.clone(), evidence_refs: evidence_refs.to_vec() }, String::new())
             } else {
-                WorkOp::FailBranch { branch_id: b.branch_id.clone(), reason: run.reason.clone().unwrap_or_else(|| "branch run failed".into()) }
+                (WorkOp::FailBranch { branch_id: b.branch_id.clone() }, run.reason.clone().unwrap_or_else(|| "branch run failed".into()))
             };
             evs.push((
                 "kernel".into(),
@@ -213,7 +214,7 @@ pub(crate) fn branch_completion_events(s: &State, run_id: &str, completed: bool,
                     what: String::new(),
                     waiting_from: String::new(),
                     note: String::new(),
-                    reason: String::new(),
+                    reason: fail_reason,
                     blocker_summary: String::new(),
                 }))),
             ));

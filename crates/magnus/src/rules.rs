@@ -346,6 +346,9 @@ impl Kernel {
         let rules = self.rules_for(&run.person);
         rules.into_iter().filter(|r| r.live() && r.effect() == Effect::Allow).find_map(|r| {
             let c = r.compiled.as_ref()?;
+            if c.once && self.read(|s| s.staged.has_active_grace_for_rule(&r.id)) {
+                return None;
+            }
             if financial {
                 let cap = c.max_financial_usd?;
                 if charge_usd.is_none_or(|amt| amt > cap) {

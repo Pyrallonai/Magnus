@@ -163,4 +163,56 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": 
   assert.deepEqual(JSON.parse(JSON.stringify(savedPref)), { morning_brief_channel: "slack" });
 }
 
+// 4. Outcome Cockpit renders ECR wire keys (`autonomous_completed_objectives` / `completed_objectives`), In flight branches + Details, and grace-window cards.
+{
+  let html = "";
+  let fetchedDetail = null;
+  const main = { querySelector: () => ({ hidden: true, textContent: "" }) };
+  const ctx = vm.createContext({
+    esc,
+    enc: encodeURIComponent,
+    when: () => "1h ago",
+    until: () => "in 2h",
+    rule: () => "Every day",
+    needsMe: () => [],
+    stagedDraftCard: st => `<div data-staged="${esc(st.id)}" data-has-grace="${st.grace ? "1" : "0"}">Draft ${esc(st.id)}</div>`,
+    paint: (_el, h) => { html = h; },
+    toast: () => {},
+    Notices: { isDnd: () => false, snooze: () => {} },
+    App: {
+      prefs: {},
+      staged: [{ id: "st_grace_1", grace: { state: "pending_grace", revision: 1, dispatch_at: "2026-12-27T20:00:00Z" } }],
+      schedules: [],
+      tasks: [],
+    },
+    Server: {
+      call: async () => ({ stats: { needs_count: 0, staged_count: 1, active_count: 1, completed_24h: 2, overdue_count: 0 }, upcoming_schedules: [] }),
+      telemetry: {
+        objectives: async () => ({ ecr_pct: 80, autonomous_completed_objectives: 4, completed_objectives: 5 }),
+      },
+      memory: {
+        openWork: async () => ({
+          open_work: [{ id: "ow_1", what: "Q4 vendor close", status: "active", revision: 2, branches: [{ branch_id: "b1", label: "Draft deck", status: "active" }] }],
+        }),
+        getOpenWork: async id => {
+          fetchedDetail = id;
+          return { id, revision: 2, evidence_refs: ["art_1"], dependent_operations: [] };
+        },
+        commitments: async () => ({ commitments: [] }),
+      },
+      rules: { suggestions: async () => ({ suggestions: [] }) },
+    },
+  });
+  vm.runInContext(`${read("briefing-card.js")}\n${read("nova-pages.js")}\nthis.NovaPages = NovaPages;`, ctx);
+  await ctx.NovaPages.showBriefing(main);
+  assert.match(html, /4 of 5 completed hands-free/, "ECR card must read autonomous_completed_objectives and completed_objectives");
+  assert.match(html, /data-brief-grace/, "grace-window staged items render in dedicated section");
+  assert.match(html, /Draft deck/, "open-work branches render as chips");
+  assert.match(html, /data-ow-details="ow_1"/, "open-work card exposes Details trigger");
+
+  const detBtn = { dataset: { owDetails: "ow_1" }, closest: q => (q === "[data-ow-details]" ? detBtn : null) };
+  await main.onclick({ target: detBtn });
+  assert.equal(fetchedDetail, "ow_1", "Details click invokes Server.memory.getOpenWork");
+}
+
 console.log("briefing-and-staged-edit-check: ok");

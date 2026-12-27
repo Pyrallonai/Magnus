@@ -52,10 +52,51 @@ pub async fn sweep(k: &Arc<Kernel>, out: &dyn Outbound, seen: &mut Seen, now: Da
         if let Err(e) = settle(k, out, &b, now).await {
             tracing::warn!("{}: a decided ask for {} was not shown: {e:#}", out.id(), b.person);
         }
+        if let Err(e) = work_outcomes(k, out, &b, now).await {
+            tracing::warn!("{}: a completed objective for {} was not sent: {e:#}", out.id(), b.person);
+        }
         if let Err(e) = crate::morning_brief::maybe_deliver(k, out, &b, now).await {
             tracing::warn!("{}: morning brief for {} was not sent: {e:#}", out.id(), b.person);
         }
     }
+}
+
+/// Deliver terminal outcomes of `open_work` items explicitly bound to this
+/// channel (`channel_origin.channel == out.id() && !quiet`), skipping items
+/// already delivered via their bound channel thread or prior outbox receipt.
+async fn work_outcomes(k: &Arc<Kernel>, out: &dyn Outbound, b: &Binding, now: DateTime<Utc>) -> Result<()> {
+    let channel = out.id();
+    let pending: Vec<(String, usize)> = k.read(|s| {
+        s.open_work
+            .of(&b.person)
+            .filter(|w| {
+                w.status == crate::open_work::Status::Done
+                    && w.changed >= b.at
+                    && w.channel_origin.as_ref().is_some_and(|o| o.channel == channel && !o.quiet)
+                    && !s.channels.was_delivered(&b.person, channel, &format!("work_done:{}", w.id))
+                    && !s.channels.outbox.gave_up(&b.person, channel, &outbox::entry_key(&format!("work_done:{}", w.id)))
+            })
+            .map(|w| (w.id.clone(), w.evidence_refs.len()))
+            .collect()
+    });
+    for (work_id, evidence_count) in pending {
+        let entry_id = format!("work_done:{work_id}");
+        let key = outbox::entry_key(&entry_id);
+        let what = k.open_work_one_json(&b.person, &work_id).await.ok().flatten().and_then(|v| v["what"].as_str().map(String::from)).unwrap_or_else(|| work_id.clone());
+        let text = if evidence_count > 0 {
+            format!("Completed objective: {what} ({evidence_count} verified output{}).", if evidence_count == 1 { "" } else { "s" })
+        } else {
+            format!("Completed objective: {what}.")
+        };
+        match outbox::send(k, out, b, None, &key, &text, now, None).await? {
+            Sent::Done => {
+                let c = Change::Delivered { person: b.person.clone(), channel: channel.into(), entry: entry_id };
+                k.emit(&format!("channel:{channel}"), Ev::Channel(c)).await?;
+            }
+            Sent::Waiting | Sent::GaveUp(_) => {}
+        }
+    }
+    Ok(())
 }
 
 /// Magnus's messages in the person's channel conversation since they
@@ -85,9 +126,12 @@ async fn replies(k: &Arc<Kernel>, out: &dyn Outbound, b: &Binding, now: DateTime
 }
 
 /// Whether an item is an ask a channel carries: an approval, an
-/// interruption, a 1-tap peer_ask, a browser takeover_request, or anything a run is stopped waiting on.
+/// interruption, a 1-tap peer_ask, a browser takeover_request, an active
+/// undo grace-window notice, or anything a run is stopped waiting on.
 fn carried(s: &State, i: &Item) -> bool {
-    i.kind == "approval" || i.kind == "interrupt" || i.kind == "peer_ask" || i.kind == "takeover_request" || crate::inbox::blocking(s, i)
+    let active_grace =
+        i.details["reason"].as_str() == Some("grace_window") && i.details["staged_id"].as_str().is_some_and(|sid| s.staged.get(sid).is_some_and(|st| st.resolution.is_none()));
+    i.kind == "approval" || i.kind == "interrupt" || i.kind == "peer_ask" || i.kind == "takeover_request" || active_grace || crate::inbox::blocking(s, i)
 }
 
 /// The asks to send the account now: open, theirs, made since they linked,
@@ -116,7 +160,11 @@ pub fn due(s: &State, proactive: &crate::config::Proactive, channel: &str, b: &B
 pub fn ask_of(k: &Kernel, i: &Item) -> Ask {
     let summary: String = i.summary.chars().take(ASK_SUMMARY_MAX_CHARS).collect();
     let decide = i.kind == "approval" || i.kind == "workflow_gate" || i.kind == "peer_ask";
-    let text = if i.kind == "peer_ask" {
+    let is_grace = i.details["reason"].as_str() == Some("grace_window");
+    let text = if is_grace {
+        let secs = i.details["grace_window_secs"].as_u64().unwrap_or(0);
+        format!("Scheduled auto-send ({secs}s undo window): {summary}\n\nOpen Magnus Inbox to cancel, edit, or send now.")
+    } else if i.kind == "peer_ask" {
         let excerpt: String = i.details["text"].as_str().unwrap_or_default().chars().take(400).collect();
         if excerpt.is_empty() {
             format!("Peer request: {summary}")

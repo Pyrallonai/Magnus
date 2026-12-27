@@ -34,6 +34,7 @@ use std::sync::Arc;
 pub enum GraceOp {
     Cancel,
     SendNow,
+    Edit,
 }
 
 /// Request body for `POST /v1/staged/{id}/grace`.
@@ -42,14 +43,18 @@ pub struct GraceCommandBody {
     pub command_id: String,
     pub expected_revision: u64,
     pub operation: GraceOp,
+    #[serde(default)]
+    pub edited_input: Option<Value>,
 }
 
-fn grace_command_digest(staged_id: &str, expected_revision: u64, op: GraceOp) -> String {
+fn grace_command_digest(staged_id: &str, expected_revision: u64, op: GraceOp, edited_input: Option<&Value>) -> String {
     let op_str = match op {
         GraceOp::Cancel => "cancel",
         GraceOp::SendNow => "send_now",
+        GraceOp::Edit => "edit",
     };
-    let raw = format!("grace_v1|{staged_id}|{expected_revision}|{op_str}");
+    let edit_str = edited_input.map(|v| v.to_string()).unwrap_or_default();
+    let raw = format!("grace_v1|{staged_id}|{expected_revision}|{op_str}|{edit_str}");
     format!("gcmd_{}", &hex::encode(Sha256::digest(raw.as_bytes()))[..24])
 }
 
@@ -69,7 +74,7 @@ pub(crate) fn grace_view(s: &State, item: &StagedItem) -> Option<Value> {
     } else {
         "pending_grace"
     };
-    let allowed: Vec<&'static str> = if unresolved { vec!["cancel"] } else { vec!["cancel", "send_now"] };
+    let allowed: Vec<&'static str> = if unresolved { vec!["cancel"] } else { vec!["cancel", "send_now", "edit"] };
     Some(json!({
         "revision": item.revision,
         "state": state_str,
@@ -100,7 +105,9 @@ pub(crate) enum GraceCommandResult {
 
 impl Kernel {
     /// Atomically stage a mandate-covered stageable action with an undo grace window,
-    /// emit its bounded `EffectReservation`, mark the standing rule used, and emit a quiet notice.
+    /// emit its bounded `EffectReservation`, and emit a quiet notice.
+    /// `Ev::Rule(Change::Used)` is deferred until dispatch succeeds so a `once: true`
+    /// rule remains live at `dispatch_at` and is not consumed if cancelled.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn stage_grace_action(
         &self,
@@ -174,7 +181,6 @@ impl Kernel {
                     mandate_rule_id: Some(rule_id.to_string()),
                 }),
             ),
-            ("kernel", Ev::Rule(crate::rules::Change::Used { id: rule_id.to_string(), run: a.run.clone(), call_id: a.call_id.clone() })),
             ("kernel", notice),
         ])
         .await?;
@@ -224,7 +230,14 @@ impl Kernel {
             };
             match Box::pin(self.send_staged_authorized(&fresh_item, &resv.by, StagedAuth::ScopedReservation(binding))).await {
                 Ok(Sent::Done) => {
-                    let _ = self.emit("kernel", Ev::Staged(Change::Resolved { id, outcome: Resolution::Sent, by: resv.by.clone(), grant_id: fresh_item.grant_id.clone() })).await;
+                    let mut evs = vec![(
+                        "kernel",
+                        Ev::Staged(Change::Resolved { id: id.clone(), outcome: Resolution::Sent, by: "kernel:grace".into(), grant_id: fresh_item.grant_id.clone() }),
+                    )];
+                    if let Some(rid) = resv.mandate_rule_id.clone() {
+                        evs.push(("kernel", Ev::Rule(crate::rules::Change::Used { id: rid, run: fresh_item.run.clone(), call_id: id })));
+                    }
+                    let _ = self.emit_all(evs).await;
                 }
                 Ok(Sent::Changed(_)) => {
                     let _ = self.emit("kernel", Ev::Staged(Change::Resolved { id, outcome: Resolution::Edited, by: "kernel".into(), grant_id: None })).await;
@@ -251,7 +264,7 @@ impl Kernel {
         }
     }
 
-    /// Handle an authenticated `POST /v1/staged/{id}/grace` command (`cancel` | `send_now`).
+    /// Handle an authenticated `POST /v1/staged/{id}/grace` command (`cancel` | `send_now` | `edit`).
     pub(crate) async fn handle_grace_command(self: &Arc<Self>, id: &str, person_id: &str, body: GraceCommandBody) -> Result<GraceCommandResult> {
         let cmd_id = body.command_id.trim();
         if cmd_id.is_empty() {
@@ -260,7 +273,7 @@ impl Kernel {
         let Some(_claim) = Claim::take(id) else {
             return Ok(GraceCommandResult::Conflict(json!({ "error": "staged item is currently busy" })));
         };
-        let req_digest = grace_command_digest(id, body.expected_revision, body.operation);
+        let req_digest = grace_command_digest(id, body.expected_revision, body.operation, body.edited_input.as_ref());
         let by = format!("person:{person_id}");
         let now = Utc::now();
         let id_s = id.to_string();
@@ -269,10 +282,11 @@ impl Kernel {
         let by_s = by.clone();
         let op = body.operation;
         let expected_rev = body.expected_revision;
+        let edited_input = body.edited_input.clone();
 
         enum AfterCommit {
             Done(Value),
-            DispatchNow { item: Box<StagedItem>, reservation_id: String, operation_id: String, generation: u64 },
+            DispatchNow { item: Box<StagedItem>, reservation_id: String, operation_id: String, generation: u64, mandate_rule_id: Option<String> },
         }
 
         let out = self
@@ -373,15 +387,86 @@ impl Kernel {
                                     reserved_at: now,
                                     unconditional: true,
                                     dispatch_at: None,
-                                    mandate_rule_id: None,
+                                    mandate_rule_id: resv.mandate_rule_id.clone(),
                                 }),
                             ),
                             (by_s.clone(), Ev::Staged(Change::ConditionCommandRecorded { id: id_s.clone(), command_id: cmd_s.clone(), request_digest: digest_s.clone(), receipt })),
                         ];
                         CheckedPlan::Emit(
                             evs,
-                            AfterCommit::DispatchNow { item: Box::new(item.clone()), reservation_id: new_resv_id, operation_id: new_op_id, generation: next_gen },
+                            AfterCommit::DispatchNow {
+                                item: Box::new(item.clone()),
+                                reservation_id: new_resv_id,
+                                operation_id: new_op_id,
+                                generation: next_gen,
+                                mandate_rule_id: resv.mandate_rule_id.clone(),
+                            },
                         )
+                    }
+                    GraceOp::Edit => {
+                        if unresolved || resv.consumed {
+                            return CheckedPlan::Conflict(json!({ "error": "dispatch already in progress" }));
+                        }
+                        let Some(Value::Object(patch)) = edited_input.clone().filter(|v| v.as_object().is_some_and(|o| !o.is_empty())) else {
+                            return CheckedPlan::Conflict(json!({ "error": "edited_input object is required for edit" }));
+                        };
+                        let mut next_input = item.input.clone();
+                        if let Some(base) = next_input.as_object_mut() {
+                            for (k, v) in patch {
+                                base.insert(k, v);
+                            }
+                        } else {
+                            next_input = Value::Object(patch);
+                        }
+                        let restaged_id = new_id("staged");
+                        let a = Action {
+                            run: item.run.clone(),
+                            call_id: restaged_id.clone(),
+                            step_id: restaged_id.clone(),
+                            tool: item.tool.clone(),
+                            input: next_input.clone(),
+                            issuer: crate::boundary::Issuer::Model,
+                        };
+                        let mut restaged = item.clone();
+                        restaged.id = restaged_id.clone();
+                        restaged.input = next_input;
+                        restaged.created_at = now;
+                        restaged.resolution = None;
+                        restaged.grant_id = None;
+                        restaged.hash = Some(crate::boundary::shown_hash(&a, None));
+                        restaged.reservation = None;
+                        restaged.dispatch_attempt = None;
+                        restaged.revision = 0;
+                        restaged.commands.clear();
+                        let receipt = json!({
+                            "id": id_s,
+                            "operation": "edit",
+                            "outcome": "edited",
+                            "restaged_id": restaged_id,
+                        });
+                        let evs = vec![
+                            (
+                                by_s.clone(),
+                                Ev::Staged(Change::ReservationCancelled {
+                                    id: id_s.clone(),
+                                    reservation_id: resv.reservation_id.clone(),
+                                    reason: "edited_during_grace_window".into(),
+                                    at: now,
+                                }),
+                            ),
+                            (by_s.clone(), Ev::Staged(Change::Resolved { id: id_s.clone(), outcome: Resolution::Edited, by: by_s.clone(), grant_id: None })),
+                            (by_s.clone(), Ev::Staged(Change::Created(Box::new(restaged)))),
+                            (
+                                by_s.clone(),
+                                Ev::Staged(Change::ConditionCommandRecorded {
+                                    id: id_s.clone(),
+                                    command_id: cmd_s.clone(),
+                                    request_digest: digest_s.clone(),
+                                    receipt: receipt.clone(),
+                                }),
+                            ),
+                        ];
+                        CheckedPlan::Emit(evs, AfterCommit::Done(receipt))
                     }
                 }
             })
@@ -390,13 +475,17 @@ impl Kernel {
         match out {
             WriteOutcome::Conflict(v) => Ok(GraceCommandResult::Conflict(v)),
             WriteOutcome::Replayed(AfterCommit::Done(v)) | WriteOutcome::Committed { receipt: AfterCommit::Done(v), .. } => Ok(GraceCommandResult::Ok(v)),
-            WriteOutcome::Committed { receipt: AfterCommit::DispatchNow { item, reservation_id, operation_id, generation }, .. }
-            | WriteOutcome::Replayed(AfterCommit::DispatchNow { item, reservation_id, operation_id, generation }) => {
+            WriteOutcome::Committed { receipt: AfterCommit::DispatchNow { item, reservation_id, operation_id, generation, mandate_rule_id }, .. }
+            | WriteOutcome::Replayed(AfterCommit::DispatchNow { item, reservation_id, operation_id, generation, mandate_rule_id }) => {
                 let binding = DispatchBinding { staged_id: item.id.clone(), reservation_id, operation_id, generation, account_slot: None, connection_generation: None };
                 match Box::pin(self.send_staged_authorized(&item, &by, StagedAuth::ScopedReservation(binding))).await? {
                     Sent::Done => {
-                        self.emit("kernel", Ev::Staged(Change::Resolved { id: item.id.clone(), outcome: Resolution::Sent, by: by.clone(), grant_id: item.grant_id.clone() }))
-                            .await?;
+                        let mut evs =
+                            vec![("kernel", Ev::Staged(Change::Resolved { id: item.id.clone(), outcome: Resolution::Sent, by: by.clone(), grant_id: item.grant_id.clone() }))];
+                        if let Some(rid) = mandate_rule_id {
+                            evs.push(("kernel", Ev::Rule(crate::rules::Change::Used { id: rid, run: item.run.clone(), call_id: item.id.clone() })));
+                        }
+                        self.emit_all(evs).await?;
                         Ok(GraceCommandResult::Ok(json!({ "id": item.id, "operation": "send_now", "outcome": Resolution::Sent, "sent": true, "executed": true })))
                     }
                     Sent::Changed(again) => {

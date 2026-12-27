@@ -150,20 +150,56 @@ impl Files {
     }
 
     /// Zeroes a file before unlinking it, since a freed block would otherwise
-    /// stay readable in the drive image and in every later backup of it. The
-    /// file itself is never a link.
+    /// stay readable in the drive image and in every later backup of it. For a
+    /// directory beneath `/workspace`, recursively erases its entries (never
+    /// following links) and removes the empty directory.
     pub fn erase(&self, path: &Path) -> io::Result<()> {
-        let mut file = self.open(path, libc::O_WRONLY | libc::O_NOFOLLOW, 0)?;
-        let mut left = file.metadata()?.len();
-        let zeros = vec![0u8; ERASE_BUFFER_BYTES];
-        while left > 0 {
-            let n = left.min(ERASE_BUFFER_BYTES as u64) as usize;
-            file.write_all(&zeros[..n])?;
-            left -= n as u64;
+        match self.open(path, libc::O_WRONLY | libc::O_NOFOLLOW, 0) {
+            Ok(mut file) => {
+                let mut left = file.metadata()?.len();
+                let zeros = vec![0u8; ERASE_BUFFER_BYTES];
+                while left > 0 {
+                    let n = left.min(ERASE_BUFFER_BYTES as u64) as usize;
+                    file.write_all(&zeros[..n])?;
+                    left -= n as u64;
+                }
+                file.sync_all()?;
+                let (dir, name) = self.parent_of(path)?;
+                if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+                unsafe { libc::sync() };
+                Ok(())
+            }
+            Err(e) if e.raw_os_error() == Some(libc::EISDIR) => self.erase_dir(path),
+            Err(e) => Err(e),
         }
-        file.sync_all()?;
-        let (dir, name) = self.parent_of(path)?;
-        if unsafe { libc::unlinkat(dir.as_raw_fd(), name.as_ptr(), 0) } != 0 {
+    }
+
+    fn erase_dir(&self, path: &Path) -> io::Result<()> {
+        if path == self.root {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "cannot erase workspace root"));
+        }
+        let dir = self.open(path, libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW, 0)?;
+        let mut children = Vec::new();
+        for entry in std::fs::read_dir(format!("/proc/self/fd/{}", dir.as_raw_fd()))? {
+            let entry = entry?;
+            let ft = entry.file_type()?;
+            children.push((path.join(entry.file_name()), ft.is_symlink()));
+        }
+        drop(dir);
+        for (child, is_symlink) in children {
+            if is_symlink {
+                let (parent, cname) = self.parent_of(&child)?;
+                if unsafe { libc::unlinkat(parent.as_raw_fd(), cname.as_ptr(), 0) } != 0 {
+                    return Err(io::Error::last_os_error());
+                }
+            } else {
+                self.erase(&child)?;
+            }
+        }
+        let (parent, name) = self.parent_of(path)?;
+        if unsafe { libc::unlinkat(parent.as_raw_fd(), name.as_ptr(), libc::AT_REMOVEDIR) } != 0 {
             return Err(io::Error::last_os_error());
         }
         unsafe { libc::sync() };
@@ -304,5 +340,19 @@ mod tests {
         assert!(matches!(files.place(Path::new("/workspaces/a")), Place::Elsewhere(_)));
         assert!(matches!(files.place(Path::new("/tmp/magnus-shot.png")), Place::Elsewhere(_)));
         assert_eq!(files.resolve("a/b"), Path::new("/workspace/a/b"));
+    }
+
+    #[test]
+    fn erase_removes_skill_directories_without_following_symlinks() {
+        let f = Fixture::new("erase-dir");
+        let skill = f.area.join("skills/reconcile");
+        std::fs::create_dir_all(skill.join("sub")).unwrap();
+        std::fs::write(skill.join("skill.json"), b"{\"name\":\"reconcile\"}").unwrap();
+        std::fs::write(skill.join("sub/run.py"), b"print(1)").unwrap();
+        symlink(&f.outside, skill.join("escape_link")).unwrap();
+        f.files().erase(&skill).unwrap();
+        assert!(!skill.exists(), "skill directory should be deleted");
+        assert_eq!(std::fs::read(f.outside.join("passwd")).unwrap(), b"root:secret", "outside file must stay untouched");
+        assert!(f.files().erase(&f.area).is_err(), "workspace root must not be erasable");
     }
 }

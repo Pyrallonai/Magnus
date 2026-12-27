@@ -57,8 +57,16 @@ impl Kernel {
 
     /// Runs `person`'s own Magnus on an approved `@<Member>'s Magnus` peer ask,
     /// marking the run untrusted because another collaborator wrote the prompt.
-    pub(crate) async fn reply_in_room_peer(self: &Arc<Self>, workspace: &str, channel: &str, person: &str, objective: &str, thread: Option<String>) -> Result<(String, String)> {
-        self.reply_in_room_inner(Origin::Request { by: person.into() }, workspace, channel, person, objective, thread, crate::say::Pick::default(), false, true).await
+    pub(crate) async fn reply_in_room_peer(
+        self: &Arc<Self>,
+        workspace: &str,
+        channel: &str,
+        person: &str,
+        objective: &str,
+        thread: Option<String>,
+        peer_handoff: Option<super::PeerHandoffMeta>,
+    ) -> Result<(String, String)> {
+        self.reply_in_room_inner(Origin::Request { by: person.into() }, workspace, channel, person, objective, thread, crate::say::Pick::default(), false, true, peer_handoff).await
     }
 
     /// Runs `person`'s own personal Magnus in a shared conversation, asked
@@ -76,7 +84,7 @@ impl Kernel {
         pick: crate::say::Pick,
         hold: bool,
     ) -> Result<(String, String)> {
-        self.reply_in_room_inner(origin, workspace, channel, person, objective, thread, pick, hold, false).await
+        self.reply_in_room_inner(origin, workspace, channel, person, objective, thread, pick, hold, false, None).await
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -91,6 +99,7 @@ impl Kernel {
         pick: crate::say::Pick,
         hold: bool,
         force_untrusted: bool,
+        peer_handoff: Option<super::PeerHandoffMeta>,
     ) -> Result<(String, String)> {
         let objective = objective.trim();
         if objective.is_empty() || objective.chars().count() > MAX_REPLY_OBJECTIVE_CHARS {
@@ -136,6 +145,18 @@ impl Kernel {
             history: String::new(),
         };
         ready.after(&by, Ev::Shared(whisper));
+        if let Some(meta) = peer_handoff {
+            ready.after(
+                &by,
+                Ev::Shared(Change::PeerHandoffBound {
+                    workspace: workspace.to_string(),
+                    task: task.clone(),
+                    requester: meta.requester,
+                    work_id: meta.work_id,
+                    disclosure_scope: meta.disclosure_scope,
+                }),
+            );
+        }
         if !hold {
             ready.after(&by, Ev::Shared(Change::AnswerAwaited { workspace: workspace.to_string(), task: task.clone() }));
         }
@@ -164,17 +185,25 @@ impl Kernel {
         }
     }
 
-    /// Record why `task`'s answer stayed with its asker.
+    /// Record why `task`'s answer stayed with its asker, and notify any linked
+    /// peer-handoff objective so it is not stranded waiting.
     async fn hold_answer(&self, workspace: &str, person: &str, task: &str, why: String) {
         tracing::info!("shared chat reply {task} held for {person}: {why}");
         if let Err(e) = self.emit(&format!("person:{person}"), Ev::Shared(Change::AnswerHeld { workspace: workspace.into(), task: task.into(), why })).await {
             tracing::warn!("shared chat reply {task}: recording why it was held: {e:#}");
         }
+        let meta = self.read(|s| s.shared.peer_handoff_of(task).cloned());
+        if let Some(m) = meta {
+            if let Some(wid) = m.work_id.as_deref() {
+                self.record_peer_handoff_wake(&m.requester, wid, person, task, "peer_held").await;
+            }
+        }
     }
 
     /// Post `task`'s answer as its asker's own Magnus, after landing the
-    /// files it made or changed in the project. `Err` says why it could not
-    /// go: a file it made or changed conflicts with what landed since.
+    /// files it made or changed in the project (omitted when peer handoff
+    /// `disclosure_scope == "summary_only"`). Emits a durable `peer_answered`
+    /// attention wake to any linked requester objective after posting.
     pub(super) async fn post_answer(
         &self,
         workspace: &str,
@@ -185,23 +214,34 @@ impl Kernel {
         text: String,
     ) -> Result<std::result::Result<String, String>> {
         let actor = format!("person:{person}");
-        let made: std::collections::BTreeSet<String> =
-            self.read(|s| s.shared.workspace(workspace).map(|w| w.coedit.of_ask(task).into_iter().map(|o| o.name.clone()).collect()).unwrap_or_default());
-        match self.coedit_land_ask(&actor, workspace, task).await? {
-            Ok(_) => {}
-            Err(stuck) => {
-                let names: Vec<String> = stuck.into_iter().map(|(_, name, _)| name).collect();
-                return Ok(Err(format!("{} changed or was added since your Magnus wrote it: open the file and ask again", names.join(", "))));
+        let handoff = self.read(|s| s.shared.peer_handoff_of(task).cloned());
+        let summary_only = handoff.as_ref().is_some_and(|m| m.disclosure_scope == "summary_only");
+        let text = if summary_only {
+            text.trim_end().to_string()
+        } else {
+            let made: std::collections::BTreeSet<String> =
+                self.read(|s| s.shared.workspace(workspace).map(|w| w.coedit.of_ask(task).into_iter().map(|o| o.name.clone()).collect()).unwrap_or_default());
+            match self.coedit_land_ask(&actor, workspace, task).await? {
+                Ok(_) => {}
+                Err(stuck) => {
+                    let names: Vec<String> = stuck.into_iter().map(|(_, name, _)| name).collect();
+                    return Ok(Err(format!("{} changed or was added since your Magnus wrote it: open the file and ask again", names.join(", "))));
+                }
             }
-        }
-        // The files it made or changed go with it, each one to open from the answer.
-        let shown = super::items::attached(&text);
-        let clips: String = made.iter().filter(|n| !shown.contains(n)).map(|n| format!("\n📎 {n}")).collect();
-        let text = format!("{}{clips}", text.trim_end());
+            // The files it made or changed go with it, each one to open from the answer.
+            let shown = super::items::attached(&text);
+            let clips: String = made.iter().filter(|n| !shown.contains(n)).map(|n| format!("\n📎 {n}")).collect();
+            format!("{}{clips}", text.trim_end())
+        };
         let message = Message { id: new_id(), sender: crate::agent_id::of(person), text, thread, at: chrono::Utc::now() };
         let id = message.id.clone();
         self.emit(&actor, Ev::Shared(Change::Message { workspace: workspace.into(), channel: channel.into(), message })).await?;
         self.emit(&actor, Ev::Shared(Change::WhisperShared { workspace: workspace.into(), task: task.into() })).await?;
+        if let Some(m) = handoff {
+            if let Some(wid) = m.work_id.as_deref() {
+                self.record_peer_handoff_wake(&m.requester, wid, person, &id, "peer_answered").await;
+            }
+        }
         Ok(Ok(id))
     }
 

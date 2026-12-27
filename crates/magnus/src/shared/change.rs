@@ -171,6 +171,16 @@ pub enum Change {
         #[serde(default)]
         why: String,
     },
+    /// Durable binding from a peer-handoff task to its requester, linked open-work
+    /// objective, and disclosure_scope (`workspace_only` | `summary_only`).
+    PeerHandoffBound {
+        workspace: String,
+        task: String,
+        requester: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        work_id: Option<String>,
+        disclosure_scope: String,
+    },
     /// A person's own chat (`thread`) was shared: its words were posted in
     /// `channel`, and it left their own list. `alone`: shared on its own, in
     /// a shared space made for it, which only its owner opens to more people

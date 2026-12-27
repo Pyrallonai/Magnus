@@ -465,11 +465,19 @@ async function handle(req) {
       if (resolved !== WORKSPACE_ROOT && !resolved.startsWith(`${WORKSPACE_ROOT}/`)) {
         throw new Error('Uploads must come from /workspace.');
       }
-      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+      if (!fs.existsSync(resolved)) {
         throw new Error(`No file at ${resolved}`);
       }
-      await locate(p, req.target, entry.frames).setInputFiles(resolved, { timeout: ACTION_MS });
-      return { uploaded: resolved, text: await snapshotEntry(entry) };
+      const realWorkspace = fs.existsSync(WORKSPACE_ROOT) ? fs.realpathSync(WORKSPACE_ROOT) : WORKSPACE_ROOT;
+      const realResolved = fs.realpathSync(resolved);
+      if (realResolved !== realWorkspace && !realResolved.startsWith(`${realWorkspace}/`)) {
+        throw new Error('Uploads must stay inside /workspace.');
+      }
+      if (!fs.statSync(realResolved).isFile()) {
+        throw new Error(`No file at ${resolved}`);
+      }
+      await locate(p, req.target, entry.frames).setInputFiles(realResolved, { timeout: ACTION_MS });
+      return { uploaded: realResolved, text: await snapshotEntry(entry) };
     }
     default: return { error: `unknown op ${op}` };
   }

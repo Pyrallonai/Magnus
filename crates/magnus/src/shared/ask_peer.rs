@@ -145,7 +145,10 @@ impl Kernel {
                     return Ok(Answer::Conflict("that shared conversation is no longer open to you"));
                 }
                 let objective = peer_objective(asked_by_name, raw_text);
-                let (task, _run) = match self.reply_in_room_peer(ws, channel, &p.id, &objective, thread).await {
+                let disclosure_scope = item.details["disclosure_scope"].as_str().filter(|s| !s.is_empty()).unwrap_or("workspace_only");
+                let meta =
+                    asked_by.map(|req| super::PeerHandoffMeta { requester: req.to_string(), work_id: work_id.map(String::from), disclosure_scope: disclosure_scope.to_string() });
+                let (task, _run) = match self.reply_in_room_peer(ws, channel, &p.id, &objective, thread, meta).await {
                     Ok(started) => started,
                     Err(e) => return Ok(Answer::Invalid(format!("{e:#}"))),
                 };

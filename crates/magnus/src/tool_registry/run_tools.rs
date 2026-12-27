@@ -266,7 +266,10 @@ pub(super) static DECLS: &[Decl] = &[
                 "evidence_refs": { "type": "array", "items": { "type": "string" } },
                 "branch_id": { "type": "string" },
                 "label": { "type": "string" },
+                "prompt": { "type": "string" },
+                "tools": { "type": "array", "items": { "type": "string" } },
                 "budget_usd": { "type": "number" },
+                "max_lineage_usd": { "type": "number" },
                 "reason": { "type": "string" }
             }),
             &["action"],
@@ -415,6 +418,12 @@ pub(super) static DECLS: &[Decl] = &[
     Decl::tool("browser_key", BROWSE_ACT, Exec::Core(Op::Browser), BROWSER, |_| obj(json!({ "key": { "type": "string" } }), &["key"])).doing(BROWSING),
     Decl::tool("browser_back", BROWSE, Exec::Core(Op::Browser), BROWSER, |_| obj(json!({}), &[])).doing(BROWSING).web(WebRead::OpenPage),
     Decl::tool("browser_screenshot", BROWSE, Exec::Core(Op::Browser), BROWSER, |_| obj(json!({}), &[])).doing(BROWSING).web(WebRead::Picture),
+    Decl::tool("browser_network_log", BROWSE, Exec::Core(Op::Browser), BROWSER, |_| {
+        obj(json!({ "filter": { "type": "string" }, "limit": { "type": "integer", "minimum": 1, "maximum": 100 } }), &[])
+    })
+    .doing(BROWSING)
+    .web(WebRead::OpenPage),
+    Decl::tool("browser_downloads", BROWSE, Exec::Core(Op::Browser), BROWSER, |_| obj(json!({}), &[])).doing(BROWSING).web(WebRead::OpenPage),
     // As a person's signed-in identity: never a shared thread's.
     Decl::tool("browser_as_navigate", AS_READ, Exec::Core(Op::Browser), COMPUTER, |_| as_identity(json!({ "url": { "type": "string" } }), &["url"])).doing(BROWSING),
     Decl::tool("browser_as_snapshot", AS_READ, Exec::Core(Op::Browser), COMPUTER, |_| as_identity(json!({}), &[])).doing(BROWSING),
@@ -431,6 +440,15 @@ pub(super) static DECLS: &[Decl] = &[
     Decl::tool("browser_as_key", AS_ACT, Exec::Core(Op::Browser), COMPUTER, |_| as_identity(json!({ "key": { "type": "string" } }), &["key"])).doing(BROWSING),
     Decl::tool("browser_as_back", AS_READ, Exec::Core(Op::Browser), COMPUTER, |_| as_identity(json!({}), &[])).doing(BROWSING),
     Decl::tool("browser_as_screenshot", AS_READ, Exec::Core(Op::Browser), COMPUTER, |_| as_identity(json!({}), &[])).doing(BROWSING),
+    Decl::tool("browser_as_network_log", AS_READ, Exec::Core(Op::Browser), COMPUTER, |_| {
+        as_identity(json!({ "filter": { "type": "string" }, "limit": { "type": "integer", "minimum": 1, "maximum": 100 } }), &[])
+    })
+    .doing(BROWSING),
+    Decl::tool("browser_as_downloads", AS_READ, Exec::Core(Op::Browser), COMPUTER, |_| as_identity(json!({}), &[])).doing(BROWSING),
+    Decl::tool("browser_as_upload", AS_ACT, Exec::Core(Op::Browser), COMPUTER, |_| {
+        as_identity(json!({ "target": target(), "path": { "type": "string" } }), &["target", "path"])
+    })
+    .doing(BROWSING),
     Decl::tool("browser_sign_in", mine("browser", Risk::ReversibleWrite), Exec::Core(Op::Browser), COMPUTER, |_| {
         obj(json!({ "identity": { "type": "string", "description": "the identity's id" }, "username_field": target(), "password_field": target() }), &["identity", "password_field"])
     })

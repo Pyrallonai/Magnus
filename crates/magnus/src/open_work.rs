@@ -119,6 +119,10 @@ pub enum WorkOp {
         thread: Option<String>,
         #[serde(default)]
         label: Label,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_lineage_usd: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        channel_origin: Option<ChannelOrigin>,
     },
     Amend {
         #[serde(default)]
@@ -160,9 +164,9 @@ pub enum WorkOp {
     ClearBlocker {
         request_id: String,
     },
+    /// Free-text branch label is stored in top-level erasable `CommandApplied.what`.
     SpawnBranch {
         branch_id: String,
-        label: String,
         #[serde(default)]
         task_id: Option<String>,
         #[serde(default)]
@@ -175,10 +179,9 @@ pub enum WorkOp {
         #[serde(default)]
         evidence_refs: Vec<String>,
     },
+    /// Free-text failure reason is stored in top-level erasable `CommandApplied.reason`.
     FailBranch {
         branch_id: String,
-        #[serde(default)]
-        reason: String,
     },
     SetBranchBlocker {
         branch_id: String,
@@ -445,7 +448,7 @@ impl Ledger {
 
     fn apply_command(&mut self, seq: i64, at: DateTime<Utc>, cmd: &CommandApplied) {
         match &cmd.operation {
-            WorkOp::Create { goal_ref, task, thread, label } => {
+            WorkOp::Create { goal_ref, task, thread, label, max_lineage_usd, channel_origin } => {
                 if self.items.contains_key(&cmd.id) {
                     return;
                 }
@@ -468,8 +471,8 @@ impl Ledger {
                     blocks_all_branches: false,
                     evidence_refs: vec![],
                     branches: vec![],
-                    channel_origin: None,
-                    max_lineage_usd: None,
+                    channel_origin: channel_origin.clone(),
+                    max_lineage_usd: *max_lineage_usd,
                     label: *label,
                     seqs: vec![seq],
                     at,
@@ -589,7 +592,10 @@ impl Ledger {
                         }
                     }
                     other => {
-                        let _ = branches::apply_branch_op(i, other);
+                        if matches!(other, WorkOp::SpawnBranch { .. } | WorkOp::FailBranch { .. }) {
+                            i.seqs.push(seq);
+                        }
+                        let _ = branches::apply_branch_op(i, other, &cmd.what, &cmd.reason);
                     }
                 }
                 i.changed = at;

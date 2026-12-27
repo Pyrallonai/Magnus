@@ -373,7 +373,7 @@ impl Kernel {
     /// Rejects owner-only controls (`pause`, `resume`, `cancel`, `take_over`,
     /// `reassign`, `delete`, `handed_back`, `needs_you`, writable `owner`) and
     /// never infers an unspecified target id from thread context.
-    pub(crate) async fn work_tool(&self, a: &Action, key: &str) -> anyhow::Result<(String, bool, Option<Value>)> {
+    pub(crate) async fn work_tool(self: &Arc<Self>, a: &Action, key: &str) -> anyhow::Result<(String, bool, Option<Value>)> {
         let no = |why: String| Ok((format!("Rejected: {why}."), true, None));
         let Some(run) = self.read(|s| s.runs.get(&a.run).cloned()) else { anyhow::bail!("no such run") };
         let action = a.input["action"].as_str().map(str::trim).unwrap_or_default();
@@ -396,10 +396,23 @@ impl Kernel {
                     return no("what is required to create continuing work".into());
                 };
                 let goal_ref = clean_text(&a.input["goal_ref"]);
-                let thread = self.read(|s| s.tasks.get(&run.task).and_then(|t| t.chat.as_ref().map(|c| c.thread.clone())));
+                let max_lineage_usd = a.input["max_lineage_usd"].as_f64().filter(|v| v.is_finite() && *v > 0.0);
+                let (thread, channel_origin) = self.read(|s| {
+                    let thr = s.tasks.get(&run.task).and_then(|t| t.chat.as_ref().map(|c| c.thread.clone()));
+                    let origin = thr.as_deref().and_then(|t| {
+                        s.channels.channel_of_thread(t).map(|ch| super::ChannelOrigin {
+                            channel: ch.to_string(),
+                            workspace: None,
+                            chat: None,
+                            thread: Some(t.to_string()),
+                            quiet: false,
+                        })
+                    });
+                    (thr, origin)
+                });
                 let id = crate::chat::derived("work", key);
                 let cmd_id = format!("call:{key}");
-                let digest = digest_command("create", &json!({ "what": what, "goal_ref": goal_ref }));
+                let digest = digest_command("create", &json!({ "what": what, "goal_ref": goal_ref, "max_lineage_usd": max_lineage_usd }));
                 let id_c = id.clone();
                 let person = run.person.clone();
                 let run_id = run.id.clone();
@@ -419,7 +432,14 @@ impl Kernel {
                             command_digest: digest.clone(),
                             expected_revision: 0,
                             resulting_revision: 1,
-                            operation: WorkOp::Create { goal_ref: goal_ref.clone(), task: Some(task_id.clone()), thread: thread.clone(), label },
+                            operation: WorkOp::Create {
+                                goal_ref: goal_ref.clone(),
+                                task: Some(task_id.clone()),
+                                thread: thread.clone(),
+                                label,
+                                max_lineage_usd,
+                                channel_origin: channel_origin.clone(),
+                            },
                             what: what.clone(),
                             waiting_from: String::new(),
                             note: String::new(),
@@ -443,13 +463,16 @@ impl Kernel {
                     return no("explicit target id is required for mutating existing work".into());
                 };
                 let expected_rev = a.input["expected_revision"].as_u64();
-                let what = clean_text(&a.input["what"]).unwrap_or_default();
+                let mut what = clean_text(&a.input["what"]).unwrap_or_default();
                 let note = clean_text(&a.input["note"]).unwrap_or_default();
                 let reason = clean_text(&a.input["reason"]).unwrap_or_default();
                 let evidence_refs: Vec<String> = a.input["evidence_refs"]
                     .as_array()
                     .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)).take(MAX_EVIDENCE_REFS_PER_CALL).collect())
                     .unwrap_or_default();
+                let mut branch_id_for_digest: Option<String> = None;
+                let mut budget_for_digest: Option<f64> = None;
+                let mut spawned_child: Option<(String, String)> = None;
                 let work_op = match action {
                     "amend" => {
                         if what.is_empty() && note.is_empty() {
@@ -466,27 +489,77 @@ impl Kernel {
                     "resolve" => WorkOp::Resolve { evidence_refs: evidence_refs.clone() },
                     "spawn_branch" => {
                         let branch_id = a.input["branch_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| crate::kernel::new_id("br"));
-                        let label = clean_text(&a.input["label"]).or_else(|| clean_text(&a.input["what"])).unwrap_or_else(|| branch_id.clone());
+                        let label = clean_text(&a.input["label"]).or_else(|| (!what.is_empty()).then(|| what.clone())).unwrap_or_else(|| branch_id.clone());
+                        what = label;
                         let budget_usd = a.input["budget_usd"].as_f64().filter(|v| v.is_finite() && *v > 0.0);
-                        WorkOp::SpawnBranch { branch_id, label, task_id: Some(run.task.clone()), run_id: Some(run.id.clone()), budget_usd }
+                        branch_id_for_digest = Some(branch_id.clone());
+                        budget_for_digest = budget_usd;
+                        let (task_id, run_id) = if let Some(prompt) = clean_text(&a.input["prompt"]) {
+                            // Verify target item exists and is open before spawning a background child run.
+                            let can_spawn =
+                                self.read(|s| s.open_work.get(&id).is_some_and(|i| i.person == run.person && i.status.open() && expected_rev.is_none_or(|e| i.revision == e)));
+                            if !can_spawn {
+                                return no(format!("work item {id} is not open or revision does not match"));
+                            }
+                            let child_action = Action {
+                                run: a.run.clone(),
+                                call_id: format!("{}:branch:{branch_id}", a.call_id),
+                                step_id: a.step_id.clone(),
+                                tool: "start_sub_agent".into(),
+                                input: json!({
+                                    "goal": prompt,
+                                    "background": true,
+                                    "tools": a.input.get("tools").cloned().unwrap_or(Value::Null),
+                                }),
+                                issuer: a.issuer,
+                            };
+                            let (msg, is_err, meta) = self.start_sub_agent(&child_action).await?;
+                            if is_err {
+                                return no(msg);
+                            }
+                            let ct = meta.as_ref().and_then(|m| m["task"].as_str()).map(String::from);
+                            let cr = meta.as_ref().and_then(|m| m["child_run"].as_str()).map(String::from);
+                            if let (Some(t), Some(r)) = (ct.clone(), cr.clone()) {
+                                spawned_child = Some((t, r));
+                            }
+                            (ct, cr)
+                        } else {
+                            let explicit_task = a.input["task_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+                            let explicit_run = a.input["run_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+                            (explicit_task, explicit_run)
+                        };
+                        WorkOp::SpawnBranch { branch_id, task_id, run_id, budget_usd }
                     }
                     "complete_branch" => {
                         let Some(branch_id) = a.input["branch_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from) else {
                             return no("complete_branch requires branch_id".into());
                         };
+                        branch_id_for_digest = Some(branch_id.clone());
                         WorkOp::CompleteBranch { branch_id, evidence_refs: evidence_refs.clone() }
                     }
                     "fail_branch" => {
                         let Some(branch_id) = a.input["branch_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from) else {
                             return no("fail_branch requires branch_id".into());
                         };
-                        WorkOp::FailBranch { branch_id, reason: reason.clone() }
+                        branch_id_for_digest = Some(branch_id.clone());
+                        WorkOp::FailBranch { branch_id }
                     }
                     _ => unreachable!(),
                 };
                 let cmd_id = format!("call:{key}");
-                let digest =
-                    digest_command(action, &json!({ "id": id, "expected_revision": expected_rev, "what": what, "note": note, "reason": reason, "evidence_refs": evidence_refs }));
+                let digest = digest_command(
+                    action,
+                    &json!({
+                        "id": id,
+                        "expected_revision": expected_rev,
+                        "what": what,
+                        "note": note,
+                        "reason": reason,
+                        "evidence_refs": evidence_refs,
+                        "branch_id": branch_id_for_digest,
+                        "budget_usd": budget_for_digest,
+                    }),
+                );
                 let id_c = id.clone();
                 let person = run.person.clone();
                 let run_id = run.id.clone();
@@ -539,8 +612,14 @@ impl Kernel {
                     .await?;
                 match out {
                     WriteOutcome::Committed { receipt, .. } | WriteOutcome::Replayed(receipt) => {
-                        // Resolving work does NOT close linked approved plans automatically.
-                        Ok((format!("Updated work item {id} (revision {}, status {}).", receipt.revision, status_str(receipt.status)), false, Some(receipt_json(&id, &receipt))))
+                        let mut data = receipt_json(&id, &receipt);
+                        if let Some((ct, cr)) = spawned_child {
+                            if let Some(obj) = data.as_object_mut() {
+                                obj.insert("branch_task_id".into(), json!(ct));
+                                obj.insert("branch_run_id".into(), json!(cr));
+                            }
+                        }
+                        Ok((format!("Updated work item {id} (revision {}, status {}).", receipt.revision, status_str(receipt.status)), false, Some(data)))
                     }
                     WriteOutcome::Conflict(CommandConflict::NotFound) => no(format!("work item {id} not found")),
                     WriteOutcome::Conflict(CommandConflict::StaleRevision { expected, current }) => no(format!("stale revision for {id}: expected {expected}, current {current}")),
@@ -554,8 +633,10 @@ impl Kernel {
         }
     }
 
-    /// Bind a concrete principal blocker (e.g. `ask_principal`) to a continuing
-    /// work item. Sets `NeedsYou` only when `blocks_all_branches == true`.
+    /// Bind a concrete principal blocker (e.g. `ask_principal` or `takeover_request`)
+    /// to a continuing work item. If `spec.run_id` belongs to a branch, blocks only
+    /// that branch via `WorkOp::SetBranchBlocker` so sibling branches stay active;
+    /// otherwise sets an item-level blocker.
     pub(crate) async fn bind_work_blocker(&self, spec: WorkBlockerSpec<'_>) -> anyhow::Result<Option<u64>> {
         let wid = spec.work_id.to_string();
         let owner = spec.person.to_string();
@@ -576,6 +657,12 @@ impl Kernel {
                     return CheckedPlan::Conflict(CommandConflict::NotFound);
                 }
                 let next_rev = item.revision.saturating_add(1);
+                let matching_branch = item.branches.iter().find(|b| b.run_id.as_deref() == Some(rid.as_str())).map(|b| b.branch_id.clone());
+                let operation = if let Some(branch_id) = matching_branch {
+                    WorkOp::SetBranchBlocker { branch_id, request_id: Some(req_id.clone()) }
+                } else {
+                    WorkOp::SetBlocker { request_id: req_id.clone(), operation_id: operation_id.clone(), generation: next_rev, kind: kind_s.clone(), blocks_all_branches }
+                };
                 let ev = Ev::OpenWork(Change::CommandApplied(Box::new(CommandApplied {
                     v: 1,
                     id: wid.clone(),
@@ -585,13 +672,7 @@ impl Kernel {
                     command_digest: digest.clone(),
                     expected_revision: item.revision,
                     resulting_revision: next_rev,
-                    operation: WorkOp::SetBlocker {
-                        request_id: req_id.clone(),
-                        operation_id: operation_id.clone(),
-                        generation: next_rev,
-                        kind: kind_s.clone(),
-                        blocks_all_branches,
-                    },
+                    operation,
                     what: String::new(),
                     waiting_from: String::new(),
                     note: String::new(),
@@ -607,15 +688,20 @@ impl Kernel {
         })
     }
 
-    /// Clear a bound principal blocker when its request_id is resolved.
+    /// Clear a bound principal blocker (item-level or branch-level) when its `request_id` is resolved.
     pub(crate) fn clear_work_blocker_event(s: &crate::state::State, person: &str, work_id: &str, request_id: &str) -> Option<(String, Ev)> {
         let item = s.open_work.get(work_id)?;
         if item.person != person {
             return None;
         }
-        if !item.blocker.as_ref().is_some_and(|b| b.request_id == request_id) {
+        let branch_match = item.branches.iter().find(|b| b.blocker_request_id.as_deref() == Some(request_id)).map(|b| b.branch_id.clone());
+        let operation = if let Some(branch_id) = branch_match {
+            WorkOp::SetBranchBlocker { branch_id, request_id: None }
+        } else if item.blocker.as_ref().is_some_and(|b| b.request_id == request_id) {
+            WorkOp::ClearBlocker { request_id: request_id.into() }
+        } else {
             return None;
-        }
+        };
         let next_rev = item.revision.saturating_add(1);
         let cmd_id = format!("clear_blocker:{request_id}");
         let digest = digest_command("clear_blocker", &json!({ "request_id": request_id }));
@@ -630,7 +716,7 @@ impl Kernel {
                 command_digest: digest,
                 expected_revision: item.revision,
                 resulting_revision: next_rev,
-                operation: WorkOp::ClearBlocker { request_id: request_id.into() },
+                operation,
                 what: String::new(),
                 waiting_from: String::new(),
                 note: String::new(),

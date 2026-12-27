@@ -9,6 +9,11 @@ use chrono::Utc;
 use serde_json::json;
 
 fn apply_op(s: &mut crate::state::State, seq: i64, id: &str, person: &str, rev: u64, op: WorkOp) {
+    apply_op_with_text(s, seq, id, person, rev, op, "Launch campaign", "");
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_op_with_text(s: &mut crate::state::State, seq: i64, id: &str, person: &str, rev: u64, op: WorkOp, what: &str, reason: &str) {
     let ev = Ev::OpenWork(Change::CommandApplied(Box::new(CommandApplied {
         v: 1,
         id: id.into(),
@@ -19,10 +24,10 @@ fn apply_op(s: &mut crate::state::State, seq: i64, id: &str, person: &str, rev: 
         expected_revision: rev.saturating_sub(1),
         resulting_revision: rev,
         operation: op,
-        what: "Launch campaign".into(),
+        what: what.into(),
         waiting_from: String::new(),
         note: String::new(),
-        reason: String::new(),
+        reason: reason.into(),
         blocker_summary: String::new(),
     })));
     s.apply(&crate::log::Event { seq, at: Utc::now(), actor: "kernel".into(), ev });
@@ -31,24 +36,38 @@ fn apply_op(s: &mut crate::state::State, seq: i64, id: &str, person: &str, rev: 
 #[test]
 fn multi_branch_status_stays_active_when_one_branch_blocks_and_transitions_on_completion() {
     let mut s = crate::state::State::default();
-    apply_op(&mut s, 1, "ow_1", "alice", 1, WorkOp::Create { goal_ref: Some("t1".into()), task: Some("t1".into()), thread: None, label: Label::PRINCIPAL });
     apply_op(
+        &mut s,
+        1,
+        "ow_1",
+        "alice",
+        1,
+        WorkOp::Create { goal_ref: Some("t1".into()), task: Some("t1".into()), thread: None, label: Label::PRINCIPAL, max_lineage_usd: Some(5.0), channel_origin: None },
+    );
+    apply_op_with_text(
         &mut s,
         2,
         "ow_1",
         "alice",
         2,
-        WorkOp::SpawnBranch { branch_id: "b1".into(), label: "Draft deck".into(), task_id: Some("t_b1".into()), run_id: Some("r_b1".into()), budget_usd: Some(2.0) },
+        WorkOp::SpawnBranch { branch_id: "b1".into(), task_id: Some("t_b1".into()), run_id: Some("r_b1".into()), budget_usd: Some(2.0) },
+        "Draft deck",
+        "",
     );
-    apply_op(
+    apply_op_with_text(
         &mut s,
         3,
         "ow_1",
         "alice",
         3,
-        WorkOp::SpawnBranch { branch_id: "b2".into(), label: "Email vendor".into(), task_id: Some("t_b2".into()), run_id: Some("r_b2".into()), budget_usd: Some(2.0) },
+        WorkOp::SpawnBranch { branch_id: "b2".into(), task_id: Some("t_b2".into()), run_id: Some("r_b2".into()), budget_usd: Some(2.0) },
+        "Email vendor",
+        "",
     );
-    assert_eq!(s.open_work.get("ow_1").unwrap().status, Status::Active);
+    let initial = s.open_work.get("ow_1").unwrap();
+    assert_eq!(initial.status, Status::Active);
+    assert_eq!(initial.max_lineage_usd, Some(5.0));
+    assert_eq!(initial.branches[0].label, "Draft deck");
 
     // Blocking b2 leaves the objective Active because b1 is still Active!
     apply_op(&mut s, 4, "ow_1", "alice", 4, WorkOp::SetBranchBlocker { branch_id: "b2".into(), request_id: Some("req_1".into()) });
@@ -60,8 +79,9 @@ fn multi_branch_status_stays_active_when_one_branch_blocks_and_transitions_on_co
     assert_eq!(item.status, Status::NeedsYou);
     assert!(item.evidence_refs.contains(&"art_deck".to_string()));
 
-    // Clearing b2's blocker returns the objective to Active.
-    apply_op(&mut s, 6, "ow_1", "alice", 6, WorkOp::SetBranchBlocker { branch_id: "b2".into(), request_id: None });
+    // Clearing b2's blocker via clear_work_blocker_event returns the objective to Active.
+    let (_, clear_ev) = Kernel::clear_work_blocker_event(&s, "alice", "ow_1", "req_1").expect("branch blocker must clear");
+    s.apply(&crate::log::Event { seq: 6, at: Utc::now(), actor: "kernel".into(), ev: clear_ev });
     assert_eq!(s.open_work.get("ow_1").unwrap().status, Status::Active);
 }
 
@@ -71,14 +91,23 @@ fn branch_budget_cap_stops_run_and_completion_emits_atomic_parent_wake() {
     let cfg = json!({ "adapter": "a", "model": "m", "max_retries": 0, "max_tokens": 1, "budget": { "max_model_calls": 10, "max_actions": 10, "max_usd": 10.0 }, "verifier": false, "instructions": "", "harness": "" });
     let ev = serde_json::from_value(json!({ "kind": "task_created", "task": "t_b1", "run": "r_b1", "person": "alice", "text": "branch work", "config": cfg })).unwrap();
     s.apply(&crate::log::Event { seq: 1, at: Utc::now(), actor: "person:alice".into(), ev });
-    apply_op(&mut s, 2, "ow_1", "alice", 1, WorkOp::Create { goal_ref: Some("t_main".into()), task: Some("t_main".into()), thread: None, label: Label::PRINCIPAL });
     apply_op(
+        &mut s,
+        2,
+        "ow_1",
+        "alice",
+        1,
+        WorkOp::Create { goal_ref: Some("t_main".into()), task: Some("t_main".into()), thread: None, label: Label::PRINCIPAL, max_lineage_usd: Some(1.0), channel_origin: None },
+    );
+    apply_op_with_text(
         &mut s,
         3,
         "ow_1",
         "alice",
         2,
-        WorkOp::SpawnBranch { branch_id: "b1".into(), label: "Research".into(), task_id: Some("t_b1".into()), run_id: Some("r_b1".into()), budget_usd: Some(0.50) },
+        WorkOp::SpawnBranch { branch_id: "b1".into(), task_id: Some("t_b1".into()), run_id: Some("r_b1".into()), budget_usd: Some(0.50) },
+        "Research",
+        "",
     );
 
     // Under cap -> allowed.
@@ -112,7 +141,14 @@ async fn cross_channel_binding_attaches_channel_origin_and_wakes_open_work() {
                 command_digest: "d_ch".into(),
                 expected_revision: 0,
                 resulting_revision: 1,
-                operation: WorkOp::Create { goal_ref: Some("t_ch".into()), task: Some("t_ch".into()), thread: Some("thr_slack_1".into()), label: Label::PRINCIPAL },
+                operation: WorkOp::Create {
+                    goal_ref: Some("t_ch".into()),
+                    task: Some("t_ch".into()),
+                    thread: Some("thr_slack_1".into()),
+                    label: Label::PRINCIPAL,
+                    max_lineage_usd: None,
+                    channel_origin: None,
+                },
                 what: "Monitor vendor quote".into(),
                 waiting_from: String::new(),
                 note: String::new(),

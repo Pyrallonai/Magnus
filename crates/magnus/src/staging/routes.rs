@@ -111,6 +111,16 @@ impl Kernel {
         if let Some(plan) = item.plan.clone() {
             return Box::pin(self.resolve_planned_item(item, plan, outcome, by, scope, edited_input)).await;
         }
+        if item.reservation.as_ref().is_some_and(|r| r.unconditional && r.dispatch_at.is_some() && !r.cancelled) {
+            return Ok(ResolveOutcome::Conflict(json!({
+                "id": id,
+                "outcome": Value::Null,
+                "sent": false,
+                "executed": false,
+                "grace_active": true,
+                "why": "staged item is in an active undo grace window; use POST /v1/staged/{id}/grace",
+            })));
+        }
         let should_send = matches!(outcome, Resolution::Sent | Resolution::Edited);
         if should_send && self.read(|s| s.staged.is_legacy_unplanned(id)) {
             return Ok(ResolveOutcome::Conflict(json!({

@@ -56,6 +56,8 @@ pub(crate) static MERGED: &[Merged] = &[
             ("key", "browser_key"),
             ("back", "browser_back"),
             ("screenshot", "browser_screenshot"),
+            ("network_log", "browser_network_log"),
+            ("downloads", "browser_downloads"),
         ],
         signed_in: &[
             ("navigate", "browser_as_navigate"),
@@ -67,6 +69,9 @@ pub(crate) static MERGED: &[Merged] = &[
             ("key", "browser_as_key"),
             ("back", "browser_as_back"),
             ("screenshot", "browser_as_screenshot"),
+            ("network_log", "browser_as_network_log"),
+            ("downloads", "browser_as_downloads"),
+            ("upload", "browser_as_upload"),
             ("sign_in", "browser_sign_in"),
         ],
     },

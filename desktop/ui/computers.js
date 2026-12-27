@@ -218,7 +218,7 @@ function chooseReset() {
 }
 
 async function showComputer(main, id, tab) {
-  const hash = location.hash, base = `/v1/computers/${enc(id)}`, TABS = [["screen", "Screen"], ["files", "Files"], ["apps", "Apps"], ["activity", "Activity"]];
+  const hash = location.hash, base = `/v1/computers/${enc(id)}`, TABS = [["screen", "Screen"], ["files", "Files"], ["apps", "Apps"], ["skills", "Skills"], ["activity", "Activity"]];
   const c = await Server.computers.get(id);
   if (!stillAt(hash)) return;
   // Opening it is a use, and any use wakes it: there is no Start button
@@ -250,12 +250,32 @@ async function showComputer(main, id, tab) {
   };
   if (tab === "files") return computerFiles(body, id, base, hash);
   if (tab === "apps") { body.innerHTML = computerApps(c); return; }
+  if (tab === "skills") return computerSkills(body, id, hash);
   if (tab === "activity") {
     const { activity } = await Server.computers.activity(id);
     body.innerHTML = activity.length ? `<table class="t"><tbody>${[...activity].reverse().map(a => `<tr><td>${esc(a.what)}</td><td class="small faint">${esc(a.who)}</td><td class="small faint n">${esc(when(a.at))}</td></tr>`).join("")}</tbody></table>` : `<p class="empty">Nothing has happened on this computer yet.</p>`;
     return;
   }
   computerScreen(body, c, hash, { onState: restate });
+}
+
+function computerSkills(body, id, hash) {
+  const draw = async () => {
+    let skills = [];
+    try { ({ skills = [] } = await Server.computers.skills(id)); } catch (e) { body.innerHTML = `<p class="muted">${esc(e.message)}</p>`; return; }
+    if (!stillAt(hash)) return;
+    body.innerHTML = skills.length
+      ? `<table class="t"><thead><tr><th>Skill</th><th>Version</th><th>Entrypoint</th><th></th></tr></thead><tbody>${skills.map(s => `<tr data-skill="${esc(s.name)}"><td>${esc(s.name)}${s.description ? `<div class="small muted">${esc(s.description)}</div>` : ""}</td><td class="n">${esc(s.version || "—")}</td><td class="small faint">${esc(s.entrypoint || s.path)}</td><td><button class="link danger" data-remove-skill="${esc(s.name)}">Remove</button></td></tr>`).join("")}</tbody></table>`
+      : `<p class="empty">No saved skills on this computer yet.</p>`;
+  };
+  body.onclick = async e => {
+    const btn = e.target.closest("[data-remove-skill]");
+    if (!btn) return;
+    const name = btn.dataset.removeSkill;
+    if (!await ask(`Remove saved skill "${name}" from this computer?`, "Remove")) return;
+    try { await Server.computers.removeSkill(id, name); toast("Skill removed."); draw(); } catch (err) { toast(err.message); }
+  };
+  draw();
 }
 
 /**

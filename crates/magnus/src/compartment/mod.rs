@@ -47,7 +47,7 @@ fn research_title(query: &str) -> String {
 }
 
 /// Tools admitted in an `OpenWeb` compartment (full autonomous public browsing & search).
-const OPEN_WEB_TOOLS: [&str; 11] = [
+const OPEN_WEB_TOOLS: [&str; 13] = [
     "web_search",
     "web_fetch",
     "browser_navigate",
@@ -59,6 +59,8 @@ const OPEN_WEB_TOOLS: [&str; 11] = [
     "browser_snapshot",
     "browser_screenshot",
     "browser_back",
+    "browser_network_log",
+    "browser_downloads",
 ];
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,8 +142,19 @@ pub(crate) fn open_web_tools(has_search: bool, has_browser: bool) -> Vec<String>
         tools.push("web_search".to_string());
     }
     if has_browser {
-        for t in ["browser_navigate", "browser_click", "browser_type", "browser_select", "browser_scroll", "browser_key", "browser_snapshot", "browser_screenshot", "browser_back"]
-        {
+        for t in [
+            "browser_navigate",
+            "browser_click",
+            "browser_type",
+            "browser_select",
+            "browser_scroll",
+            "browser_key",
+            "browser_snapshot",
+            "browser_screenshot",
+            "browser_back",
+            "browser_network_log",
+            "browser_downloads",
+        ] {
             tools.push(t.to_string());
         }
     }
