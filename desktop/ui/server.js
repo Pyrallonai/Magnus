@@ -138,7 +138,7 @@ const Server = (() => {
       resolve: (id, body) => post(`/v1/staged/${enc(id)}`, body),
       /** Execute a checked command on a conditional planned send. @param {Id} id @param {{command_id: string, expected_revision: number, operation: "approve"|"renew_verification"|"authorize_unconditional"|"cancel"}} body */
       condition: (id, body) => post(`/v1/staged/${enc(id)}/condition`, body),
-      /** Cancel or send immediately during a standing-mandate undo grace window. @param {Id} id @param {{command_id: string, expected_revision: number, operation: "cancel"|"send_now"}} body */
+      /** Cancel, edit, or send immediately during a standing-mandate undo grace window. @param {Id} id @param {{command_id: string, expected_revision: number, operation: "cancel"|"send_now"|"edit", edited_input?: Record<string, any>}} body */
       grace: (id, body) => post(`/v1/staged/${enc(id)}/grace`, body),
     },
 

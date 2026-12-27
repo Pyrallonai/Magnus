@@ -196,13 +196,15 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": 
         }),
         getOpenWork: async id => {
           fetchedDetail = id;
-          return { id, revision: 2, evidence_refs: ["art_1"], dependent_operations: [] };
+          return { id, revision: 2, evidence: ["art_1"], dependent_operations: [] };
         },
         commitments: async () => ({ commitments: [] }),
       },
       rules: { suggestions: async () => ({ suggestions: [] }) },
     },
   });
+  const detailPane = { hidden: true, textContent: "" };
+  main.querySelector = () => detailPane;
   vm.runInContext(`${read("briefing-card.js")}\n${read("nova-pages.js")}\nthis.NovaPages = NovaPages;`, ctx);
   await ctx.NovaPages.showBriefing(main);
   assert.match(html, /4 of 5 completed hands-free/, "ECR card must read autonomous_completed_objectives and completed_objectives");
@@ -213,6 +215,58 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": 
   const detBtn = { dataset: { owDetails: "ow_1" }, closest: q => (q === "[data-ow-details]" ? detBtn : null) };
   await main.onclick({ target: detBtn });
   assert.equal(fetchedDetail, "ow_1", "Details click invokes Server.memory.getOpenWork");
+  assert.match(detailPane.textContent, /1 evidence ref/, "Details pane must count detail.evidence");
+}
+
+// 5. Pending grace-window card exposes Edit & Save edit (`GraceOp::Edit`) and dispatches edited_input.
+{
+  const graceCalls = [];
+  const inboxSrc = read("app-inbox.js");
+  const stagedFn = inboxSrc.match(/function stagedDraftCard\(st\) \{[\s\S]*?\n\}/)?.[0];
+  const planLineFn = inboxSrc.match(/function planLine\(st\) \{[\s\S]*?\n\}/)?.[0];
+  const ctx = vm.createContext({
+    esc,
+    when: () => "just now",
+    toast: () => {},
+    refresh: async () => {},
+    Server: {
+      staged: {
+        grace: async (id, body) => {
+          graceCalls.push({ id, body });
+          return { id, operation: body.operation, outcome: "edited", restaged_id: "st_restaged_1" };
+        },
+      },
+    },
+  });
+  vm.runInContext(`${read("briefing-card.js")}\n${planLineFn}\n${stagedFn}\nthis.BriefingCard = BriefingCard; this.stagedDraftCard = stagedDraftCard;`, ctx);
+  const html = ctx.stagedDraftCard({
+    id: "st_grace_edit",
+    app: "google",
+    app_title: "Gmail",
+    tool: "google__send_draft",
+    sentence: "Send email to bob@acme.com",
+    input: { to: "bob@acme.com", body: "Initial body" },
+    grace: { state: "pending_grace", revision: 3, dispatch_at: "2026-12-27T21:00:00Z" },
+    created_at: "2026-12-27T20:55:00Z",
+  });
+  assert.match(html, /data-grace-op="edit"/, "pending grace card renders Save edit button");
+  assert.match(html, /Edit & hold for review/, "pending grace card exposes editable fields");
+
+  const cardEl = {
+    querySelectorAll: sel => (sel === "[data-staged-field]" ? [{ dataset: { stagedField: "body", orig: "Initial body" }, value: "Edited body" }] : []),
+  };
+  const editBtn = {
+    dataset: { id: "st_grace_edit", graceOp: "edit", rev: "3" },
+    disabled: false,
+    closest: sel => (sel === "button[data-grace-op]" ? editBtn : sel === "[data-staged]" ? cardEl : null),
+  };
+  const handled = await ctx.BriefingCard.resolveStagedClick({ target: editBtn }, cardEl);
+  assert.equal(handled, true);
+  assert.equal(graceCalls.length, 1);
+  assert.equal(graceCalls[0].id, "st_grace_edit");
+  assert.equal(graceCalls[0].body.operation, "edit");
+  assert.equal(graceCalls[0].body.expected_revision, 3);
+  assert.deepEqual(JSON.parse(JSON.stringify(graceCalls[0].body.edited_input)), { body: "Edited body" });
 }
 
 console.log("briefing-and-staged-edit-check: ok");

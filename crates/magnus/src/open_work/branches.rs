@@ -49,6 +49,12 @@ pub struct BranchRecord {
     pub budget_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub failure_reason: Option<String>,
+    /// Event seq storing the erasable branch label in `public.content["what"]`.
+    #[serde(skip)]
+    pub(crate) label_seq: Option<i64>,
+    /// Event seq storing the erasable branch failure reason in `public.content["reason"]`.
+    #[serde(skip)]
+    pub(crate) failure_seq: Option<i64>,
 }
 
 /// Originating chat channel metadata bound to an `open_work::Item` so inbound
@@ -64,6 +70,24 @@ pub struct ChannelOrigin {
     pub thread: Option<String>,
     #[serde(default)]
     pub quiet: bool,
+}
+
+/// Clone `branches` with `label` and `failure_reason` hydrated from owner-scoped
+/// recalled content (`Words`), preserving labels/reasons across restart replays.
+pub(super) fn hydrated_branches(branches: &[BranchRecord], w: &super::tool::Words) -> Vec<BranchRecord> {
+    branches
+        .iter()
+        .map(|b| {
+            let mut out = b.clone();
+            if let Some(label) = w.branch_labels.get(&b.branch_id).filter(|s| !s.is_empty()) {
+                out.label = label.clone();
+            }
+            if let Some(reason) = w.branch_failures.get(&b.branch_id).filter(|s| !s.is_empty()) {
+                out.failure_reason = Some(reason.clone());
+            }
+            out
+        })
+        .collect()
 }
 
 /// Derive `Item::status` accounting for concurrent branches:
@@ -102,7 +126,7 @@ pub(super) fn recompute_status_with_branches(item: &mut Item) {
 }
 
 /// Apply a branch or channel-binding `WorkOp` to `item`. Returns `true` if handled.
-pub(super) fn apply_branch_op(item: &mut Item, op: &WorkOp, what: &str, reason: &str) -> bool {
+pub(super) fn apply_branch_op(item: &mut Item, seq: i64, op: &WorkOp, what: &str, reason: &str) -> bool {
     match op {
         WorkOp::SpawnBranch { branch_id, task_id, run_id, budget_usd } => {
             let label = if what.trim().is_empty() { branch_id.clone() } else { what.trim().to_string() };
@@ -113,6 +137,8 @@ pub(super) fn apply_branch_op(item: &mut Item, op: &WorkOp, what: &str, reason: 
                 existing.budget_usd = budget_usd.or(existing.budget_usd);
                 existing.status = BranchStatus::Active;
                 existing.failure_reason = None;
+                existing.label_seq = Some(seq);
+                existing.failure_seq = None;
             } else if item.branches.len() < MAX_BRANCHES_PER_WORK {
                 item.branches.push(BranchRecord {
                     branch_id: branch_id.clone(),
@@ -124,6 +150,8 @@ pub(super) fn apply_branch_op(item: &mut Item, op: &WorkOp, what: &str, reason: 
                     evidence_refs: Vec::new(),
                     budget_usd: *budget_usd,
                     failure_reason: None,
+                    label_seq: Some(seq),
+                    failure_seq: None,
                 });
             }
             if let Some(rid) = run_id {
@@ -155,6 +183,7 @@ pub(super) fn apply_branch_op(item: &mut Item, op: &WorkOp, what: &str, reason: 
                 b.status = BranchStatus::Failed;
                 b.blocker_request_id = None;
                 b.failure_reason = (!reason.trim().is_empty()).then(|| reason.trim().to_string());
+                b.failure_seq = Some(seq);
             }
             recompute_status_with_branches(item);
             true

@@ -138,7 +138,7 @@ fn item_view(s: &crate::state::State, i: &Item, w: &super::tool::Words) -> Value
         "task": i.task,
         "current_attempt": i.woken_runs.last().cloned().unwrap_or_else(|| i.run.clone()),
         "dependent_operations": waits,
-        "branches": i.branches,
+        "branches": super::branches::hydrated_branches(&i.branches, w),
         "channel_origin": i.channel_origin,
         "evidence": i.evidence_refs,
         "next_eligible_at": next_eligible_at,

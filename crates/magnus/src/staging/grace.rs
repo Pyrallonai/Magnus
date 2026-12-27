@@ -477,6 +477,7 @@ impl Kernel {
             WriteOutcome::Replayed(AfterCommit::Done(v)) | WriteOutcome::Committed { receipt: AfterCommit::Done(v), .. } => Ok(GraceCommandResult::Ok(v)),
             WriteOutcome::Committed { receipt: AfterCommit::DispatchNow { item, reservation_id, operation_id, generation, mandate_rule_id }, .. }
             | WriteOutcome::Replayed(AfterCommit::DispatchNow { item, reservation_id, operation_id, generation, mandate_rule_id }) => {
+                let resv_id = reservation_id.clone();
                 let binding = DispatchBinding { staged_id: item.id.clone(), reservation_id, operation_id, generation, account_slot: None, connection_generation: None };
                 match Box::pin(self.send_staged_authorized(&item, &by, StagedAuth::ScopedReservation(binding))).await? {
                     Sent::Done => {
@@ -492,7 +493,23 @@ impl Kernel {
                         self.emit("kernel", Ev::Staged(Change::Resolved { id: item.id.clone(), outcome: Resolution::Edited, by: by.clone(), grant_id: None })).await?;
                         Ok(GraceCommandResult::Ok(json!({ "id": item.id, "operation": "send_now", "outcome": Resolution::Edited, "sent": false, "staged_again": again })))
                     }
-                    Sent::NotDone(why) => Ok(GraceCommandResult::Ok(json!({ "id": item.id, "operation": "send_now", "sent": false, "executed": false, "why": why }))),
+                    Sent::NotDone(why) => {
+                        let unresolved = self.read(|s| s.staged.get(&item.id).is_some_and(|cur| is_dispatch_unresolved(s, cur)));
+                        if !unresolved {
+                            let _ = self
+                                .emit(
+                                    "kernel",
+                                    Ev::Staged(Change::ReservationCancelled {
+                                        id: item.id.clone(),
+                                        reservation_id: resv_id,
+                                        reason: format!("dispatch_failed: {why}"),
+                                        at: Utc::now(),
+                                    }),
+                                )
+                                .await;
+                        }
+                        Ok(GraceCommandResult::Ok(json!({ "id": item.id, "operation": "send_now", "sent": false, "executed": false, "why": why })))
+                    }
                 }
             }
         }

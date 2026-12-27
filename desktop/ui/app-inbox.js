@@ -555,6 +555,7 @@ function stagedDraftCard(st) {
     ? (grace.state === "dispatch_unresolved"
       ? `<button type="button" data-grace-op="cancel" data-id="${esc(st.id)}" data-rev="${rev}">Cancel pending</button>`
       : `<button type="button" class="primary" data-grace-op="send_now" data-id="${esc(st.id)}" data-rev="${rev}">Send now</button>
+         ${fieldsHtml ? `<button type="button" data-grace-op="edit" data-id="${esc(st.id)}" data-rev="${rev}">Save edit</button>` : ""}
          <button type="button" data-grace-op="cancel" data-id="${esc(st.id)}" data-rev="${rev}">Cancel send</button>`)
     : null;
   const condButtons = cond
@@ -590,13 +591,14 @@ function stagedDraftCard(st) {
   const hintLine = hint
     ? `<p class="small muted" data-staged-hint>Sent unedited ${esc(String(hint.streak))} times to ${esc(hint.destination)} — ready for a standing rule with a 5-minute undo window.</p>`
     : "";
+  const canEdit = fieldsHtml && !approved && (!grace || grace.state !== "dispatch_unresolved");
   return `<article class="card item" data-staged="${esc(st.id)}">
     <div class="spread"><span class="kind">${grace ? "Scheduled send (undo window)" : plan ? "Planned send" : "Staged draft"} · ${esc(st.app_title || st.app)}${st.account ? ` · ${esc(st.account)}` : ""}</span><span class="small faint">${esc(when(st.created_at))}</span></div>
     <p class="ask-sentence">${esc(st.sentence || st.tool)}</p>
     ${plan ? `<p class="small" data-staged-plan>${esc(planLine(st))}</p>` : ""}
     ${graceLine}
     ${hintLine}
-    ${fieldsHtml && !approved && !grace ? `<details class="ask-edit" data-staged-edit><summary class="small">${plan ? "Edit before approving" : "Edit draft before sending"}</summary><div class="stack" style="margin-top:6px">${fieldsHtml}</div></details>` : ""}
+    ${canEdit ? `<details class="ask-edit" data-staged-edit><summary class="small">${grace ? "Edit & hold for review" : plan ? "Edit before approving" : "Edit draft before sending"}</summary><div class="stack" style="margin-top:6px">${fieldsHtml}</div></details>` : ""}
     <div class="row" style="margin-top:8px;flex-wrap:wrap">
       ${buttons}
     </div>

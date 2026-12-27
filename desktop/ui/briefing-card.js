@@ -140,14 +140,30 @@ const BriefingCard = (() => {
     const graceBtn = /** @type {?HTMLButtonElement} */ (t?.closest?.("button[data-grace-op]") || null);
     if (graceBtn) {
       const stId = graceBtn.dataset.id || "";
-      const op = /** @type {"cancel"|"send_now"} */ (graceBtn.dataset.graceOp || "cancel");
+      const op = /** @type {"cancel"|"send_now"|"edit"} */ (graceBtn.dataset.graceOp || "cancel");
       const rev = Number(graceBtn.dataset.rev || "0");
+      /** @type {Record<string, any>} */
+      const payload = { command_id: `ui_grace_${stId}_${op}_${Date.now()}`, expected_revision: rev, operation: op };
+      if (op === "edit") {
+        const card = graceBtn.closest?.("[data-staged]") || root;
+        /** @type {Record<string, string>} */
+        const edited = {};
+        for (const el of card.querySelectorAll?.("[data-staged-field]") || []) {
+          const inp = /** @type {HTMLInputElement|HTMLTextAreaElement} */ (el);
+          const k = inp.dataset.stagedField;
+          if (k && inp.value !== (inp.dataset.orig ?? "")) edited[k] = inp.value;
+        }
+        if (!Object.keys(edited).length) {
+          if (typeof toast === "function") toast("Change a field first to edit.");
+          return true;
+        }
+        payload.edited_input = edited;
+      }
       graceBtn.disabled = true;
       try {
-        const command_id = `ui_grace_${stId}_${op}_${Date.now()}`;
-        const res = await Server.staged.grace(stId, { command_id, expected_revision: rev, operation: op });
+        const res = await Server.staged.grace(stId, payload);
         if (typeof toast === "function") {
-          toast(op === "cancel" ? "Scheduled send cancelled." : res?.executed ? "Sent now." : (res?.why || "Updated."));
+          toast(op === "cancel" ? "Scheduled send cancelled." : op === "edit" ? "Saved edit and held for review." : res?.executed ? "Sent now." : (res?.why || "Updated."));
         }
         if (typeof refresh === "function") await refresh();
         if (after) await after();

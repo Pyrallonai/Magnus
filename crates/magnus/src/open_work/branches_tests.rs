@@ -165,3 +165,99 @@ async fn cross_channel_binding_attaches_channel_origin_and_wakes_open_work() {
     assert_eq!(item.channel_origin.as_ref().and_then(|c| c.thread.as_deref()), Some("thr_slack_1"));
     srv.done().await;
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn branch_content_survives_restart_without_overwriting_parent_what() {
+    let srv = crate::admin_app::tests::server_with("", |_| axum::Router::new()).await;
+    srv.k
+        .emit(
+            "kernel",
+            Ev::OpenWork(Change::CommandApplied(Box::new(CommandApplied {
+                v: 1,
+                id: "ow_rec".into(),
+                person: "mo".into(),
+                run: Some("r_rec".into()),
+                command_id: "cmd_rec_1".into(),
+                command_digest: "d_rec_1".into(),
+                expected_revision: 0,
+                resulting_revision: 1,
+                operation: WorkOp::Create {
+                    goal_ref: Some("t_rec".into()),
+                    task: Some("t_rec".into()),
+                    thread: None,
+                    label: Label::PRINCIPAL,
+                    max_lineage_usd: Some(5.0),
+                    channel_origin: None,
+                },
+                what: "Close Q4 books".into(),
+                waiting_from: String::new(),
+                note: String::new(),
+                reason: String::new(),
+                blocker_summary: String::new(),
+            }))),
+        )
+        .await
+        .unwrap();
+    srv.k
+        .emit(
+            "kernel",
+            Ev::OpenWork(Change::CommandApplied(Box::new(CommandApplied {
+                v: 1,
+                id: "ow_rec".into(),
+                person: "mo".into(),
+                run: Some("r_rec".into()),
+                command_id: "cmd_rec_2".into(),
+                command_digest: "d_rec_2".into(),
+                expected_revision: 1,
+                resulting_revision: 2,
+                operation: WorkOp::SpawnBranch { branch_id: "b_deck".into(), task_id: None, run_id: None, budget_usd: Some(1.0) },
+                what: "Draft board deck".into(),
+                waiting_from: String::new(),
+                note: String::new(),
+                reason: String::new(),
+                blocker_summary: String::new(),
+            }))),
+        )
+        .await
+        .unwrap();
+    srv.k
+        .emit(
+            "kernel",
+            Ev::OpenWork(Change::CommandApplied(Box::new(CommandApplied {
+                v: 1,
+                id: "ow_rec".into(),
+                person: "mo".into(),
+                run: Some("r_rec".into()),
+                command_id: "cmd_rec_3".into(),
+                command_digest: "d_rec_3".into(),
+                expected_revision: 2,
+                resulting_revision: 3,
+                operation: WorkOp::FailBranch { branch_id: "b_deck".into() },
+                what: String::new(),
+                waiting_from: String::new(),
+                note: String::new(),
+                reason: "Spreadsheet export timed out".into(),
+                blocker_summary: String::new(),
+            }))),
+        )
+        .await
+        .unwrap();
+
+    // Simulate stripped restart replay where in-memory branch text is cleared to branch_id/None.
+    let mut item = srv.k.read(|s| s.open_work.get("ow_rec").cloned()).unwrap();
+    item.branches[0].label = "b_deck".into();
+    item.branches[0].failure_reason = None;
+    let words = srv.k.open_work_words("mo", std::slice::from_ref(&item)).await.unwrap();
+    let w = words.get("ow_rec").expect("recalled words");
+    assert_eq!(w.what, "Close Q4 books", "spawning a branch must never overwrite parent objective title");
+    let hydrated = hydrated_branches(&item.branches, w);
+    assert_eq!(hydrated[0].label, "Draft board deck", "branch label must hydrate from public.content after restart");
+    assert_eq!(hydrated[0].failure_reason.as_deref(), Some("Spreadsheet export timed out"), "branch failure reason must hydrate from public.content after restart");
+
+    // Verify full HTTP view returns the exact hydrated parent + branch fields.
+    let view = srv.k.open_work_one_json("mo", "ow_rec").await.unwrap().expect("item view");
+    assert_eq!(view["what"], "Close Q4 books");
+    assert_eq!(view["branches"][0]["label"], "Draft board deck");
+    assert_eq!(view["branches"][0]["failure_reason"], "Spreadsheet export timed out");
+    srv.done().await;
+}

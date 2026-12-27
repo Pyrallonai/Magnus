@@ -17,11 +17,13 @@ pub(crate) struct Words {
     pub waiting_from: String,
     pub note: String,
     pub blocker_summary: String,
+    pub branch_labels: HashMap<String, String>,
+    pub branch_failures: HashMap<String, String>,
 }
 
-fn words_of(seqs: &[i64], content: &HashMap<i64, Value>) -> Words {
+fn words_of(item: &Item, content: &HashMap<i64, Value>) -> Words {
     let mut w = Words::default();
-    for seq in seqs {
+    for seq in &item.seqs {
         if let Some(c) = content.get(seq) {
             if let Some(s) = c["what"].as_str().filter(|s| !s.is_empty()) {
                 w.what = s.to_string();
@@ -37,6 +39,18 @@ fn words_of(seqs: &[i64], content: &HashMap<i64, Value>) -> Words {
             }
             if let Some(s) = c["blocker_summary"].as_str().filter(|s| !s.is_empty()) {
                 w.blocker_summary = s.to_string();
+            }
+        }
+    }
+    for b in &item.branches {
+        if let Some(seq) = b.label_seq {
+            if let Some(s) = content.get(&seq).and_then(|c| c["what"].as_str()).filter(|s| !s.is_empty()) {
+                w.branch_labels.insert(b.branch_id.clone(), s.to_string());
+            }
+        }
+        if let Some(seq) = b.failure_seq {
+            if let Some(s) = content.get(&seq).and_then(|c| c["reason"].as_str()).filter(|s| !s.is_empty()) {
+                w.branch_failures.insert(b.branch_id.clone(), s.to_string());
             }
         }
     }
@@ -83,14 +97,24 @@ pub(crate) fn line(i: &Item, w: Option<&Words>) -> String {
 }
 
 impl Kernel {
-    /// Recall items' words for their owner through the content wall.
+    /// Recall items' words and branch labels/failure reasons for their owner through the content wall.
     pub(crate) async fn open_work_words(&self, person: &str, items: &[Item]) -> anyhow::Result<HashMap<String, Words>> {
-        let seqs: Vec<i64> = items.iter().flat_map(|i| i.seqs.iter().copied()).collect();
+        let mut seqs: Vec<i64> = items.iter().flat_map(|i| i.seqs.iter().copied()).collect();
+        for i in items {
+            for b in &i.branches {
+                if let Some(s) = b.label_seq {
+                    seqs.push(s);
+                }
+                if let Some(s) = b.failure_seq {
+                    seqs.push(s);
+                }
+            }
+        }
         if seqs.is_empty() {
             return Ok(HashMap::new());
         }
         let content = self.recall.content(person, &seqs).await?;
-        Ok(items.iter().map(|i| (i.id.clone(), words_of(&i.seqs, &content))).collect())
+        Ok(items.iter().map(|i| (i.id.clone(), words_of(i, &content))).collect())
     }
 
     /// Open-work context block for a run: factual records only, no prescriptive instructions.

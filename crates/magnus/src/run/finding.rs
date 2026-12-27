@@ -260,7 +260,7 @@ mod tests {
         }
         let browser = actions::merge(groups_found(&words_of("browser"), 1, all.clone()));
         let b = browser.iter().find(|t| t.name == "browser").map(|t| t.input_schema["properties"]["action"]["enum"].clone());
-        assert_eq!(b, Some(json!(["navigate", "snapshot", "click", "type", "select", "scroll", "key", "back", "screenshot", "sign_in"])));
+        assert_eq!(b, Some(json!(["navigate", "snapshot", "click", "type", "select", "scroll", "key", "back", "screenshot", "network_log", "downloads", "upload", "sign_in"])));
         assert_eq!(group("browser_as_click"), Some("browser"));
         assert_eq!(group("browser_sign_in"), Some("browser"));
         assert_eq!(group("computer_click"), Some("computer"));

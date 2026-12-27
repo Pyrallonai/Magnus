@@ -276,7 +276,7 @@ const NovaPages = (() => {
           try {
             const detail = await Server.memory.getOpenWork(wid);
             if (pane) {
-              const evs = Array.isArray(detail.evidence_refs) ? detail.evidence_refs.length : 0;
+              const evs = Array.isArray(detail.evidence) ? detail.evidence.length : 0;
               const deps = Array.isArray(detail.dependent_operations) ? detail.dependent_operations.length : 0;
               pane.textContent = `Rev ${detail.revision ?? 0} · ${evs} evidence ref${evs === 1 ? "" : "s"} · ${deps} active wait${deps === 1 ? "" : "s"}`;
               pane.hidden = false;

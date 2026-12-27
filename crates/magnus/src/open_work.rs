@@ -558,6 +558,12 @@ impl Ledger {
                         i.blocks_all_branches = false;
                         i.woken.clear();
                         i.woken_runs.clear();
+                        for b in &mut i.branches {
+                            b.label = b.branch_id.clone();
+                            b.failure_reason = None;
+                            b.label_seq = None;
+                            b.failure_seq = None;
+                        }
                         i.seqs = vec![seq];
                         i.recompute_open_status();
                     }
@@ -592,10 +598,7 @@ impl Ledger {
                         }
                     }
                     other => {
-                        if matches!(other, WorkOp::SpawnBranch { .. } | WorkOp::FailBranch { .. }) {
-                            i.seqs.push(seq);
-                        }
-                        let _ = branches::apply_branch_op(i, other, &cmd.what, &cmd.reason);
+                        let _ = branches::apply_branch_op(i, seq, other, &cmd.what, &cmd.reason);
                     }
                 }
                 i.changed = at;

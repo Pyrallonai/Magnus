@@ -299,10 +299,7 @@ impl Ledger {
     }
 
     pub(crate) fn has_active_grace_for_rule(&self, rule_id: &str) -> bool {
-        self.items.values().any(|i| {
-            i.resolution.is_none()
-                && i.reservation.as_ref().is_some_and(|r| !r.cancelled && !r.consumed && r.dispatch_at.is_some() && r.mandate_rule_id.as_deref() == Some(rule_id))
-        })
+        self.items.values().any(|i| i.resolution.is_none() && i.reservation.as_ref().is_some_and(|r| !r.cancelled && r.mandate_rule_id.as_deref() == Some(rule_id)))
     }
 
     pub fn apply(&mut self, c: &Change) {
