@@ -35,7 +35,7 @@
 set -eu
 cd "$(dirname "$0")/.."
 
-all="autonomy injection update evidence invariants kill_switch_computer desktop_look agency_observation agency_dispatch agency_conditions agency_delivery agency_recovery approved_plans open_work new_items brokered_watch"
+all="autonomy injection update evidence invariants kill_switch_computer desktop_look agency_observation agency_dispatch agency_conditions agency_delivery agency_recovery approved_plans open_work new_items brokered_watch ecr_benchmark"
 named="$all contracts desktop_screens"
 suites=${*:-$all}
 for s in $suites; do

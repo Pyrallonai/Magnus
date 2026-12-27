@@ -430,6 +430,11 @@ impl Ledger {
     pub fn open_for(&self, person: &str) -> Vec<&StagedItem> {
         self.items.values().filter(|i| i.person == person && i.resolution.is_none()).collect()
     }
+
+    /// Every staged item across all people (open and resolved).
+    pub fn all(&self) -> impl Iterator<Item = &StagedItem> {
+        self.items.values()
+    }
 }
 
 /// Unstageable tool name substrings: permanent deletes, permission/visibility

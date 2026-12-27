@@ -596,6 +596,11 @@ impl Ledger {
     pub fn of<'a>(&'a self, person: &'a str) -> impl Iterator<Item = &'a Item> + 'a {
         self.items.values().filter(move |i| i.person == person)
     }
+
+    /// Every item across all people (for aggregate privacy-preserving telemetry).
+    pub fn all(&self) -> impl Iterator<Item = &Item> {
+        self.items.values()
+    }
 }
 
 /// Read an item's status word from a JSON value when rendering historical payloads.

@@ -84,6 +84,22 @@ pub struct RoiReport {
     pub estimated_hours_saved: f64,
     pub estimated_value_usd: f64,
     pub net_roi_multiple: Option<f64>,
+    #[serde(default)]
+    pub cache_read_tokens: u64,
+    #[serde(default)]
+    pub cache_write_tokens: u64,
+    #[serde(default)]
+    pub cache_hit_ratio_pct: f64,
+    #[serde(default)]
+    pub objectives_total: usize,
+    #[serde(default)]
+    pub objectives_completed: usize,
+    #[serde(default)]
+    pub objectives_autonomous_completed: usize,
+    #[serde(default)]
+    pub ecr_pct: f64,
+    #[serde(default)]
+    pub false_stop_rate_pct: f64,
 }
 
 pub(super) fn routes() -> Router<Arc<Kernel>> {
@@ -234,6 +250,7 @@ pub fn compute(k: &Kernel, month: &str, hourly_rate_usd: f64, minutes_per_task: 
         let estimated_hours_saved = round2(raw_hours);
         let estimated_value_usd = round2(raw_hours * hourly_rate_usd);
         let net_roi_multiple = (spent.total_usd > 0.0).then(|| round2(estimated_value_usd / spent.total_usd));
+        let win = crate::telemetry::aggregate_for_window(s, start, end, Utc::now());
 
         RoiReport {
             month: month.to_string(),
@@ -273,6 +290,14 @@ pub fn compute(k: &Kernel, month: &str, hourly_rate_usd: f64, minutes_per_task: 
             estimated_hours_saved,
             estimated_value_usd,
             net_roi_multiple,
+            cache_read_tokens: win.cache_read_tokens,
+            cache_write_tokens: win.cache_write_tokens,
+            cache_hit_ratio_pct: win.cache_hit_ratio_pct,
+            objectives_total: win.objectives_total,
+            objectives_completed: win.objectives_completed,
+            objectives_autonomous_completed: win.objectives_autonomous_completed,
+            ecr_pct: win.ecr_pct,
+            false_stop_rate_pct: win.false_stop_rate_pct,
         }
     }))
 }
