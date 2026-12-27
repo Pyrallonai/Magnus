@@ -133,10 +133,11 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
     // Workload 5: triggers an approval or staged send requiring 1 owner action.
     let t5 = alice.submit("ECR-W5: notify partner by email").await;
     let st5 = alice.wait_status(&t5, &["completed", "suspended"]).await;
-    if st5 == "suspended" {
-        let (_, inbox) = alice.get("/v1/inbox").await;
-        if let Some(id) = inbox["items"].as_array().and_then(|a| a.iter().find(|i| i["resolution"].is_null())).and_then(|i| i["id"].as_str()) {
-            let _ = alice.post(&format!("/v1/inbox/{id}"), json!({ "decision": "approve", "scope": "once" })).await;
+    if st5["status"] == "suspended" {
+        let items = alice.inbox().await;
+        if let Some(id) = items.iter().find(|i| i["resolution"].is_null()).and_then(|i| i["id"].as_str()) {
+            let resp = alice.respond(id, json!({ "decision": "approve", "scope": "once" })).await;
+            assert!(resp.is_success(), "approve failed: {resp}");
         }
         alice.wait_status(&t5, &["completed"]).await;
     } else {
