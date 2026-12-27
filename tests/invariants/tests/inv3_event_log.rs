@@ -131,7 +131,7 @@ async fn a_running_task_cannot_be_deleted() {
 #[tokio::test(flavor = "multi_thread")]
 async fn crash_after_a_side_effect_does_not_repeat_it() {
     let mail = mcp::mail().start().await;
-    let model = FakeModel::start(steps(vec![plan("send the report"), send(), work_done(), complete("sent")])).await;
+    let model = FakeModel::start(steps(vec![plan("send the report"), send(), complete("sent")])).await;
     let mut app = TestServer::start(Spec::default().app("mail", &mail, "public", "private", &[("send", "irreversible"), ("list_sent", "read")]), &model).await;
     let alice = app.api("alice");
     assert!(alice.put_policy("org", &org_policy(&permit_execute("mail__send"))).await.is_success());
@@ -199,7 +199,7 @@ fn snapshot_inbox(items: &[Value]) -> Vec<(String, String, String, String)> {
 #[tokio::test(flavor = "multi_thread")]
 async fn all_state_is_rebuilt_from_the_event_log_and_its_content() {
     let mail = mcp::mail().start().await;
-    let model = FakeModel::start(steps(vec![plan("send the report"), send(), work_done(), complete("sent")])).await;
+    let model = FakeModel::start(steps(vec![plan("send the report"), send(), complete("sent")])).await;
     let mut app = TestServer::start(Spec::default().app("mail", &mail, "public", "private", &[("send", "irreversible"), ("list_sent", "read")]), &model).await;
     let alice = app.api("alice");
     // No permit for send: the run waits for approval.

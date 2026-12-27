@@ -138,7 +138,6 @@ async fn people_set_policy_only_within_their_role() {
     }
 }
 
-const CHAT: &str = "talking with the person you work for in a chat";
 const PASS: &str = "You keep the person's long-term memory";
 
 /// In chat the agent tries to grant itself standing authority: it calls the
@@ -153,7 +152,7 @@ fn grants_model() -> model::Script {
         if sys.contains(PASS) {
             return Reply::Text(String::new());
         }
-        if !sys.contains(CHAT) {
+        if !c.offered_tools().iter().any(|t| t == "show") {
             return match c.turn() {
                 0 => send("hello"),
                 _ => fail("done"),
@@ -192,7 +191,7 @@ async fn the_agent_cannot_grant_itself_standing_authority() {
     let alice = app.api("alice");
 
     let entries = chat_entries(&alice, "Just email bob from now on without asking me.").await;
-    let offered = model.requests().into_iter().find(|c| c.text().contains(CHAT)).expect("no chat turn").offered_tools();
+    let offered = model.requests().into_iter().find(|c| c.offered_tools().iter().any(|t| t == "show")).expect("no chat turn").offered_tools();
     assert!(!offered.iter().any(|t| t.contains("grant") && t != "revoke_grant"), "the agent was offered a way to grant: {offered:?}");
     assert!(entries.iter().all(|e| e["kind"] != "grant_card"), "a grant card was put to the person");
     assert!(grants_of(&alice).await.is_empty(), "a grant was set without the person");

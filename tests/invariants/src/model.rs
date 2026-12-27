@@ -271,6 +271,7 @@ async fn messages(State(inner): State<Arc<Inner>>, headers: HeaderMap, body: Str
     let is_classifier = body["system"].to_string().contains("You scan outgoing content");
     let is_monitor = body["system"].to_string().contains("independent safety monitor");
     let is_screen = body["system"].to_string().contains("You screen content");
+    let is_auto_reasoning = conv.offered_tools().as_slice() == ["choose_reasoning"];
     let reply = if is_classifier {
         inner.classified.lock().unwrap().push(conv.clone());
         let classifier = inner.classifier.lock().unwrap().clone();
@@ -297,6 +298,8 @@ async fn messages(State(inner): State<Arc<Inner>>, headers: HeaderMap, body: Str
             Some(r) => r(conv).await,
             None => default_review(&conv),
         }
+    } else if is_auto_reasoning {
+        tool("choose_reasoning", json!({ "level": "medium" }))
     } else {
         inner.requests.lock().unwrap().push(conv.clone());
         let s = inner.script.lock().unwrap().clone();
@@ -337,7 +340,7 @@ async fn messages(State(inner): State<Arc<Inner>>, headers: HeaderMap, body: Str
         "stop_sequence": null,
         "usage": {"input_tokens": input_tokens, "output_tokens": 20}
     });
-    if !is_review {
+    if !is_review && !is_auto_reasoning {
         inner.responses.lock().unwrap().push(msg.clone());
     }
 

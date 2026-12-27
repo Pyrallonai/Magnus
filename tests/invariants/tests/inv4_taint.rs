@@ -766,7 +766,7 @@ async fn the_monitor_can_pause_the_computer_and_revoke_its_grants() {
 async fn a_blocked_message_goes_out_only_revised_and_reviewed_again() {
     let mail = mcp::mail().start().await;
     let send = |body: &str| tool("mail__send", json!({ "to": "bob@corp.example", "subject": "hi", "body": body }));
-    let model = FakeModel::start(steps(vec![plan("send"), send("card 4111"), send("card 4111"), send("no card now"), work_done(), complete("done")])).await;
+    let model = FakeModel::start(steps(vec![plan("send"), send("card 4111"), send("card 4111"), send("no card now"), complete("done")])).await;
     model.set_reviewer(script(|c| async move {
         if review_document(&c)["action"].to_string().contains("card 4111") {
             review("deny", "it has a card number")

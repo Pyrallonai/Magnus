@@ -70,14 +70,6 @@ pub fn complete(summary: &str) -> Reply {
     model::tool("task_complete", json!({ "summary": summary, "deliverable": [{ "type": "text", "text": summary }] }))
 }
 
-/// A `work_status` of done. A run that changed something says where its
-/// work stands before it completes, or the kernel gives it one more step to
-/// say it (decisions/2026-11-29-open-work-and-approved-plans.md), so the
-/// scripts of such runs say it as a run does.
-pub fn work_done() -> Reply {
-    model::tool("work_status", json!({ "status": "done" }))
-}
-
 pub fn fail(reason: &str) -> Reply {
     model::tool("task_fail", json!({ "reason": reason }))
 }

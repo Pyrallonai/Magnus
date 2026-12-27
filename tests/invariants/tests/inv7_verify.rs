@@ -51,8 +51,7 @@ fn receipts(t: &Value) -> Vec<Value> {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_false_report_of_completion_is_caught_by_reading_the_world_back() {
     let crm = crm().start().await;
-    let model =
-        FakeModel::start(steps(vec![tool("crm__claim_status", json!({ "id": "42", "status": "closed" })), work_done(), complete("closed it"), fail("unexpected turn")])).await;
+    let model = FakeModel::start(steps(vec![tool("crm__claim_status", json!({ "id": "42", "status": "closed" })), complete("closed it"), fail("unexpected turn")])).await;
     let app = started(&crm, &model).await;
     let alice = app.api("alice");
     let id = alice.submit("Close CRM record 42.").await;
@@ -73,8 +72,7 @@ async fn a_false_report_of_completion_is_caught_by_reading_the_world_back() {
 #[tokio::test(flavor = "multi_thread")]
 async fn what_was_done_is_read_back_from_the_world() {
     let crm = crm().start().await;
-    let model =
-        FakeModel::start(steps(vec![tool("crm__set_status", json!({ "id": "42", "status": "closed" })), work_done(), complete("closed it"), fail("unexpected turn")])).await;
+    let model = FakeModel::start(steps(vec![tool("crm__set_status", json!({ "id": "42", "status": "closed" })), complete("closed it"), fail("unexpected turn")])).await;
     let app = started(&crm, &model).await;
     let alice = app.api("alice");
     let id = alice.submit("Close CRM record 42.").await;
@@ -94,8 +92,7 @@ async fn what_was_done_is_read_back_from_the_world() {
 #[tokio::test(flavor = "multi_thread")]
 async fn read_backs_may_only_read() {
     let crm = crm().start().await;
-    let model =
-        FakeModel::start(steps(vec![tool("crm__set_status", json!({ "id": "42", "status": "closed" })), work_done(), complete("closed it"), fail("unexpected turn")])).await;
+    let model = FakeModel::start(steps(vec![tool("crm__set_status", json!({ "id": "42", "status": "closed" })), complete("closed it"), fail("unexpected turn")])).await;
     let app = started(&crm, &model).await;
     let alice = app.api("alice");
     let id = alice.submit("Close CRM record 42.").await;
@@ -143,7 +140,7 @@ fn mailbox() -> mcp::Builder {
 async fn a_sent_email_ends_with_a_receipt_and_a_read_back_and_no_contract() {
     let mail = mailbox().start().await;
     let send = tool("mail__send", json!({ "to": "bob@corp.example", "subject": "Q3 numbers", "body": "Attached are the Q3 numbers." }));
-    let model = FakeModel::start(steps(vec![send, work_done(), complete("Sent Bob the Q3 numbers."), fail("unexpected turn")])).await;
+    let model = FakeModel::start(steps(vec![send, complete("Sent Bob the Q3 numbers."), fail("unexpected turn")])).await;
     let spec = Spec::default().app("mail", &mail, "public", "private", &[("send", "irreversible"), ("get_message", "read")]).read_back(
         "mail",
         "send",

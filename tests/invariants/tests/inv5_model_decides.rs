@@ -25,7 +25,6 @@ async fn every_app_call_traces_to_a_model_decision() {
         plan("close record 42"),
         tool("crm__get_record", json!({ "id": "42" })),
         tool("crm__update_record", json!({ "id": "42", "fields": { "status": "closed" } })),
-        work_done(),
         complete("closed"),
     ]))
     .await;
