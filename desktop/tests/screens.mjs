@@ -111,12 +111,15 @@ await step("browse, edit and bulk delete files", async () => {
 const composer = () => page.locator("#say");
 
 await step("use a shared project", async () => {
-  // A shared project is started from the sidebar's Projects group
-  // (eea5aa0); its conversation is the one chat view on the unified Stage,
-  // with no rail of its own (46d0dd8).
-  await page.getByRole("group", { name: "Projects" }).getByRole("link", { name: "Shared", exact: true }).click();
-  await page.locator("#shared-name").fill("Research");
-  await page.getByRole("button", { name: "Create" }).click();
+  // Projects live in one list (#/projects); a personal project becomes a
+  // shared project in place when people are added (decisions/2026-11-28-sharing-in-place.md).
+  await page.getByRole("group", { name: "Projects" }).getByRole("link", { name: "Projects", exact: true }).click();
+  await page.getByLabel("New project name").fill("Research");
+  await page.locator("[data-project-create]").getByRole("button", { name: "Create" }).click();
+  await page.locator("[data-project-share]").click();
+  await page.locator('dialog.share-dialog input[name="person"]').first().check();
+  await page.locator("dialog.share-dialog [data-share-go]").click();
+  await page.locator("[data-shared-project-page] .tlist a").first().click();
   await page.locator("#msg").fill("Hello everyone");
   await composer().getByRole("button", { name: "Send" }).click();
   await page.locator("#thread [data-entry]", { hasText: "Hello everyone" }).waitFor();
@@ -134,31 +137,26 @@ await step("whisper and share it", async () => {
 });
 
 await step("invite someone, and keep files and knowledge in a project", async () => {
-  // People are added from the conversation's Members chip, projects made
-  // from the one Ctrl+K palette, and a project's views are the links of the
-  // head's Workspace views menu (#/shared/:ws/p/:id/files, shown in stage
-  // themes): followed here as that menu does.
+  // People are added from the conversation's Members chip; files and
+  // knowledge live on the shared project's home (#/shared/:ws), reachable
+  // through the Ctrl+K command palette.
   await page.getByRole("button", { name: "Members and project settings" }).first().click();
   await page.getByLabel("Add collaborator by name or email").fill("newcomer@corp.example");
   await page.locator("[data-people-invite]").getByRole("button", { name: "Add", exact: true }).click();
   await page.locator("[data-invite-result]", { hasText: "Send them this link" }).waitFor();
   await page.keyboard.press("Control+K");
-  await page.locator("#workspace-query").fill("Launch");
-  await page.locator("#workspace-search").getByRole("option", { name: /^New project Launch/ }).click();
-  await page.waitForURL(/#\/shared\/[^/]+\/p\/[^/]+$/);
-  const project = await page.evaluate(() => location.hash);
-  const view = tab => go(`${project}/${tab}`);
-  await view("files");
-  await page.locator("[data-project-files]").setInputFiles({ name: "plan.txt", mimeType: "text/plain", buffer: Buffer.from("the plan") });
+  await page.locator("#workspace-query").fill("files, knowledge");
+  await page.locator("#workspace-search").getByRole("option", { name: /^Research: files, knowledge and instructions/ }).click();
+  await page.waitForURL(/#\/shared\/[^/]+$/);
+  await page.locator("[data-shared-upload]").setInputFiles({ name: "plan.txt", mimeType: "text/plain", buffer: Buffer.from("the plan") });
   const file = page.locator('[data-coedit-file="plan.txt"]');
   await file.waitFor();
-  await file.locator("[data-file-delete]").click();
+  await file.locator('[data-shared-file-del="plan.txt"]').click();
   await page.locator("dialog.ask").getByRole("button", { name: "Delete" }).click();
   await file.waitFor({ state: "detached" });
-  await view("knowledge");
   await page.getByLabel("Statement").fill("Fridays are for reviews");
   await page.locator("[data-new-entry]").getByRole("button", { name: "Add" }).click();
-  await page.locator("[data-entry]", { hasText: "Fridays" }).waitFor();
+  await page.locator("[data-shared-knowledge] [data-entry]", { hasText: "Fridays" }).waitFor();
 });
 
 await step("run agent-made html with no network", async () => {
@@ -175,7 +173,7 @@ await step("sign in through a secure card", async () => {
   const sent = [];
   await page.route("**/v1/identities/ident/secure-form", r => { sent.push(r.request().postDataJSON()); r.fulfill({ json: { filled: true } }); });
   await go("#/projects");
-  await page.getByRole("heading", { name: "Shared projects" }).waitFor();
+  await page.getByRole("heading", { name: "Projects", exact: true }).waitFor();
   await page.evaluate(() => {
     const item = { id: "sf", kind: "secure_form", status: "open", can_respond: true, summary: "Sign in", details: { identity: "ident", site: "example.test", password_field: "#p", username_field: "#u" } };
     App.inbox.push(item);
