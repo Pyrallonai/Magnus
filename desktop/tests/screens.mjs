@@ -113,13 +113,13 @@ const composer = () => page.locator("#say");
 await step("use a shared project", async () => {
   // Projects live in one list (#/projects); a personal project becomes a
   // shared project in place when people are added (decisions/2026-11-28-sharing-in-place.md).
-  await page.getByRole("group", { name: "Projects" }).getByRole("link", { name: "Projects", exact: true }).click();
+  await page.locator("nav.side a.nav-projects").click();
   await page.getByLabel("New project name").fill("Research");
   await page.locator("[data-project-create]").getByRole("button", { name: "Create" }).click();
   await page.locator("[data-project-share]").click();
   await page.locator('dialog.share-dialog input[name="person"]').first().check();
   await page.locator("dialog.share-dialog [data-share-go]").click();
-  await page.locator("[data-shared-project-page] .tlist a").first().click();
+  await page.locator('[data-shared-project-page] a[href*="/c/"]').first().click();
   await page.locator("#msg").fill("Hello everyone");
   await composer().getByRole("button", { name: "Send" }).click();
   await page.locator("#thread [data-entry]", { hasText: "Hello everyone" }).waitFor();
