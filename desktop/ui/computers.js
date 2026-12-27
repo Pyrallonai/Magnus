@@ -459,7 +459,8 @@ function takeOver(body, id, grant, view, strip) {
     view.leave = null;
     link.close();
     if (!go) return false;
-    try { const r = await Server.computers.handback(id); toast(`Handed back. ${closedNote(r)}${agentName(view.c)} carries on with a fresh look at the screen.`); } catch (e) { toast(e.message); }
+    try { const r = await Server.computers.handback(id); toast(`Handed back. ${closedNote(r)}${agentName(view.c)} carries on with a fresh look at the screen.`); }
+    catch (e) { toast(e.message); showLive(false); view.holding = false; view.done = null; if (view.alive()) strip(); return false; }
     return true;
   };
   view.leave = leave;

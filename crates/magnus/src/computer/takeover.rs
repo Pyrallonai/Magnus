@@ -332,6 +332,7 @@ impl Kernel {
         let cleared = match leftovers::end(&socket, id).await {
             Ok(cleared) => cleared,
             Err(why) => {
+                tracing::warn!("handback for computer {id} refused: {why}");
                 self.record_computer(who, Change::TakeoverUnclean { id: id.into(), by: who.id.clone(), why: why.clone(), at: Utc::now() }).await?;
                 return Err(Refused::Conflict(leftovers::unclean(&why)));
             }

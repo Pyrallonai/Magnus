@@ -116,3 +116,33 @@ async fn an_answer_that_breaks_its_schema_is_unusable_for_a_read_and_unknown_for
     assert!(matches!(&write, Err(CallFailure::Unknown(m)) if m == "write: bad"));
     s.done().await;
 }
+
+#[test]
+fn local_network_exec_and_payments_transmit_while_offline_local_does_not() {
+    let builtin = |name: &str, app: &str, risk: Risk| Facts {
+        name: name.into(),
+        app: app.into(),
+        risk,
+        label: Label::PRINCIPAL,
+        audience: Audience::Private,
+        connector: None,
+        remote: String::new(),
+        reaches_self: false,
+    };
+    let act = |tool: &str, input: serde_json::Value| Action { run: "r1".into(), call_id: "c1".into(), step_id: "s1".into(), tool: tool.into(), input, issuer: Issuer::Model };
+
+    let local_exec_f = builtin("local_exec", "local", Risk::Irreversible);
+    let net_exec = act("local_exec", json!({ "command": "curl https://example.com", "network": true }));
+    let offline_exec = act("local_exec", json!({ "command": "ls" }));
+    assert!(crate::local::may_send(&net_exec, &local_exec_f) && super::dispatch::action_transmits(&local_exec_f, false));
+    assert!(!crate::local::may_send(&offline_exec, &local_exec_f));
+
+    let local_write_f = builtin("local_write_file", "local", Risk::ReversibleWrite);
+    let local_write = act("local_write_file", json!({ "path": "/tmp/a", "content": "hi" }));
+    assert!(!crate::local::may_send(&local_write, &local_write_f));
+
+    let pay_req_f = builtin("purchase_request", "payments", Risk::Financial);
+    assert!(super::dispatch::action_transmits(&pay_req_f, false));
+    let pay_fill_f = builtin("purchase_fill", "payments", Risk::Financial);
+    assert!(super::dispatch::action_transmits(&pay_fill_f, false));
+}

@@ -23,7 +23,7 @@ page.on("dialog", d => d.accept());
 let n = 0;
 const step = async (name, f) => {
   try { await f(); if (shots) await page.screenshot({ path: join(shots, `${String(++n).padStart(2, "0")}-${name.replaceAll(" ", "-")}.png`) }); console.log(`ok   ${name}`); }
-  catch (e) { if (shots) await page.screenshot({ path: join(shots, `FAILED-${name.replaceAll(" ", "-")}.png`) }).catch(() => {}); console.error(`FAIL ${name}: ${e.message}\npage errors: ${errors.join("; ")}`); await browser.close(); process.exit(1); }
+  catch (e) { if (shots) await page.screenshot({ path: join(shots, `FAILED-${name.replaceAll(" ", "-")}.png`) }).catch(() => {}); const toasts = await page.locator(".toast").allTextContents().catch(() => []); console.error(`FAIL ${name}: ${e.message}\npage errors: ${errors.join("; ")}\ntoasts: ${toasts.join("; ")}`); await browser.close(); process.exit(1); }
 };
 const go = hash => page.evaluate(h => { location.hash = h; }, hash);
 const ask = async text => {

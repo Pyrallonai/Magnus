@@ -672,19 +672,7 @@ impl Kernel {
         let is_query_tool = matches!(wr, crate::tool_registry::WebRead::Query | crate::tool_registry::WebRead::Research);
         let own_account_read = f.risk == Risk::Read && f.connector.as_ref().is_some_and(|c| c.auth.as_deref() == Some(crate::connectors::OAUTH));
         let picture_at_home = f.connector.is_none() && crate::ui::images::is_picture_tool(&a.tool) && self.pictures_stay_with_the_model(run);
-        let transmits = crate::local::may_send(a, f)
-            && !own_memory
-            && !picture_at_home
-            && !f.reaches_self
-            && !is_query_tool
-            && match f.connector.as_ref() {
-                Some(_) => f.risk == Risk::Irreversible || (f.risk.changes_state() && f.audience > Audience::Private) || (f.audience > Audience::Private && !own_account_read),
-                None => match f.app.as_str() {
-                    "web" => false,
-                    "browser" => f.risk.changes_state() && f.audience == Audience::Private,
-                    _ => f.risk.changes_state() && f.audience > Audience::Private,
-                },
-            };
+        let transmits = crate::local::may_send(a, f) && !own_memory && !picture_at_home && !f.reaches_self && !is_query_tool && dispatch::action_transmits(f, own_account_read);
         // Outbound third-party writes when holding untrusted content + private data:
         // check against the lazy user-only Envelope. Out-of-envelope stageable writes
         // are staged as drafts instead of blocking on a modal approval card.

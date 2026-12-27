@@ -25,6 +25,29 @@ impl DispatchBinding {
     }
 }
 
+/// Whether a tool action transmits data beyond its own private boundary for
+/// Rule-of-Two / envelope enforcement.
+///
+/// Built-in `"local"` calls are already gated by `local::may_send` (so only
+/// `local_exec` with `network: true` and `local_type` reach this check), and
+/// `"payments"` actions (`purchase_request`, `purchase_fill`) contact external
+/// payment/merchant endpoints.
+pub(crate) fn action_transmits(f: &super::Facts, own_account_read: bool) -> bool {
+    match f.connector.as_ref() {
+        Some(_) => {
+            f.risk == crate::tools::Risk::Irreversible
+                || (f.risk.changes_state() && f.audience > crate::tools::Audience::Private)
+                || (f.audience > crate::tools::Audience::Private && !own_account_read)
+        }
+        None => match f.app.as_str() {
+            "web" => false,
+            "browser" => f.risk.changes_state() && f.audience == crate::tools::Audience::Private,
+            "local" | "payments" => f.risk.changes_state(),
+            _ => f.risk.changes_state() && f.audience > crate::tools::Audience::Private,
+        },
+    }
+}
+
 impl crate::kernel::Kernel {
     /// Resolve the account for an action in `Kernel::execute_with_binding`.
     /// When `binding` is `Some`, fails closed unless an explicit canonical slot

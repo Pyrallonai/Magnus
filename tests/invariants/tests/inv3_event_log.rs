@@ -421,7 +421,7 @@ async fn a_deleted_file_is_gone_at_once_and_nothing_outlives_the_purge_window() 
     let systems = Arc::new(std::sync::Mutex::new(String::new()));
     let seen_by_model = systems.clone();
     let model = FakeModel::start(script(move |c| {
-        seen_by_model.lock().unwrap().push_str(&c.body["system"].to_string());
+        seen_by_model.lock().unwrap().push_str(&c.text());
         async move {
             match c.turn() {
                 0 => plan("nothing"),
