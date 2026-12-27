@@ -97,7 +97,7 @@ fn said_verified(w: Wrote, verification: Option<super::verify::ArtifactVerificat
     match w {
         Wrote::Version { id, version, merged } => {
             let how = if merged { ", merged with changes made since" } else { "" };
-            let note = verification.as_ref().map_or_else(String::new, |v| v.summary_note());
+            let note = verification.as_ref().filter(|v| !v.ok).map_or_else(String::new, |v| v.summary_note());
             let mut data = json!({ "artifact": id, "version": version });
             if let Some(v) = verification {
                 data["verification"] = json!(v);
