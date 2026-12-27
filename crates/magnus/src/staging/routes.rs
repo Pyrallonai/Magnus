@@ -84,6 +84,20 @@ impl Kernel {
         scope: Option<GrantScope>,
         edited_input: Option<Value>,
     ) -> Result<ResolveOutcome> {
+        self.resolve_staged_checked_with_grace(id, outcome, by, scope, edited_input, None).await
+    }
+
+    /// Same as [`Self::resolve_staged_checked`] with an optional `grace_window_secs`
+    /// undo window attached when creating a standing allow rule.
+    pub(crate) async fn resolve_staged_checked_with_grace(
+        self: &Arc<Self>,
+        id: &str,
+        outcome: Resolution,
+        by: &str,
+        scope: Option<GrantScope>,
+        edited_input: Option<Value>,
+        grace_window_secs: Option<u64>,
+    ) -> Result<ResolveOutcome> {
         let Some(_one) = send::Claim::take(id) else {
             return Ok(ResolveOutcome::Conflict(json!({ "id": id, "outcome": Value::Null, "sent": false, "executed": false, "why": "it is being resolved already" })));
         };
@@ -191,7 +205,11 @@ impl Kernel {
                     })
                     .collect();
                 if !target_dests.is_empty() {
-                    if let Ok(compiled) = crate::asks::always_rule(&item.person, &item.app, &item.tool, &target_dests) {
+                    if let Ok(mut compiled) = crate::asks::always_rule(&item.person, &item.app, &item.tool, &target_dests) {
+                        if let Some(secs) = grace_window_secs.filter(|s| *s > 0 && *s <= crate::rules::MAX_GRACE_WINDOW_SECS) {
+                            compiled.grace_window_secs = Some(secs);
+                            compiled.tier = Some(2);
+                        }
                         let rid = new_id("rule");
                         self.emit(
                             by,
@@ -392,6 +410,8 @@ pub struct ResolveBody {
     pub scope: Option<GrantScope>,
     #[serde(default)]
     pub edited_input: Option<Value>,
+    #[serde(default)]
+    pub grace_window_secs: Option<u64>,
 }
 
 /// `GET /v1/staged`: open staged drafts/actions for the signed-in person,
@@ -429,6 +449,8 @@ pub async fn list_route(
                     "created_at": item.created_at,
                     "plan": item.plan,
                     "condition": super::condition_routes::condition_view(s, item),
+                    "grace": super::grace::grace_view(s, item),
+                    "graduation_hint": super::streaks::graduation_hint_for(s, item),
                     "legacy_unplanned": s.staged.is_legacy_unplanned(&item.id),
                 })
             })
@@ -454,7 +476,7 @@ pub async fn resolve_route(
         Some((_, true)) => return (StatusCode::CONFLICT, axum::Json(json!({ "error": "staged item already resolved" }))).into_response(),
         Some((_, false)) => {}
     }
-    match k.resolve_staged_checked(&id, body.outcome, &format!("person:{}", p.id), body.scope, body.edited_input).await {
+    match k.resolve_staged_checked_with_grace(&id, body.outcome, &format!("person:{}", p.id), body.scope, body.edited_input, body.grace_window_secs).await {
         Ok(ResolveOutcome::Ok(v)) => axum::Json(v).into_response(),
         Ok(ResolveOutcome::Conflict(v)) => (StatusCode::CONFLICT, axum::Json(v)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({ "error": e.to_string() }))).into_response(),

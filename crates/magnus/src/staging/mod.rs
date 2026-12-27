@@ -30,6 +30,7 @@ pub use condition::{
 pub(crate) use condition_eval::verify_dispatch_fence;
 pub(crate) use condition_eval::verify_dispatch_fence_for_attempt;
 pub use condition_routes::condition_route;
+pub use grace::{grace_route, GraceCommandBody, GraceOp};
 pub use plan::{plan_words, Plan, PlanHold};
 pub use routes::{list_route, resolve_route, ResolveBody};
 pub(crate) use send::StagedAuth;
@@ -37,6 +38,9 @@ pub(crate) use send::StagedAuth;
 mod condition;
 mod condition_eval;
 mod condition_routes;
+mod grace;
+#[cfg(test)]
+mod grace_tests;
 mod plan;
 mod routes;
 mod send;
@@ -44,6 +48,7 @@ mod send;
 mod send_tests;
 #[cfg(test)]
 mod staging_tests;
+mod streaks;
 
 /// What kind of message a staged item is. Every kind is held by Magnus:
 /// nothing is created in the app until the person sends it, and then the
@@ -220,6 +225,10 @@ pub enum Change {
         reserved_at: DateTime<Utc>,
         #[serde(default)]
         unconditional: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        dispatch_at: Option<DateTime<Utc>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        mandate_rule_id: Option<String>,
     },
     /// Final boundary commit pairing an active reservation with its `Ev::Intent`.
     DispatchAttempted {
@@ -265,12 +274,15 @@ pub struct Ledger {
     /// Historical unresolved `Change::Unplanned` fallbacks replayed from old logs,
     /// quarantined until explicitly discarded or reconciled (Revision 2 §1.3).
     legacy_unplanned: std::collections::BTreeSet<String>,
+    /// Consecutive unedited `Resolution::Sent` approval streaks per `(person, app, tool, target)`.
+    pub(super) streaks: streaks::StreakTracker,
 }
 
 impl crate::forget::Forget for Ledger {
     fn forget(&mut self, who: &crate::forget::Erased) {
         self.items.retain(|_, item| item.person != who.person && !who.runs.contains(&item.run));
         self.legacy_unplanned.retain(|id| self.items.contains_key(id));
+        self.streaks.forget(who);
     }
 }
 
@@ -297,6 +309,8 @@ impl Ledger {
                             resv.cancel_reason = Some("staged_item_resolved".into());
                         }
                     }
+                    let snapshot = item.clone();
+                    self.streaks.record_resolution(&snapshot, *outcome);
                 }
             }
             Change::Approved { id, by, input, hash } => {
@@ -346,7 +360,7 @@ impl Ledger {
                     }
                 }
             }
-            Change::EffectReserved { id, reservation_id, operation_id, generation, approval_revision, by, reserved_at, unconditional } => {
+            Change::EffectReserved { id, reservation_id, operation_id, generation, approval_revision, by, reserved_at, unconditional, dispatch_at, mandate_rule_id } => {
                 if let Some(item) = self.items.get_mut(id) {
                     item.revision = item.revision.max(*approval_revision);
                     item.reservation = Some(EffectReservation {
@@ -360,6 +374,8 @@ impl Ledger {
                         consumed: false,
                         cancelled: false,
                         cancel_reason: None,
+                        dispatch_at: *dispatch_at,
+                        mandate_rule_id: mandate_rule_id.clone(),
                     });
                 }
             }

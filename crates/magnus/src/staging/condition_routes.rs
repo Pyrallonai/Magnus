@@ -226,6 +226,8 @@ impl Kernel {
                                 by: by_s.clone(),
                                 reserved_at: now,
                                 unconditional: true,
+                                dispatch_at: None,
+                                mandate_rule_id: None,
                             }),
                         ));
                         let receipt = json!({

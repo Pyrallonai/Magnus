@@ -283,6 +283,7 @@ impl Kernel {
     /// through [`super::condition::evaluate`] against bound source observations
     /// and persist `Replied`, `Held`, or a checked one-use reservation.
     pub async fn send_planned(self: &Arc<Self>, now: DateTime<Utc>) {
+        self.dispatch_grace_due(now).await;
         let due = self.read(|s| s.staged.plans_due(now));
         for item in due {
             let Some(plan) = item.plan.clone() else { continue };

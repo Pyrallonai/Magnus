@@ -279,6 +279,12 @@ pub struct EffectReservation {
     pub cancelled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cancel_reason: Option<String>,
+    /// Earliest UTC instant this reservation may dispatch (set for standing-mandate grace windows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dispatch_at: Option<DateTime<Utc>>,
+    /// Standing mandate rule ID that authorized this grace-window reservation (rechecked at dispatch).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mandate_rule_id: Option<String>,
 }
 
 /// Persisted dispatch attempt linking a reservation to its `Ev::Intent` key.

@@ -274,6 +274,8 @@ async fn authorize_unconditional_blocks_during_unresolved_dispatch() {
                 by: "person:mo".into(),
                 reserved_at: Utc::now(),
                 unconditional: false,
+                dispatch_at: None,
+                mandate_rule_id: None,
             }),
         )
         .await
@@ -329,6 +331,8 @@ async fn qualifying_reply_cancels_active_reservation_even_when_claim_is_busy() {
                 by: "person:mo".into(),
                 reserved_at: Utc::now(),
                 unconditional: false,
+                dispatch_at: None,
+                mandate_rule_id: None,
             }),
         )
         .await
@@ -448,6 +452,8 @@ async fn verify_dispatch_fence_rejects_stale_generation_and_active_gaps_and_pers
                     by: "person:mo".into(),
                     reserved_at: Utc::now(),
                     unconditional: false,
+                    dispatch_at: None,
+                    mandate_rule_id: None,
                 }),
             ),
         ])
@@ -604,6 +610,8 @@ async fn r09_bound_recovery_resend_requires_checked_attempt_generation_and_block
                 by: "person:mo".into(),
                 reserved_at: Utc::now(),
                 unconditional: true,
+                dispatch_at: None,
+                mandate_rule_id: None,
             }),
         )
         .await
@@ -705,6 +713,8 @@ risk = "irreversible"
                 by: "person:mo".into(),
                 reserved_at: Utc::now(),
                 unconditional: true,
+                dispatch_at: None,
+                mandate_rule_id: None,
             }),
         )
         .await

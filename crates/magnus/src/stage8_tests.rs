@@ -154,6 +154,10 @@ async fn roi_telemetry_metrics_privacy_and_erasure() {
                 once: false,
                 cedar: "permit(principal, action, resource);".into(),
                 effect: Effect::Allow,
+                grace_window_secs: None,
+                tier: None,
+                max_financial_usd: None,
+                expires_at: None,
             }),
             words: Some(PROMPT_CANARY.into()),
         }),
@@ -383,6 +387,10 @@ async fn cross_stage_end_to_end_pipeline_audit() {
         once: false,
         cedar: format!("permit(principal, action, resource) when {{ {cedar_expr} }};"),
         effect: Effect::Allow,
+        grace_window_secs: None,
+        tier: None,
+        max_financial_usd: None,
+        expires_at: None,
     };
     verify_compiled("mo", &compiled, std::slice::from_ref(&pat)).expect("Cedar self-verification passes on company domain");
     assert!(!pat.matches("attacker@evil.com@acme.example"));

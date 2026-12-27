@@ -422,7 +422,8 @@ impl Kernel {
         if let Some(ap) = found.into_iter().find(theirs) {
             return Some(Cover::Approval(Box::new(ap)));
         }
-        if f.risk == Risk::Financial || !(rule.is_none() || always_offered(rule)) {
+        let financial_allowed = f.risk == Risk::Financial && (rule.is_none() || rule == Some(crate::payments::MONEY_RULE));
+        if (f.risk == Risk::Financial && !financial_allowed) || (f.risk != Risk::Financial && !(rule.is_none() || always_offered(rule))) {
             return None;
         }
         // A rule stands for its person only while they could approve this
@@ -463,6 +464,31 @@ impl Kernel {
         let dests = self.destinations_of(a, f, shown);
         let reason = asked.as_ref().and_then(|(_, r)| Reason::of(Some(r)));
         if let Some(c) = self.person_cover(run, a, f, shown, &hash, &dests, asked.as_ref().map(|(_, r)| r.as_str())) {
+            if let Cover::Rule(ref rule_id) = c {
+                let grace_secs = self.read(|s| s.rules.get(rule_id).and_then(|r| r.compiled.as_ref()).and_then(|co| co.grace_window_secs).filter(|g| *g > 0));
+                if let (Some(secs), Some(kind)) = (grace_secs, f.connector.as_ref().and_then(|_| crate::staging::classify_stageable(&f.app, &a.tool, f.risk, &a.input))) {
+                    let (staged_id, dispatch_at) = self.stage_grace_action(a, run, f, shown, kind, &dests, rule_id, secs).await?;
+                    self.decision(a, "allow", "approval", &format!("scheduled with {secs}s undo grace window under rule {rule_id}"), asked.map(|(_, r)| r)).await?;
+                    let msg = format!(
+                        "Action {staged_id} is scheduled to send automatically at {} ({secs}s undo grace window under standing rule {rule_id}). The owner can cancel or send now before that time.",
+                        dispatch_at.to_rfc3339_opts(chrono::SecondsFormat::Secs, true)
+                    );
+                    return Ok(Gate::Stop(
+                        self.record(
+                            a,
+                            None,
+                            crate::boundary::Record {
+                                status: "scheduled_with_grace",
+                                text: msg,
+                                is_error: false,
+                                label: crate::tools::Label::PRINCIPAL,
+                                data: Some(json!({ "staged_id": staged_id, "dispatch_at": dispatch_at, "grace_window_secs": secs, "mandate_rule_id": rule_id })),
+                            },
+                        )
+                        .await?,
+                    ));
+                }
+            }
             self.record_cover(a, c, asked.map(|(_, r)| r)).await?;
             return Ok(Gate::Pass);
         }

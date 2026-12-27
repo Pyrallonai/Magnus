@@ -49,7 +49,20 @@ fn verify_bound_condition_and_item<'a>(s: &'a State, b: &DispatchBinding, resend
         }
     }
     if let Some(resv) = &item.reservation {
-        if !resv.unconditional {
+        if resv.unconditional {
+            if !resend {
+                if let Some(at) = resv.dispatch_at {
+                    if Utc::now() < at {
+                        return Err("grace window has not elapsed yet");
+                    }
+                }
+            }
+            if let Some(ref rule_id) = resv.mandate_rule_id {
+                if !s.rules.get(rule_id).is_some_and(|r| r.live()) {
+                    return Err("standing mandate rule is no longer active");
+                }
+            }
+        } else {
             let Some(cond) = &item.condition else {
                 return Err("conditional reservation is missing its bound condition");
             };
@@ -427,6 +440,8 @@ impl Kernel {
                     by: by_s.clone(),
                     reserved_at: now,
                     unconditional: false,
+                    dispatch_at: None,
+                    mandate_rule_id: None,
                 });
                 CheckedPlan::Emit(vec![("kernel".into(), ev)], (cur.clone(), generation))
             })

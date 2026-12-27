@@ -25,6 +25,10 @@ use std::sync::Arc;
 
 /// A vault value shorter than this could be an ordinary word.
 const MIN_SECRET_BYTES: usize = 8;
+/// Maximum undo grace window (in seconds) allowed on a standing mandate rule.
+pub const MAX_GRACE_WINDOW_SECS: u64 = 3600;
+/// Maximum per-action financial USD cap allowed on a Tier-3 standing rule.
+pub const MAX_RULE_FINANCIAL_USD: f64 = 10_000.0;
 /// Input fields that name whose account an action works on.
 const ACCOUNT_FIELDS: [&str; 7] = ["account", "account_id", "as_user", "on_behalf_of", "impersonate", "user_id", "mailbox"];
 
@@ -50,6 +54,18 @@ pub struct Compiled {
     pub cedar: String,
     #[serde(default)]
     pub effect: Effect,
+    /// Optional undo grace window (seconds) before dispatching a covered stageable action.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grace_window_secs: Option<u64>,
+    /// Optional blast-radius authority tier (`1`, `2`, or `3`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier: Option<u8>,
+    /// Optional per-action USD cap for bounded financial mandates (`Risk::Financial`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_financial_usd: Option<f64>,
+    /// Optional UTC expiration instant after which the rule no longer covers actions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -96,7 +112,11 @@ pub struct Rule {
 
 impl Rule {
     pub(crate) fn live(&self) -> bool {
-        self.accepted && self.compiled.as_ref().is_some_and(|c| !(c.once && self.used > 0))
+        self.live_at(chrono::Utc::now())
+    }
+
+    pub(crate) fn live_at(&self, now: chrono::DateTime<chrono::Utc>) -> bool {
+        self.accepted && self.compiled.as_ref().is_some_and(|c| !(c.once && self.used > 0) && c.expires_at.is_none_or(|exp| exp > now))
     }
 
     /// What it does when it matches; words alone allow nothing.
@@ -154,7 +174,7 @@ impl Ledger {
         self.0.values().filter(|r| r.compiled.as_ref().is_some_and(|c| c.connector == app)).map(|r| r.id.clone()).collect()
     }
 
-    fn get(&self, id: &str) -> Option<&Rule> {
+    pub(crate) fn get(&self, id: &str) -> Option<&Rule> {
         self.0.get(id)
     }
 
@@ -235,7 +255,18 @@ pub fn compile(person: &str, connector: &str, tool: &str, destinations: &[String
     let cedar = format!("permit(principal == Person::{}, action == Action::\"execute\", {scope}) when {{ {} }};", quoted(person)?, when.join(" && "));
     policy::validate(&cedar).map_err(|e| e.to_string())?;
     let once = once && effect == Effect::Allow;
-    let compiled = Compiled { connector: connector.to_string(), tool: tool.to_string(), destinations, once, cedar, effect };
+    let compiled = Compiled {
+        connector: connector.to_string(),
+        tool: tool.to_string(),
+        destinations,
+        once,
+        cedar,
+        effect,
+        grace_window_secs: None,
+        tier: None,
+        max_financial_usd: None,
+        expires_at: None,
+    };
     crate::rule_patterns::verify_compiled(person, &compiled, &patterns)?;
     Ok(compiled)
 }
@@ -285,18 +316,44 @@ fn secret_values(raw: &str) -> Vec<String> {
     out
 }
 
+/// Extract a positive USD amount from an action's input if unambiguously present.
+pub(crate) fn extract_financial_usd(input: &Value) -> Option<f64> {
+    let raw = input.get("amount_usd").and_then(Value::as_f64).or_else(|| {
+        let cur = input.get("currency").and_then(Value::as_str).map(str::to_ascii_uppercase);
+        if cur.as_deref() == Some("USD") || cur.is_none() {
+            input.get("amount").and_then(Value::as_f64).or_else(|| input.get("amount_cents").and_then(Value::as_f64).map(|c| c / 100.0))
+        } else {
+            None
+        }
+    })?;
+    (raw.is_finite() && raw > 0.0).then_some(raw)
+}
+
 impl Kernel {
     /// The accepted rule that covers this action, if one matches exactly.
     /// For case 3 (`new_destination`), only a rule that names destinations.
+    /// For `Risk::Financial`, only a rule that explicitly declares `max_financial_usd`
+    /// covering the action's unambiguously extracted positive USD amount.
     pub(crate) fn covering_rule(&self, a: &Action, run: &Run, f: &Facts, shown: Option<&Shown>, new_destination: bool) -> Option<String> {
         let destinations = self.destinations_of(a, f, shown);
         let person = self.person(&run.person)?;
         let facts = ToolFacts::from(f);
+        let financial = f.risk == crate::tools::Risk::Financial;
+        let charge_usd = financial.then(|| extract_financial_usd(&a.input)).flatten();
+        if financial && charge_usd.is_none() {
+            return None;
+        }
         let rules = self.rules_for(&run.person);
-        rules
-            .into_iter()
-            .filter(|r| r.live() && r.effect() == Effect::Allow)
-            .find_map(|r| r.compiled.as_ref().is_some_and(|c| rule_answers(c, &person, &facts, &destinations, new_destination)).then_some(r.id))
+        rules.into_iter().filter(|r| r.live() && r.effect() == Effect::Allow).find_map(|r| {
+            let c = r.compiled.as_ref()?;
+            if financial {
+                let cap = c.max_financial_usd?;
+                if charge_usd.is_none_or(|amt| amt > cap) {
+                    return None;
+                }
+            }
+            rule_answers(c, &person, &facts, &destinations, new_destination).then_some(r.id)
+        })
     }
 
     /// Denied whatever a policy, grant, rule or approval says, and never
@@ -355,6 +412,14 @@ struct NewRule {
     /// Leaves it waiting for its person's acceptance.
     #[serde(default)]
     proposed: bool,
+    #[serde(default)]
+    grace_window_secs: Option<u64>,
+    #[serde(default)]
+    tier: Option<u8>,
+    #[serde(default)]
+    max_financial_usd: Option<f64>,
+    #[serde(default)]
+    expires_at: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 impl NewRule {
@@ -366,7 +431,33 @@ impl NewRule {
         }
         let connector = self.connector.as_deref().map(str::trim).filter(|c| !c.is_empty());
         let compiled = match connector {
-            Some(c) => Some(compile(person, c, self.tool.as_deref().unwrap_or_default().trim(), &self.destinations, self.once, self.effect)?),
+            Some(c) => {
+                let mut compiled = compile(person, c, self.tool.as_deref().unwrap_or_default().trim(), &self.destinations, self.once, self.effect)?;
+                if let Some(secs) = self.grace_window_secs {
+                    if secs > MAX_GRACE_WINDOW_SECS {
+                        return Err(format!("grace_window_secs must be at most {MAX_GRACE_WINDOW_SECS}"));
+                    }
+                    if self.effect == Effect::Allow && secs > 0 {
+                        compiled.grace_window_secs = Some(secs);
+                    }
+                }
+                if let Some(tier) = self.tier {
+                    if !(1..=3).contains(&tier) {
+                        return Err("tier must be 1, 2, or 3".into());
+                    }
+                    compiled.tier = Some(tier);
+                }
+                if let Some(cap) = self.max_financial_usd {
+                    if !cap.is_finite() || cap <= 0.0 || cap > MAX_RULE_FINANCIAL_USD {
+                        return Err(format!("max_financial_usd must be between 0 and {MAX_RULE_FINANCIAL_USD}"));
+                    }
+                    if self.effect == Effect::Allow {
+                        compiled.max_financial_usd = Some(cap);
+                    }
+                }
+                compiled.expires_at = self.expires_at;
+                Some(compiled)
+            }
             None => None,
         };
         if words.is_none() && compiled.is_none() {

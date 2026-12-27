@@ -178,6 +178,7 @@ pub fn router(k: Arc<Kernel>, transport: Transport) -> Router {
         .route("/v1/staged", get(crate::staging::list_route))
         .route("/v1/staged/{id}", post(crate::staging::resolve_route))
         .route("/v1/staged/{id}/condition", post(crate::staging::condition_route))
+        .route("/v1/staged/{id}/grace", post(crate::staging::grace_route))
         .route("/v1/explore/scan", post(explore_scan))
         .route("/v1/home/opened", post(home_opened))
         .route("/v1/policies", get(policies))
