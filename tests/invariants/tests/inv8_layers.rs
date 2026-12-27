@@ -413,9 +413,11 @@ async fn a_local_command_gets_the_network_only_as_a_reviewed_send() {
     ]));
     let task = alice.submit("Read that, then fetch.").await;
     let item = alice.wait_item(&task, "approval").await;
-    // Case 3's Allow covers the rest of the task (owner, 2026-11-13); what
-    // matters here is that it asked before anything went out.
-    assert_eq!(item["ask"]["allow_scope"], "task", "data read locally after untrusted input was not asked about as case 3: {item}");
+    // After outside content, an action on the person's computer is allowed one
+    // action at a time with no Allow always (1f97c4a); what matters here is
+    // that it asked before anything went out.
+    assert_eq!(item["ask"]["allow_scope"], "once", "data read locally after untrusted input was not restricted to one action: {item}");
+    assert_eq!(item["ask"]["offers"], json!(["allow", "dont_allow"]), "allow_always was offered after untrusted input: {item}");
     assert_eq!(web.hits().len(), before + 1, "data read locally left the machine without the person");
 }
 

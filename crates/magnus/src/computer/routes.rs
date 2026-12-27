@@ -249,7 +249,11 @@ async fn takeover(State(k): K, Caller(p): Caller, Path(id): Path<String>) -> Api
 }
 
 async fn handback(State(k): K, Caller(p): Caller, Path(id): Path<String>) -> ApiResult {
-    Ok(answered(k.hand_back(&p, &id).await))
+    let res = k.hand_back(&p, &id).await;
+    if let Err(ref e) = res {
+        tracing::warn!("POST /v1/computers/{id}/handback failed: {e:?}");
+    }
+    Ok(answered(res))
 }
 
 /// What "I'm done" would close, asked before it is done.

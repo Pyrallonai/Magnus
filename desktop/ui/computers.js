@@ -369,7 +369,7 @@ function computerScreen(body, c, alive, opts = {}) {
     while (view.alive()) {
       try {
         const [now, shot] = await Promise.all([Server.computers.get(view.c.id).catch(() => null), view.live ? null : Server.computers.screen(view.c.id)]);
-        if (now?.status) view.c = now;
+        if (now?.status) view.c = view.holding && !now.controller ? { ...now, controller: App.me?.id || view.c.controller } : now;
         if (shot?.status) { view.c = { ...view.c, status: shot.status, waking: shot.waking }; view.shot = shot; }
         if (shot?.image_b64 && !view.live) preview.src = `data:image/png;base64,${shot.image_b64}`;
         strip();
@@ -460,7 +460,7 @@ function takeOver(body, id, grant, view, strip) {
     link.close();
     if (!go) return false;
     try { const r = await Server.computers.handback(id); toast(`Handed back. ${closedNote(r)}${agentName(view.c)} carries on with a fresh look at the screen.`); }
-    catch (e) { toast(e.message); showLive(false); view.holding = false; view.done = null; if (view.alive()) strip(); return false; }
+    catch (e) { toast(e.message); showLive(false); view.holding = false; view.done = null; view.c = { ...view.c, controller: view.c.controller || App.me?.id || null }; if (view.alive()) strip(); return false; }
     return true;
   };
   view.leave = leave;
