@@ -36,7 +36,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 all="autonomy injection update evidence invariants kill_switch_computer desktop_look agency_observation agency_dispatch agency_conditions agency_delivery agency_recovery approved_plans open_work new_items brokered_watch"
-named="$all contracts"
+named="$all contracts desktop_screens"
 suites=${*:-$all}
 for s in $suites; do
   case " $named " in *" $s "*) ;; *) echo "no such suite: $s (have: $named)" >&2; exit 2 ;; esac
@@ -64,6 +64,7 @@ run_suite() {
     # the other seven from running at all.
     invariants) cargo test --locked -p magnus-invariants --no-fail-fast -- --test-threads=1 ;;
     evidence) cargo test --locked -p magnus-invariants --test inv7_verify ;;
+    desktop_screens) cargo test --locked -p magnus-invariants --test desktop_screens ;;
     contracts)
       MAGNUS_REQUIRE_CONTRACTS=1 cargo test --locked -p magnus-scratch --test gmail_contract --test calendar_contract --test slack_contract --test google_chat_contract ;;
     *) cargo test --locked -p magnus-scratch --test "$1" ;;

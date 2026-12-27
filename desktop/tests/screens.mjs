@@ -19,14 +19,19 @@ const page = await context.newPage();
 page.setDefaultTimeout(T);
 const errors = [];
 const badResponses = [];
+const computerTraffic = [];
 page.on("pageerror", e => errors.push(String(e)));
 page.on("console", m => { if (m.type() === "error") errors.push(`console: ${m.text()}`); });
-page.on("response", async r => { if (r.status() >= 400) badResponses.push(`${r.status()} ${r.request().method()} ${new URL(r.url()).pathname}: ${(await r.text().catch(() => "")).slice(0, 200)}`); });
+page.on("response", async r => {
+  const path = new URL(r.url()).pathname;
+  if (path.startsWith("/v1/computers/")) computerTraffic.push(`${r.request().method()} ${path} -> ${r.status()}`);
+  if (r.status() >= 400) badResponses.push(`${r.status()} ${r.request().method()} ${path}: ${(await r.text().catch(() => "")).slice(0, 200)}`);
+});
 page.on("dialog", d => d.accept());
 let n = 0;
 const step = async (name, f) => {
   try { await f(); if (shots) await page.screenshot({ path: join(shots, `${String(++n).padStart(2, "0")}-${name.replaceAll(" ", "-")}.png`) }); console.log(`ok   ${name}`); }
-  catch (e) { if (shots) await page.screenshot({ path: join(shots, `FAILED-${name.replaceAll(" ", "-")}.png`) }).catch(() => {}); const toasts = await page.locator(".toast, [data-nova-say]").allTextContents().catch(() => []); console.error(`FAIL ${name}: ${e.message}\npage errors: ${errors.join("; ")}\ntoasts: ${toasts.join("; ")}\nhttp errors: ${badResponses.join(" | ")}`); await browser.close(); process.exit(1); }
+  catch (e) { if (shots) await page.screenshot({ path: join(shots, `FAILED-${name.replaceAll(" ", "-")}.png`) }).catch(() => {}); const toasts = await page.locator(".toast, [data-nova-say]").allTextContents().catch(() => []); const bar = await page.locator("[data-screen-bar]").innerHTML().catch(() => ""); console.error(`FAIL ${name}: ${e.message}\npage errors: ${errors.join("; ")}\ntoasts: ${toasts.join("; ")}\nhttp errors: ${badResponses.join(" | ")}\ncomputer traffic: ${computerTraffic.slice(-20).join(" | ")}\nbar: ${bar}`); await browser.close(); process.exit(1); }
 };
 const go = hash => page.evaluate(h => { location.hash = h; }, hash);
 const ask = async text => {
