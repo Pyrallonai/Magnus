@@ -11,6 +11,7 @@
 //! expose `Status::HandedBack` or arbitrary model status overrides.
 
 mod attention_tool;
+pub(crate) mod branches;
 mod command;
 mod tool;
 mod turn;
@@ -22,6 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::BTreeMap;
 
+pub use branches::{BranchRecord, BranchStatus, ChannelOrigin};
 pub use command::router;
 pub(crate) use command::WorkBlockerSpec;
 pub(crate) use turn::{turn_reply_shows, turn_thread};
@@ -158,6 +160,34 @@ pub enum WorkOp {
     ClearBlocker {
         request_id: String,
     },
+    SpawnBranch {
+        branch_id: String,
+        label: String,
+        #[serde(default)]
+        task_id: Option<String>,
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        budget_usd: Option<f64>,
+    },
+    CompleteBranch {
+        branch_id: String,
+        #[serde(default)]
+        evidence_refs: Vec<String>,
+    },
+    FailBranch {
+        branch_id: String,
+        #[serde(default)]
+        reason: String,
+    },
+    SetBranchBlocker {
+        branch_id: String,
+        #[serde(default)]
+        request_id: Option<String>,
+    },
+    BindChannel {
+        origin: ChannelOrigin,
+    },
 }
 
 /// Historical `set` event payload (preserved for log replay).
@@ -270,6 +300,15 @@ pub struct Item {
     pub blocker: Option<WorkBlocker>,
     pub blocks_all_branches: bool,
     pub evidence_refs: Vec<String>,
+    /// Independent execution branches under this continuing work objective.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub branches: Vec<BranchRecord>,
+    /// Originating chat channel bound to this work item for cross-channel continuity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub channel_origin: Option<ChannelOrigin>,
+    /// Optional objective-level USD spend ceiling across all branches and woken runs.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_lineage_usd: Option<f64>,
     /// Every mutation's taint, joined.
     pub label: Label,
     /// Events whose content holds its words (recalled through the person's wall).
@@ -286,24 +325,16 @@ impl Item {
     /// Whether `run` is working on it: the run that created/updated it, one in
     /// its conversation or task, or one woken for it.
     pub fn concerns(&self, run: &str, task: &str, thread: Option<&str>) -> bool {
-        self.run == run || self.task.as_deref() == Some(task) || (thread.is_some() && self.thread.as_deref() == thread) || self.woken_runs.iter().any(|r| r == run)
+        self.run == run
+            || self.task.as_deref() == Some(task)
+            || (thread.is_some() && self.thread.as_deref() == thread)
+            || self.woken_runs.iter().any(|r| r == run)
+            || self.branches.iter().any(|b| b.run_id.as_deref() == Some(run))
     }
 
-    /// Derive projected status from concrete operational facts:
-    /// - `needs_you` ONLY when a concrete personal blocker blocks ALL branches;
-    /// - `waiting` when all remaining branches depend on registered waits;
-    /// - `active` while any branch can run.
+    /// Derive projected status from concrete operational facts (including concurrent branches).
     pub(crate) fn recompute_open_status(&mut self) {
-        if !self.status.open() {
-            return;
-        }
-        self.status = if self.blocker.is_some() && self.blocks_all_branches {
-            Status::NeedsYou
-        } else if self.active_waits > 0 && self.blocker.is_none() {
-            Status::Waiting
-        } else {
-            Status::Active
-        };
+        branches::recompute_status_with_branches(self);
     }
 }
 
@@ -362,6 +393,9 @@ impl Ledger {
                     blocker: None,
                     blocks_all_branches: false,
                     evidence_refs: vec![],
+                    branches: vec![],
+                    channel_origin: None,
+                    max_lineage_usd: None,
                     label: Label::default(),
                     seqs: vec![],
                     at,
@@ -433,6 +467,9 @@ impl Ledger {
                     blocker: None,
                     blocks_all_branches: false,
                     evidence_refs: vec![],
+                    branches: vec![],
+                    channel_origin: None,
+                    max_lineage_usd: None,
                     label: *label,
                     seqs: vec![seq],
                     at,
@@ -550,6 +587,9 @@ impl Ledger {
                             i.blocks_all_branches = false;
                             i.recompute_open_status();
                         }
+                    }
+                    other => {
+                        let _ = branches::apply_branch_op(i, other);
                     }
                 }
                 i.changed = at;

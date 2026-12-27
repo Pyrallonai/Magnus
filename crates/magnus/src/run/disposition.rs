@@ -201,6 +201,7 @@ pub(crate) fn build_atomic_settlement_events(s: &crate::state::State, run_id: &s
             Ev::Attention(crate::attention::Change::DeliverySettled { v: 1, owner, claim_id, generation, covered_link_ids, uncovered_link_ids, receipt_kind }),
         ));
     }
+    evs.extend(crate::open_work::branches::branch_completion_events(s, run_id, mark_covered, &[]));
     evs
 }
 

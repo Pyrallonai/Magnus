@@ -37,6 +37,11 @@ pub fn used(s: &State, run: &str) -> Used {
 /// run's batch holds there (`holds::Holds::reserve`).
 pub(super) fn stop(s: &State, spender: Spender, runs: &[String], held: &[Hold]) -> Option<Box<Stop>> {
     let asker = runs.first().map(String::as_str).unwrap_or_default();
+    if let Some(run) = s.runs.get(asker) {
+        if let Some(cap_stop) = crate::open_work::branches::objective_lineage_budget_stop(s, run) {
+            return Some(cap_stop);
+        }
+    }
     runs.iter().enumerate().find_map(|(i, id)| {
         let run = s.runs.get(id)?;
         let mut used = used(s, id);

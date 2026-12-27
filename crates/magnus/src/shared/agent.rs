@@ -11,6 +11,7 @@ use anyhow::{Context, Result};
 use magnus_adapter_proto::ToolSpec;
 use serde_json::Value;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 /// How many entries of a base one prompt carries.
 const MAX_ENTRIES_SHOWN: usize = 200;
@@ -29,6 +30,8 @@ pub(crate) enum SharedOp {
     ProposeEdit,
     /// Making a new file for the project, with an ask's result or an answer.
     CreateFile,
+    /// Policy-governed peer-to-peer handoff to a collaborator's Magnus.
+    PeerRequest,
 }
 
 /// The workspace's tools, as `tool_registry` declares them.
@@ -155,12 +158,13 @@ impl Kernel {
         })
     }
 
-    pub(crate) async fn shared_tool(&self, a: &Action) -> Result<(String, bool, Option<Value>)> {
+    pub(crate) async fn shared_tool(self: &Arc<Self>, a: &Action) -> Result<(String, bool, Option<Value>)> {
         match crate::tool_registry::shared_op(&a.tool).with_context(|| format!("no executor for {}", a.tool))? {
             SharedOp::ReadKnowledge => self.read_shared_knowledge(a),
             SharedOp::ReadFile => self.read_shared_file(a).await,
             SharedOp::ProposeEdit => self.propose_shared_edit(a).await,
             SharedOp::CreateFile => self.create_shared_file(a).await,
+            SharedOp::PeerRequest => self.peer_request_tool(a).await,
         }
     }
 

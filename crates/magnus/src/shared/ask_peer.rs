@@ -121,9 +121,14 @@ impl Kernel {
     pub(crate) async fn peer_ask_respond(self: &Arc<Self>, p: &Person, item: &Item, decision: &str) -> Result<Answer> {
         let actor = format!("person:{}", p.id);
         let resolved = Ev::ItemResolved { id: item.id.clone(), decision: decision.into(), scope: None, text: None };
+        let asked_by = item.details["asked_by"].as_str().filter(|s| !s.is_empty());
+        let work_id = item.details["work_id"].as_str().filter(|s| !s.is_empty());
         match decision {
             "decline" | "dismiss" | "reject" => {
                 self.emit(&actor, resolved).await?;
+                if let (Some(req), Some(wid)) = (asked_by, work_id) {
+                    self.record_peer_handoff_wake(req, wid, &p.id, &item.id, "peer_declined").await;
+                }
                 Ok(Answer::Ok)
             }
             "answer" | "approve" => {
@@ -155,6 +160,9 @@ impl Kernel {
                     ));
                 }
                 self.emit_all(evs).await?;
+                if let (Some(req), Some(wid)) = (asked_by, work_id) {
+                    self.record_peer_handoff_wake(req, wid, &p.id, &task, "peer_approved").await;
+                }
                 Ok(Answer::Started(task))
             }
             _ => Ok(Answer::Invalid(format!("{decision:?} is not a decision for a peer_ask item"))),

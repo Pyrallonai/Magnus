@@ -130,6 +130,7 @@ pub async fn take(k: &Arc<Kernel>, channel: &str, p: &Person, m: Incoming) -> Re
                 let c = Change::ThreadStarted { person: p.id.clone(), channel: channel.into(), thread: t.clone() };
                 k.emit(&format!("person:{}", p.id), Ev::Channel(c)).await?;
             }
+            let _ = k.bind_channel_to_thread_work(&p.id, channel, &t, &task).await;
             Ok(Ok(Taken { thread: t, task }))
         }
         Ok(Err(c)) => {

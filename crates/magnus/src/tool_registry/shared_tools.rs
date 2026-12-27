@@ -53,4 +53,25 @@ pub(super) static DECLS: &[Decl] = &[
     )
     .taint(Taint::Returned)
     .doing("Making a file for the project"),
+    Decl::tool(
+        "peer_request",
+        Class::new("peer", Risk::ReversibleWrite, Label { untrusted: true, private: false }, Audience::Internal),
+        Exec::Shared(SharedOp::PeerRequest),
+        Offer::Shared,
+        |_| {
+            obj(
+                json!({
+                    "workspace": { "type": "string" },
+                    "to_person": { "type": "string" },
+                    "request": { "type": "string" },
+                    "work_id": { "type": "string" },
+                    "channel": { "type": "string" },
+                    "disclosure_scope": { "type": "string", "enum": ["workspace_only", "summary_only"] },
+                    "deadline": { "type": "string" }
+                }),
+                &["workspace", "to_person", "request"],
+            )
+        },
+    )
+    .doing("Sending a scoped request to a collaborator's Magnus"),
 ];

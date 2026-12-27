@@ -68,12 +68,12 @@ async fn ask(k: &Arc<Kernel>, ws: &str, room: &str, owner: &str) -> (String, Str
     (task, run)
 }
 
-async fn tool(k: &Kernel, run: &str, name: &str, input: Value) -> (String, bool, Option<Value>) {
+async fn tool(k: &Arc<Kernel>, run: &str, name: &str, input: Value) -> (String, bool, Option<Value>) {
     let a = Action { run: run.into(), call_id: crate::kernel::new_id("call"), step_id: String::new(), tool: name.into(), input, issuer: Issuer::Model };
     k.shared_tool(&a).await.unwrap()
 }
 
-async fn propose(k: &Kernel, run: &str, ws: &str, name: &str, base: u32, content: &str) -> (String, bool) {
+async fn propose(k: &Arc<Kernel>, run: &str, ws: &str, name: &str, base: u32, content: &str) -> (String, bool) {
     let (said, failed, _) = tool(k, run, "team_propose_edit", json!({ "workspace": ws, "name": name, "base": base, "content": content })).await;
     (said, failed)
 }

@@ -138,6 +138,8 @@ fn item_view(s: &crate::state::State, i: &Item, w: &super::tool::Words) -> Value
         "task": i.task,
         "current_attempt": i.woken_runs.last().cloned().unwrap_or_else(|| i.run.clone()),
         "dependent_operations": waits,
+        "branches": i.branches,
+        "channel_origin": i.channel_origin,
         "evidence": i.evidence_refs,
         "next_eligible_at": next_eligible_at,
         "blocker": blocker,
@@ -435,7 +437,7 @@ impl Kernel {
                     WriteOutcome::Conflict(c) => no(format!("conflict: {c:?}")),
                 }
             }
-            "amend" | "link_evidence" | "resolve" => {
+            "amend" | "link_evidence" | "resolve" | "spawn_branch" | "complete_branch" | "fail_branch" => {
                 // Explicit target id is mandatory: never infer from thread context.
                 let Some(id) = a.input["id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from) else {
                     return no("explicit target id is required for mutating existing work".into());
@@ -443,6 +445,7 @@ impl Kernel {
                 let expected_rev = a.input["expected_revision"].as_u64();
                 let what = clean_text(&a.input["what"]).unwrap_or_default();
                 let note = clean_text(&a.input["note"]).unwrap_or_default();
+                let reason = clean_text(&a.input["reason"]).unwrap_or_default();
                 let evidence_refs: Vec<String> = a.input["evidence_refs"]
                     .as_array()
                     .map(|arr| arr.iter().filter_map(|v| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from)).take(MAX_EVIDENCE_REFS_PER_CALL).collect())
@@ -461,10 +464,29 @@ impl Kernel {
                         WorkOp::LinkEvidence { evidence_refs: evidence_refs.clone() }
                     }
                     "resolve" => WorkOp::Resolve { evidence_refs: evidence_refs.clone() },
+                    "spawn_branch" => {
+                        let branch_id = a.input["branch_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from).unwrap_or_else(|| crate::kernel::new_id("br"));
+                        let label = clean_text(&a.input["label"]).or_else(|| clean_text(&a.input["what"])).unwrap_or_else(|| branch_id.clone());
+                        let budget_usd = a.input["budget_usd"].as_f64().filter(|v| v.is_finite() && *v > 0.0);
+                        WorkOp::SpawnBranch { branch_id, label, task_id: Some(run.task.clone()), run_id: Some(run.id.clone()), budget_usd }
+                    }
+                    "complete_branch" => {
+                        let Some(branch_id) = a.input["branch_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from) else {
+                            return no("complete_branch requires branch_id".into());
+                        };
+                        WorkOp::CompleteBranch { branch_id, evidence_refs: evidence_refs.clone() }
+                    }
+                    "fail_branch" => {
+                        let Some(branch_id) = a.input["branch_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from) else {
+                            return no("fail_branch requires branch_id".into());
+                        };
+                        WorkOp::FailBranch { branch_id, reason: reason.clone() }
+                    }
                     _ => unreachable!(),
                 };
                 let cmd_id = format!("call:{key}");
-                let digest = digest_command(action, &json!({ "id": id, "expected_revision": expected_rev, "what": what, "note": note, "evidence_refs": evidence_refs }));
+                let digest =
+                    digest_command(action, &json!({ "id": id, "expected_revision": expected_rev, "what": what, "note": note, "reason": reason, "evidence_refs": evidence_refs }));
                 let id_c = id.clone();
                 let person = run.person.clone();
                 let run_id = run.id.clone();
@@ -503,7 +525,7 @@ impl Kernel {
                             what: what.clone(),
                             waiting_from: String::new(),
                             note: note.clone(),
-                            reason: String::new(),
+                            reason: reason.clone(),
                             blocker_summary: String::new(),
                         })));
                         let mut evs = vec![("kernel".into(), ev)];
@@ -528,7 +550,7 @@ impl Kernel {
             "pause" | "resume" | "cancel" | "take_over" | "reassign" | "delete" | "drop" | "hand_back" | "handed_back" | "needs_you" => {
                 no(format!("operation '{action}' is owner-only and cannot be invoked by the model"))
             }
-            other => no(format!("unknown work action '{other}'; use read, create, amend, link_evidence, or resolve")),
+            other => no(format!("unknown work action '{other}'; use read, create, amend, link_evidence, resolve, spawn_branch, complete_branch, or fail_branch")),
         }
     }
 

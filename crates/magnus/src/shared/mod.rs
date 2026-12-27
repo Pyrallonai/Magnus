@@ -62,6 +62,7 @@ mod own_view_tests;
 pub mod owner;
 #[cfg(test)]
 mod owner_tests;
+pub(crate) mod peer_handoff;
 #[cfg(test)]
 mod phase4_tests;
 pub(crate) mod post_check;

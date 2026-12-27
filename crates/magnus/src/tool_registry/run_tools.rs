@@ -257,13 +257,17 @@ pub(super) static DECLS: &[Decl] = &[
     Decl::tool("work", MEMORY, Exec::Core(Op::Work), ALWAYS, |_| {
         obj(
             json!({
-                "action": { "type": "string", "enum": ["read", "create", "amend", "link_evidence", "resolve"] },
+                "action": { "type": "string", "enum": ["read", "create", "amend", "link_evidence", "resolve", "spawn_branch", "complete_branch", "fail_branch"] },
                 "id": { "type": "string" },
                 "expected_revision": { "type": "integer" },
                 "what": { "type": "string" },
                 "goal_ref": { "type": "string" },
                 "note": { "type": "string" },
-                "evidence_refs": { "type": "array", "items": { "type": "string" } }
+                "evidence_refs": { "type": "array", "items": { "type": "string" } },
+                "branch_id": { "type": "string" },
+                "label": { "type": "string" },
+                "budget_usd": { "type": "number" },
+                "reason": { "type": "string" }
             }),
             &["action"],
         )
