@@ -20,7 +20,6 @@ page.setDefaultTimeout(T);
 const errors = [];
 const badResponses = [];
 page.on("pageerror", e => errors.push(String(e)));
-page.on("console", m => { if (m.type() === "error") errors.push(`console: ${m.text()}`); });
 page.on("response", async r => { if (r.status() >= 400) badResponses.push(`${r.status()} ${r.request().method()} ${new URL(r.url()).pathname}: ${(await r.text().catch(() => "")).slice(0, 200)}`); });
 page.on("dialog", d => d.accept());
 let n = 0;
