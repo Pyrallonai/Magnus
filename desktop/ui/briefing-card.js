@@ -137,6 +137,43 @@ const BriefingCard = (() => {
    */
   async function resolveStagedClick(e, root, after) {
     const t = /** @type {?HTMLElement} */ (e && typeof e.target === "object" ? /** @type {any} */ (e.target) : null);
+    const graceBtn = /** @type {?HTMLButtonElement} */ (t?.closest?.("button[data-grace-op]") || null);
+    if (graceBtn) {
+      const stId = graceBtn.dataset.id || "";
+      const op = /** @type {"cancel"|"send_now"} */ (graceBtn.dataset.graceOp || "cancel");
+      const rev = Number(graceBtn.dataset.rev || "0");
+      graceBtn.disabled = true;
+      try {
+        const command_id = `ui_grace_${stId}_${op}_${Date.now()}`;
+        const res = await Server.staged.grace(stId, { command_id, expected_revision: rev, operation: op });
+        if (typeof toast === "function") {
+          toast(op === "cancel" ? "Scheduled send cancelled." : res?.executed ? "Sent now." : (res?.why || "Updated."));
+        }
+        if (typeof refresh === "function") await refresh();
+        if (after) await after();
+      } catch (err) {
+        if (typeof toast === "function") toast(/** @type {Error} */ (err).message);
+        graceBtn.disabled = false;
+      }
+      return true;
+    }
+    const gradBtn = /** @type {?HTMLButtonElement} */ (t?.closest?.("button[data-staged-graduate]") || null);
+    if (gradBtn) {
+      const stId = gradBtn.dataset.id || "";
+      const scope = gradBtn.dataset.scope || "recipient";
+      const graceSecs = Number(gradBtn.dataset.graceSecs || "300");
+      gradBtn.disabled = true;
+      try {
+        await Server.staged.resolve(stId, { outcome: "sent", scope, grace_window_secs: graceSecs });
+        if (typeof toast === "function") toast("Sent and saved standing rule with undo window.");
+        if (typeof refresh === "function") await refresh();
+        if (after) await after();
+      } catch (err) {
+        if (typeof toast === "function") toast(/** @type {Error} */ (err).message);
+        gradBtn.disabled = false;
+      }
+      return true;
+    }
     const stagedBtn = /** @type {?HTMLButtonElement} */ (t?.closest?.("button[data-staged-act]") || null);
     if (!stagedBtn) return false;
     const stId = stagedBtn.dataset.id || "";

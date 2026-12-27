@@ -376,6 +376,12 @@ const table = [
   ["admin.auditNdjson", [], "GET", "/v1/admin/audit/ndjson", undefined],
   ["admin.auditNdjson", ["actor=ada"], "GET", "/v1/admin/audit/ndjson?actor=ada", undefined],
   ["admin.doctor", [], "GET", "/v1/admin/doctor", undefined],
+  ["staged.grace", ["s 1", { command_id: "c1", expected_revision: 1, operation: "cancel" }], "POST", "/v1/staged/s%201/grace", { command_id: "c1", expected_revision: 1, operation: "cancel" }],
+  ["telemetry.objectives", [], "GET", "/v1/telemetry/objectives", undefined],
+  ["memory.getOpenWork", ["ow 1"], "GET", "/v1/open-work/ow%201", undefined],
+  ["memory.patchOpenWork", ["ow 1", { command_id: "c1", expected_revision: 1, operation: "pause" }], "PATCH", "/v1/open-work/ow%201", { command_id: "c1", expected_revision: 1, operation: "pause" }],
+  ["computers.skills", ["c 1"], "GET", "/v1/computers/c%201/skills", undefined],
+  ["computers.removeSkill", ["c 1", "sync.md"], "DELETE", "/v1/computers/c%201/skills/sync.md", undefined],
 ];
 
 {

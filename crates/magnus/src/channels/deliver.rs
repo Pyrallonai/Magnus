@@ -85,9 +85,9 @@ async fn replies(k: &Arc<Kernel>, out: &dyn Outbound, b: &Binding, now: DateTime
 }
 
 /// Whether an item is an ask a channel carries: an approval, an
-/// interruption, or anything a run is stopped waiting on.
+/// interruption, a 1-tap peer_ask, a browser takeover_request, or anything a run is stopped waiting on.
 fn carried(s: &State, i: &Item) -> bool {
-    i.kind == "approval" || i.kind == "interrupt" || crate::inbox::blocking(s, i)
+    i.kind == "approval" || i.kind == "interrupt" || i.kind == "peer_ask" || i.kind == "takeover_request" || crate::inbox::blocking(s, i)
 }
 
 /// The asks to send the account now: open, theirs, made since they linked,
@@ -115,16 +115,36 @@ pub fn due(s: &State, proactive: &crate::config::Proactive, channel: &str, b: &B
 /// The ask as a channel puts it.
 pub fn ask_of(k: &Kernel, i: &Item) -> Ask {
     let summary: String = i.summary.chars().take(ASK_SUMMARY_MAX_CHARS).collect();
-    let decide = i.kind == "approval" || i.kind == "workflow_gate";
-    let text = if decide {
+    let decide = i.kind == "approval" || i.kind == "workflow_gate" || i.kind == "peer_ask";
+    let text = if i.kind == "peer_ask" {
+        let excerpt: String = i.details["text"].as_str().unwrap_or_default().chars().take(400).collect();
+        if excerpt.is_empty() {
+            format!("Peer request: {summary}")
+        } else {
+            format!("Peer request: {summary}\n\n{excerpt}")
+        }
+    } else if i.kind == "takeover_request" {
+        format!("Magnus needs a quick browser step: {summary}\n\nOpen your computer in Magnus to take control.")
+    } else if decide {
         let consequence = crate::inbox::consequence(i).map(|c| format!("\n\n{c}")).unwrap_or_default();
         format!("Magnus asks you to allow this:\n{summary}{consequence}")
     } else if i.kind == "interrupt" {
         format!("Magnus: {summary}")
+    } else if let Some(opts) = i.details["options"].as_array().filter(|a| !a.is_empty()) {
+        let numbered: Vec<String> = opts.iter().enumerate().filter_map(|(idx, v)| v.as_str().map(|s| format!("{}. {s}", idx + 1))).collect();
+        format!("Magnus needs you: {summary}\n\n{}\n\nAnswer in the Magnus app.", numbered.join("\n"))
     } else {
         format!("Magnus needs you: {summary}\n\nAnswer it in the Magnus app.")
     };
-    let open_url = k.cfg.server.public_url.as_ref().map(|u| if decide { u.approve(Some(&i.id)) } else { format!("{}/#/inbox", u.as_str()) });
+    let open_url = k.cfg.server.public_url.as_ref().map(|u| {
+        if i.kind == "takeover_request" {
+            format!("{}/#/computer", u.as_str())
+        } else if decide {
+            u.approve(Some(&i.id))
+        } else {
+            format!("{}/#/inbox", u.as_str())
+        }
+    });
     Ask { item: i.id.clone(), text, decide, open_url }
 }
 
@@ -191,4 +211,47 @@ async fn settle(k: &Arc<Kernel>, out: &dyn Outbound, b: &Binding, now: DateTime<
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn peer_ask_and_takeover_request_format_as_unblock_cards() {
+        let s = crate::admin_app::tests::server_with("", |_| axum::Router::new()).await;
+        let peer_item = Item {
+            id: "it_peer".into(),
+            kind: "peer_ask".into(),
+            task: None,
+            run: None,
+            person: "mo".into(),
+            summary: "Alice asked your Magnus in #ops".into(),
+            details: json!({ "text": "Can you confirm Q4 forecast?" }),
+            created_at: Utc::now(),
+            resolution: None,
+        };
+        assert!(s.k.read(|st| carried(st, &peer_item)));
+        let peer_ask = ask_of(&s.k, &peer_item);
+        assert!(peer_ask.decide, "peer_ask must render 1-tap Approve/Reject buttons on channels");
+        assert!(peer_ask.text.contains("Q4 forecast"));
+
+        let take_item = Item {
+            id: "it_take".into(),
+            kind: "takeover_request".into(),
+            task: None,
+            run: None,
+            person: "mo".into(),
+            summary: "Sign in to portal".into(),
+            details: json!({}),
+            created_at: Utc::now(),
+            resolution: None,
+        };
+        assert!(s.k.read(|st| carried(st, &take_item)));
+        let take_ask = ask_of(&s.k, &take_item);
+        assert!(!take_ask.decide);
+        assert!(take_ask.text.contains("take control"));
+        s.done().await;
+    }
 }

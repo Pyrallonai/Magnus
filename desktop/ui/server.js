@@ -138,6 +138,13 @@ const Server = (() => {
       resolve: (id, body) => post(`/v1/staged/${enc(id)}`, body),
       /** Execute a checked command on a conditional planned send. @param {Id} id @param {{command_id: string, expected_revision: number, operation: "approve"|"renew_verification"|"authorize_unconditional"|"cancel"}} body */
       condition: (id, body) => post(`/v1/staged/${enc(id)}/condition`, body),
+      /** Cancel or send immediately during a standing-mandate undo grace window. @param {Id} id @param {{command_id: string, expected_revision: number, operation: "cancel"|"send_now"}} body */
+      grace: (id, body) => post(`/v1/staged/${enc(id)}/grace`, body),
+    },
+
+    telemetry: {
+      /** Per-owner objective completion (ECR) and cache-hit efficiency telemetry. */
+      objectives: () => get("/v1/telemetry/objectives"),
     },
 
     /** Apps the agent made, drawn in the conversation, and the elements they may use. */
@@ -301,6 +308,9 @@ const Server = (() => {
       updateCommitment: (/** @type {Id} */ id, /** @type {any} */ body) => put(`/v1/commitments/${enc(id)}`, body),
       removeCommitment: (/** @type {Id} */ id) => del(`/v1/commitments/${enc(id)}`),
       openWork: () => get("/v1/open-work"),
+      getOpenWork: (/** @type {Id} */ id) => get(`/v1/open-work/${enc(id)}`),
+      /** @param {Id} id @param {{command_id: string, expected_revision: number, operation: "amend"|"pause"|"resume"|"cancel"|"take_over"|"reassign", what?: string, note?: string, reason?: string, to_person?: string}} body */
+      patchOpenWork: (id, body) => patch(`/v1/open-work/${enc(id)}`, body),
       dropOpenWork: (/** @type {Id} */ id) => del(`/v1/open-work/${enc(id)}`),
       grants: () => get("/v1/grants"),
       setGrant: (/** @type {Id} */ id, /** @type {any} */ body) => put(`/v1/grants/${enc(id)}`, body),
@@ -463,6 +473,10 @@ const Server = (() => {
       file: (/** @type {Id} */ id, /** @type {string} */ path) => get(`${pc(id)}/files${atPath(path)}`),
       writeFile: (/** @type {Id} */ id, /** @type {string} */ path, /** @type {string} */ dataB64) => put(`${pc(id)}/files`, { path, data_b64: dataB64 }),
       removeFile: (/** @type {Id} */ id, /** @type {string} */ path) => del(`${pc(id)}/files${atPath(path)}`),
+      /** List owner-scoped VM skills under `/workspace/skills/`. */
+      skills: (/** @type {Id} */ id) => get(`${pc(id)}/skills`),
+      /** Delete one owner-scoped VM skill by filename. */
+      removeSkill: (/** @type {Id} */ id, /** @type {string} */ name) => del(`${pc(id)}/skills/${enc(name)}`),
       /** Type into a sign-in form on the computer, outside the agent's sight.
        * @param {Id} identity @param {{target: string, value: string, submit: boolean, save: boolean, username?: string}} body */
       secureForm: (identity, body) => post(`/v1/identities/${enc(identity)}/secure-form`, body),

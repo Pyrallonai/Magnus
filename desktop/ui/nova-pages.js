@@ -35,21 +35,23 @@ const NovaPages = (() => {
       // The person's own routines that still run: a system schedule (the
       // retired heartbeat) or an ended one is not a routine to run.
       const scheds = (App.schedules || []).filter(s => !s.deleted && !s.ended && !s.system);
-      let brief = null, spend = null, commitments = [], suggestions = [], onIt = [];
+      let brief = null, spend = null, commitments = [], suggestions = [], onIt = [], telemetry = null;
       try {
         if (typeof Server !== "undefined" && Server.call) {
-          const [b, sp, cmt, sug, ow] = await Promise.all([
+          const [b, sp, cmt, sug, ow, tel] = await Promise.all([
             Server.call("GET", "/v1/briefing"),
             Server.spend?.get?.().catch(() => null),
             Server.memory?.commitments?.().catch(() => null),
             Server.rules?.suggestions?.().catch(() => null),
             Server.memory?.openWork?.().catch(() => null),
+            Server.telemetry?.objectives?.().catch(() => null),
           ]);
           brief = b;
           spend = sp;
           commitments = (cmt?.commitments || []).filter(c => c.status === "open").slice(0, 5);
           suggestions = (sug?.suggestions || []).slice(0, 4);
           onIt = (ow?.open_work || []).slice(0, 8);
+          telemetry = tel;
         }
       } catch { /* optional endpoint */ }
       const dnd = typeof Notices !== "undefined" && Notices.isDnd?.();
@@ -57,26 +59,39 @@ const NovaPages = (() => {
       const spendCard = spend && Number.isFinite(spend.spent_usd)
         ? `<div class="card"><span class="small muted">Spend This Month</span><strong class="nova-metric-val">${esc(usd(spend.spent_usd))}</strong><span class="small muted">${Number.isFinite(spend.limit_usd) ? `of ${esc(usd(spend.limit_usd))} limit` : "No limit set"}</span></div>`
         : "";
+      const ecrCard = telemetry && typeof telemetry.ecr_pct === "number"
+        ? `<div class="card" data-brief-ecr><span class="small muted">Autonomous Completion</span><strong class="nova-metric-val">${esc(String(Math.round(telemetry.ecr_pct)))}%</strong><span class="small muted">${esc(String(telemetry.autonomous_completed || 0))} of ${esc(String(telemetry.completed || 0))} completed hands-free</span></div>`
+        : "";
+
+      const graceStaged = staged.filter(st => !!st.grace);
+      const reviewStaged = staged.filter(st => !st.grace);
 
       const headline = pending.length
         ? `${pending.length} ${pending.length === 1 ? "decision waits" : "decisions wait"} on you`
-        : staged.length
-          ? `${staged.length} ${staged.length === 1 ? "staged draft waits" : "staged drafts wait"} to be sent`
+        : reviewStaged.length
+          ? `${reviewStaged.length} ${reviewStaged.length === 1 ? "staged draft waits" : "staged drafts wait"} to be sent`
           : "All quiet — nothing needs your attention";
 
       const batchIds = typeof batchableApprovals === "function" ? batchableApprovals(pending) : [];
       const approvalsHtml = pending.length && typeof askCard === "function"
         ? `<section class="nova-brief-sec" data-brief-approvals>
-            <div class="spread"><h2>Needs your decision now</h2>${batchIds.length >= 2 ? `<button type="button" class="primary small" data-brief-batch>Allow all ${batchIds.length}</button>` : ""}</div>
+            <div class="spread"><h2>Needs 1 decision</h2>${batchIds.length >= 2 ? `<button type="button" class="primary small" data-brief-batch>Allow all ${batchIds.length}</button>` : ""}</div>
             <div class="stack">${pending.slice(0, 3).map(i => `<div class="card flat">${askCard(i, i.can_respond !== false)}</div>`).join("")}</div>
             ${pending.length > 3 ? `<p class="small"><a href="#/inbox">View all ${pending.length} waiting in Inbox →</a></p>` : ""}
           </section>`
         : "";
 
-      const stagedHtml = staged.length && typeof stagedDraftCard === "function"
+      const stagedHtml = reviewStaged.length && typeof stagedDraftCard === "function"
         ? `<section class="nova-brief-sec" data-brief-staged>
             <h2>Staged drafts ready to send</h2>
-            <div class="stack">${staged.slice(0, 5).map(st => stagedDraftCard(st)).join("")}</div>
+            <div class="stack">${reviewStaged.slice(0, 5).map(st => stagedDraftCard(st)).join("")}</div>
+          </section>`
+        : "";
+
+      const graceHtml = graceStaged.length && typeof stagedDraftCard === "function"
+        ? `<section class="nova-brief-sec" data-brief-grace>
+            <h2>Auto-sending with undo window</h2>
+            <div class="stack">${graceStaged.slice(0, 5).map(st => stagedDraftCard(st)).join("")}</div>
           </section>`
         : "";
 
@@ -86,7 +101,7 @@ const NovaPages = (() => {
             <div class="stack">${suggestions.map((sg, idx) => `<div class="card flat spread" data-brief-sug="${idx}"><div>
               <strong>${esc(sg.tool.replace(/^[^_]+__/, "").replace(/_/g, " "))}</strong> in <span class="mono">${esc(sg.connector)}</span> → <span class="mono">${esc(sg.destination)}</span>
               <div class="small muted">Approved ${esc(String(sg.count))} times</div></div>
-              <button type="button" class="primary small" data-brief-graduate="${idx}">Allow automatically</button></div>`).join("")}</div>
+              <button type="button" class="primary small" data-brief-graduate="${idx}">Allow with 5m undo</button></div>`).join("")}</div>
           </section>`
         : "";
 
@@ -94,7 +109,7 @@ const NovaPages = (() => {
       const done24h = (App.tasks || []).filter(t => t.status === "completed" && !t.routine && !t.system && t.ended_at && (Date.now() - Date.parse(t.ended_at)) < DAY_MS).slice(0, 5);
       const completedHtml = done24h.length
         ? `<section class="nova-brief-sec" data-brief-completed>
-            <h2>Completed in the last 24 hours</h2>
+            <h2>Done for you (last 24 hours)</h2>
             <div class="stack">${done24h.map(t => `<a class="card flat spread" href="#/task/${enc(t.task_id)}"><div>
               <strong>${esc(t.title || "Completed task")}</strong>
               ${t.summary ? `<div class="small muted">${esc(String(t.summary).split("\n")[0].slice(0, 140))}</div>` : ""}</div>
@@ -112,17 +127,32 @@ const NovaPages = (() => {
           </section>`
         : "";
 
-      // Work Magnus took on and has not finished (open_work.rs): what it
-      // waits on, until when. Waiting is quiet; the person can drop one.
-      const onItLine = (/** @type {any} */ w) => w.status === "needs_you" ? "Waits on you"
-        : [w.waiting_from ? `Waiting on ${w.waiting_from}` : w.waiting_app ? `Waiting on a reply in ${w.waiting_app}` : "Waiting", w.by ? `back to it by ${w.by}` : "", w.then ? `then: ${w.then}` : ""].filter(Boolean).join(" · ");
+      const onItLine = (/** @type {any} */ w) => {
+        const parts = [];
+        if (w.paused) parts.push("Paused");
+        else if (w.status === "needs_you") parts.push(w.blocker?.summary ? `Blocked: ${w.blocker.summary}` : "Needs 1 decision");
+        else if (w.waiting_from) parts.push(`Waiting on ${w.waiting_from}`);
+        else if (w.waiting_app) parts.push(`Waiting on a reply in ${w.waiting_app}`);
+        else parts.push("Active");
+        if (w.by) parts.push(`by ${w.by}`);
+        if (w.channel_origin?.channel) parts.push(`via ${w.channel_origin.channel}`);
+        return parts.join(" · ");
+      };
+      const branchesHtml = (/** @type {any} */ w) => Array.isArray(w.branches) && w.branches.length
+        ? `<div class="row" style="margin-top:4px;flex-wrap:wrap;gap:4px">${w.branches.map(b => `<span class="chip small">${esc(b.label || b.branch_id)} · ${esc(b.status || "active")}</span>`).join("")}</div>`
+        : "";
       const onItHtml = onIt.length
         ? `<section class="nova-brief-sec" data-brief-open-work>
-            <h2>On it</h2>
-            <div class="stack">${onIt.map(w => `<div class="card flat spread" data-brief-ow="${esc(w.id)}"><div>
+            <h2>In flight</h2>
+            <div class="stack">${onIt.map(w => `<div class="card flat spread" data-brief-ow="${esc(w.id)}" data-ow-rev="${esc(String(w.revision || 0))}"><div>
               <strong>${esc(w.what || "")}</strong>
-              <div class="small muted">${esc(onItLine(w))}</div></div>
-              <button type="button" class="small" data-brief-ow-drop="${esc(w.id)}">Drop</button></div>`).join("")}</div>
+              <div class="small muted">${esc(onItLine(w))}</div>
+              ${branchesHtml(w)}</div>
+              <div class="row" style="flex-wrap:wrap">
+                <button type="button" class="small" data-ow-op="${w.paused ? "resume" : "pause"}" data-ow-id="${esc(w.id)}" data-ow-rev="${esc(String(w.revision || 0))}">${w.paused ? "Resume" : "Pause"}</button>
+                <button type="button" class="small" data-ow-op="take_over" data-ow-id="${esc(w.id)}" data-ow-rev="${esc(String(w.revision || 0))}">Take over</button>
+                <button type="button" class="small" data-ow-op="cancel" data-ow-id="${esc(w.id)}" data-ow-rev="${esc(String(w.revision || 0))}">Cancel</button>
+              </div></div>`).join("")}</div>
           </section>`
         : "";
 
@@ -148,7 +178,7 @@ const NovaPages = (() => {
       paint(main, `<div class="nova-briefing-page">
         <header class="nova-brief-head">
           <div>
-            <span class="small muted">Executive Morning Briefing</span>
+            <span class="small muted">Outcome Cockpit</span>
             <h1>${esc(headline)}</h1>
             ${summaryHtml}
           </div>
@@ -165,15 +195,17 @@ const NovaPages = (() => {
           </div>
         </header>
         <div class="nova-brief-metrics">
-          <div class="card"><span class="small muted">Pending Decisions</span><strong class="nova-metric-val">${pending.length}</strong><span class="small muted">${pending.length ? "Waiting for your approval" : "Queue clear"}</span></div>
+          <div class="card"><span class="small muted">Needs 1 Decision</span><strong class="nova-metric-val">${pending.length}</strong><span class="small muted">${pending.length ? "Waiting for your approval" : "Queue clear"}</span></div>
+          ${ecrCard}
           <div class="card"><span class="small muted">Quiet Routines</span><strong class="nova-metric-val">${scheds.length}</strong><span class="small muted">Run silently in background</span></div>
           ${spendCard}
         </div>
         ${approvalsHtml}
         ${stagedHtml}
+        ${graceHtml}
         ${trustHtml}
-        ${completedHtml}
         ${onItHtml}
+        ${completedHtml}
         ${commitmentsHtml}
         <section class="nova-brief-sec">
           <h2>Quiet Routines</h2>
@@ -226,10 +258,23 @@ const NovaPages = (() => {
           if (!sg) return;
           gradBtn.disabled = true;
           try {
-            await Server.rules.save(null, { connector: sg.connector, tool: sg.tool, destinations: [sg.destination], effect: "allow", words: sg.words });
-            toast("Standing rule saved.");
+            await Server.rules.save(null, { connector: sg.connector, tool: sg.tool, destinations: [sg.destination], effect: "allow", words: sg.words, grace_window_secs: 300, tier: 2 });
+            toast("Standing rule saved with 5-minute undo window.");
             await draw();
           } catch (err) { toast(err.message); gradBtn.disabled = false; }
+          return;
+        }
+        const owOpBtn = /** @type {?HTMLButtonElement} */ (t.closest?.("[data-ow-op]"));
+        if (owOpBtn) {
+          const wid = owOpBtn.dataset.owId || "";
+          const op = /** @type {"pause"|"resume"|"cancel"|"take_over"} */ (owOpBtn.dataset.owOp || "cancel");
+          const rev = Number(owOpBtn.dataset.owRev || "0");
+          owOpBtn.disabled = true;
+          try {
+            await Server.memory.patchOpenWork(wid, { command_id: `ui_ow_${wid}_${op}_${Date.now()}`, expected_revision: rev, operation: op });
+            toast(op === "pause" ? "Work paused." : op === "resume" ? "Work resumed." : op === "take_over" ? "Taken over by you." : "Work cancelled.");
+            await draw();
+          } catch (err) { toast(err.message); owOpBtn.disabled = false; }
           return;
         }
         const owBtn = /** @type {?HTMLButtonElement} */ (t.closest?.("[data-brief-ow-drop]"));

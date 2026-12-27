@@ -547,8 +547,16 @@ function stagedDraftCard(st) {
   const scopeLabels = { once: "Just this once", recipient: "Always allow this recipient", domain: "Always allow this domain" };
   const plan = st.plan || null;
   const cond = st.condition || null;
+  const grace = st.grace || null;
+  const hint = st.graduation_hint || null;
   const approved = !!(plan && plan.approved_by);
-  const rev = cond && typeof cond.revision === "number" ? cond.revision : 0;
+  const rev = cond && typeof cond.revision === "number" ? cond.revision : (grace && typeof grace.revision === "number" ? grace.revision : 0);
+  const graceButtons = grace
+    ? (grace.state === "dispatch_unresolved"
+      ? `<button type="button" data-grace-op="cancel" data-id="${esc(st.id)}" data-rev="${rev}">Cancel pending</button>`
+      : `<button type="button" class="primary" data-grace-op="send_now" data-id="${esc(st.id)}" data-rev="${rev}">Send now</button>
+         <button type="button" data-grace-op="cancel" data-id="${esc(st.id)}" data-rev="${rev}">Cancel send</button>`)
+    : null;
   const condButtons = cond
     ? (cond.state === "dispatch_unresolved"
       ? `<button type="button" data-cond-op="cancel" data-id="${esc(st.id)}" data-rev="${rev}">Cancel pending</button>`
@@ -562,22 +570,33 @@ function stagedDraftCard(st) {
           : `<button type="button" class="primary" data-cond-op="approve" data-id="${esc(st.id)}" data-rev="${rev}">Approve</button>
             <button type="button" data-cond-op="cancel" data-id="${esc(st.id)}" data-rev="${rev}">Discard</button>`)
     : null;
-  const buttons = condButtons !== null
-    ? condButtons
-    : !plan
-      ? `${scopes.length > 1 ? `<select data-staged-scope aria-label="Future scope">${scopes.map(s => `<option value="${esc(s)}">${esc(scopeLabels[s] || s)}</option>`).join("")}</select>` : ""}
-        <button type="button" class="primary" data-staged-act="sent" data-id="${esc(st.id)}">Send</button>
-        <button type="button" data-staged-act="discarded" data-id="${esc(st.id)}">Discard</button>`
-      : approved
-        ? `<button type="button" data-staged-act="sent" data-id="${esc(st.id)}">Send now</button>
-        <button type="button" data-staged-act="discarded" data-id="${esc(st.id)}">Cancel it</button>`
-        : `<button type="button" class="primary" data-staged-act="sent" data-id="${esc(st.id)}">Approve</button>
-        <button type="button" data-staged-act="discarded" data-id="${esc(st.id)}">Discard</button>`;
+  const buttons = graceButtons !== null
+    ? graceButtons
+    : condButtons !== null
+      ? condButtons
+      : !plan
+        ? `${scopes.length > 1 ? `<select data-staged-scope aria-label="Future scope">${scopes.map(s => `<option value="${esc(s)}">${esc(scopeLabels[s] || s)}</option>`).join("")}</select>` : ""}
+          <button type="button" class="primary" data-staged-act="sent" data-id="${esc(st.id)}">Send</button>
+          ${hint ? `<button type="button" data-staged-graduate data-id="${esc(st.id)}" data-scope="${esc(hint.scope)}" data-grace-secs="${esc(String(hint.suggested_grace_window_secs || 300))}">Send &amp; auto-allow ${esc(hint.destination)} (5m undo)</button>` : ""}
+          <button type="button" data-staged-act="discarded" data-id="${esc(st.id)}">Discard</button>`
+        : approved
+          ? `<button type="button" data-staged-act="sent" data-id="${esc(st.id)}">Send now</button>
+          <button type="button" data-staged-act="discarded" data-id="${esc(st.id)}">Cancel it</button>`
+          : `<button type="button" class="primary" data-staged-act="sent" data-id="${esc(st.id)}">Approve</button>
+          <button type="button" data-staged-act="discarded" data-id="${esc(st.id)}">Discard</button>`;
+  const graceLine = grace && grace.dispatch_at
+    ? `<p class="small" data-staged-grace>Auto-sends ${esc(new Date(grace.dispatch_at).toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit", second: "2-digit" }))} under standing rule — cancel before then if needed.</p>`
+    : "";
+  const hintLine = hint
+    ? `<p class="small muted" data-staged-hint>Sent unedited ${esc(String(hint.streak))} times to ${esc(hint.destination)} — ready for a standing rule with a 5-minute undo window.</p>`
+    : "";
   return `<article class="card item" data-staged="${esc(st.id)}">
-    <div class="spread"><span class="kind">${plan ? "Planned send" : "Staged draft"} · ${esc(st.app_title || st.app)}${st.account ? ` · ${esc(st.account)}` : ""}</span><span class="small faint">${esc(when(st.created_at))}</span></div>
+    <div class="spread"><span class="kind">${grace ? "Scheduled send (undo window)" : plan ? "Planned send" : "Staged draft"} · ${esc(st.app_title || st.app)}${st.account ? ` · ${esc(st.account)}` : ""}</span><span class="small faint">${esc(when(st.created_at))}</span></div>
     <p class="ask-sentence">${esc(st.sentence || st.tool)}</p>
     ${plan ? `<p class="small" data-staged-plan>${esc(planLine(st))}</p>` : ""}
-    ${fieldsHtml && !approved ? `<details class="ask-edit" data-staged-edit><summary class="small">${plan ? "Edit before approving" : "Edit draft before sending"}</summary><div class="stack" style="margin-top:6px">${fieldsHtml}</div></details>` : ""}
+    ${graceLine}
+    ${hintLine}
+    ${fieldsHtml && !approved && !grace ? `<details class="ask-edit" data-staged-edit><summary class="small">${plan ? "Edit before approving" : "Edit draft before sending"}</summary><div class="stack" style="margin-top:6px">${fieldsHtml}</div></details>` : ""}
     <div class="row" style="margin-top:8px;flex-wrap:wrap">
       ${buttons}
     </div>

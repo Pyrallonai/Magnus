@@ -137,24 +137,32 @@ impl Kernel {
         }
     }
 
-    /// Once discovery ended having noticed something: one notice, "Here's
-    /// what I know about you", leading to the You page. In quiet hours it
-    /// waits to ping until they end, as an interruption does. Sent once
-    /// ever, whichever end calls it; none when nothing was noticed.
+    /// Once discovery ended having noticed something or prepared a private
+    /// draft/artifact: one notice leading to the You page or Briefing. In quiet
+    /// hours it waits to ping until they end, as an interruption does. Sent once
+    /// ever, whichever end calls it; none when nothing was noticed or prepared.
     pub(crate) async fn tell_discovery(&self, run: &str) -> anyhow::Result<()> {
         let _one = TELLING.lock().await;
-        let Some((person, n)) = self.read(|s| {
+        let Some((person, n, prepared)) = self.read(|s| {
             let r = s.runs.get(run).filter(|r| is_discovery(r) && r.status.terminal())?;
             let told = s.inbox.items().values().any(|i| i.person == r.person && i.kind == "notice" && i.details["reason"] == DISCOVERY);
             let n = s.onboarding.noticed_of(&r.person).filter(|x| x.run == run).count();
-            (!told && n > 0).then(|| (r.person.clone(), n))
+            let staged = s.staged.open_for(&r.person).into_iter().filter(|st| st.run == run).count();
+            let artifacts = s.artifacts_of(&r.person).into_iter().filter(|a| a.versions.iter().any(|m| m.run.as_deref() == Some(run))).count();
+            let prepared = staged + artifacts;
+            (!told && (n > 0 || prepared > 0)).then(|| (r.person.clone(), n, prepared))
         }) else {
             return Ok(());
         };
         let at = self.notify_due(&person);
-        let details = json!({ "reason": DISCOVERY, "run": run, "noticed": n, "link": YOU_PAGE, "notify_at": at.to_rfc3339() });
+        let (summary, link) = if prepared > 0 && n == 0 {
+            (format!("Magnus prepared {prepared} ready-to-review draft{} from your connected apps", if prepared == 1 { "" } else { "s" }), "#/briefing")
+        } else {
+            (DISCOVERY_NOTICE.to_string(), YOU_PAGE)
+        };
+        let details = json!({ "reason": DISCOVERY, "run": run, "noticed": n, "prepared": prepared, "link": link, "notify_at": at.to_rfc3339() });
         // The kernel's own notice, of no task, as the ideas notice is.
-        let notice = self.notice_to(None, None, person, DISCOVERY_NOTICE.to_string(), details);
+        let notice = self.notice_to(None, None, person, summary, details);
         self.emit("kernel", notice).await?;
         Ok(())
     }
