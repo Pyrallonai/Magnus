@@ -21,6 +21,7 @@ mod store;
 #[cfg(test)]
 mod tests;
 mod tool;
+pub mod verify;
 
 pub use routes::router;
 pub use store::{Write, Wrote};

@@ -353,6 +353,7 @@ impl Kernel {
         });
         let ids: Vec<String> = runs.iter().map(|(r, _)| r.clone()).collect();
         let answered = self.read(|s| super::driving::answered_by_handback(s, id, &ids));
+        let answered_for_work = answered.clone();
         let actor = format!("person:{}", who.id);
         let now = Utc::now();
         let report = json!({ "stopped": cleared.stopped, "stopped_count": cleared.stopped_count, "removed": cleared.removed });
@@ -379,6 +380,12 @@ impl Kernel {
         }
         self.emit_all(evs).await.map_err(failed)?;
         drop(decide);
+        for req_id in answered_for_work {
+            let clear_evs: Vec<(String, Ev)> = self.read(|s| s.open_work.open_of(&who.id).filter_map(|w| Self::clear_work_blocker_event(s, &who.id, &w.id, &req_id)).collect());
+            for (act, ev) in clear_evs {
+                let _ = self.emit(&act, ev).await;
+            }
+        }
         for (run, _) in &runs {
             self.wake(run);
         }

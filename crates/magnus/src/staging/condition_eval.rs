@@ -64,7 +64,7 @@ fn verify_bound_condition_and_item<'a>(s: &'a State, b: &DispatchBinding, resend
                     return Err("bound connection generation changed before intent commit");
                 }
                 if let Some(feed) = s.observation.get(&src.binding_id) {
-                    if !feed.active_gaps.is_empty() || !feed.latest_page_strict_ok {
+                    if !feed.gaps_affecting(cond.start_at).is_empty() || !feed.latest_page_strict_ok {
                         return Err("bound observation feed recorded a coverage gap before intent commit");
                     }
                 } else {
@@ -275,7 +275,7 @@ impl Kernel {
                 connection_pending,
                 connection_generation,
                 has_active_grant: connector_ok && !halted,
-                active_gaps: feed.map(|f| f.active_gaps.clone()).unwrap_or_default(),
+                active_gaps: feed.map(|f| f.gaps_affecting(cond.start_at)).unwrap_or_default(),
                 last_read_start: feed.and_then(|f| f.last_read_start),
                 last_read_finish: feed.and_then(|f| f.last_read_finish),
                 cursor_ref: feed.and_then(|f| f.cursor_ref.clone()),
@@ -413,7 +413,7 @@ impl Kernel {
                     let Some(feed) = s.observation.get(&proof.binding_id) else {
                         return CheckedPlan::Conflict("bound feed state missing");
                     };
-                    if feed.cursor_ref.as_deref() != Some(proof.cursor_ref.as_str()) || !feed.active_gaps.is_empty() || !feed.latest_page_strict_ok {
+                    if feed.cursor_ref.as_deref() != Some(proof.cursor_ref.as_str()) || !feed.gaps_affecting(cond.start_at).is_empty() || !feed.latest_page_strict_ok {
                         return CheckedPlan::Conflict("feed coverage changed before reservation commit");
                     }
                 }

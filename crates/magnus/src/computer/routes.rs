@@ -22,6 +22,7 @@ pub fn router() -> Router<Arc<Kernel>> {
     Router::new()
         .merge(crate::ui_actions::router())
         .merge(super::devview::router())
+        .merge(super::skills::router())
         .route("/v1/computers", get(list).post(create))
         .route("/v1/computers/{id}", get(one))
         .route("/v1/computers/{id}/start", post(start))

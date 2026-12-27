@@ -88,6 +88,12 @@ pub struct FeedAdvancedPayload {
     pub change_count: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider_sequence: Option<String>,
+    /// Whether this committed page satisfied `observation::coverage::page_satisfies_strict_absence`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strict_absence_ok: Option<bool>,
+    /// Provider-reported completeness basis (`history_replay_complete`, `eventual_delta`, `incomplete`, etc.).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub completeness_basis: Option<String>,
     /// Erasable provider cursor / historyId / deltaLink (stored in `public.content`).
     #[serde(default)]
     pub cursor_secret: Option<String>,

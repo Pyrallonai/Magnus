@@ -209,9 +209,221 @@ fn slice_chars(text: &str, offset: usize, limit: usize) -> (String, usize, bool)
     (sliced, total, truncated)
 }
 
+fn is_xlsx(name: &str, media: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".xlsx") || media.eq_ignore_ascii_case("application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+}
+
+fn is_pptx(name: &str, media: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".pptx") || media.eq_ignore_ascii_case("application/vnd.openxmlformats-officedocument.presentationml.presentation")
+}
+
+fn is_pdf(name: &str, media: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".pdf") || media.eq_ignore_ascii_case("application/pdf")
+}
+
+fn extract_xlsx_text(bytes: &[u8]) -> std::result::Result<String, String> {
+    let Some(book) = crate::artifact::ooxml::xlsx::read(bytes) else {
+        return Err("could not parse .xlsx workbook".into());
+    };
+    let mut out = String::new();
+    for sheet in &book.sheets {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!("# Sheet: {}\n", sheet.name));
+        for row in &sheet.rows {
+            let line: Vec<String> = row
+                .iter()
+                .map(|c| {
+                    let display = if !c.shown.is_empty() { &c.shown } else { &c.v };
+                    if c.kind == crate::artifact::ooxml::sheet::Kind::Error {
+                        format!("[ERROR:{display}]")
+                    } else {
+                        display.to_string()
+                    }
+                })
+                .collect();
+            if line.iter().any(|s| !s.is_empty()) {
+                out.push_str(&line.join("\t"));
+                out.push('\n');
+            }
+        }
+    }
+    Ok(out.trim().to_string())
+}
+
+fn extract_pptx_text(bytes: &[u8]) -> std::result::Result<String, String> {
+    let Some(deck) = crate::artifact::ooxml::pptx_read::read(bytes) else {
+        return Err("could not parse .pptx presentation".into());
+    };
+    let mut out = String::new();
+    for (idx, slide) in deck.slides.iter().enumerate() {
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&format!("# Slide {}\n", idx + 1));
+        if let Ok(val) = serde_json::to_value(slide) {
+            collect_slide_strings(&val, &mut out);
+        }
+    }
+    Ok(out.trim().to_string())
+}
+
+fn collect_slide_strings(v: &Value, out: &mut String) {
+    match v {
+        Value::String(s) => {
+            let t = s.trim();
+            if !t.is_empty() && !t.starts_with('#') && !t.starts_with("media:") {
+                out.push_str(t);
+                out.push('\n');
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr {
+                collect_slide_strings(item, out);
+            }
+        }
+        Value::Object(map) => {
+            for (k, val) in map {
+                if matches!(k.as_str(), "title" | "subtitle" | "text" | "body" | "right" | "notes" | "rows" | "value" | "label" | "runs" | "shapes") {
+                    collect_slide_strings(val, out);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Bounded pure-Rust PDF text extractor: reads Magnus-authored PDFs via
+/// `artifact::pdf::read` first, and falls back to extracting PDF literal text
+/// strings from uncompressed and FlateDecode content streams.
+fn extract_pdf_text(bytes: &[u8]) -> std::result::Result<String, String> {
+    if !bytes.starts_with(b"%PDF-") {
+        return Err("invalid PDF header".into());
+    }
+    if let Some(doc) = crate::artifact::pdf::read(bytes) {
+        if let Ok(val) = serde_json::to_value(&doc) {
+            let mut out = String::new();
+            collect_slide_strings(&val, &mut out);
+            if !out.trim().is_empty() {
+                return Ok(out.trim().to_string());
+            }
+        }
+    }
+    let mut out = String::new();
+    extract_pdf_literals(bytes, &mut out);
+    // Also inspect FlateDecode streams up to MAX_DOCX_UNCOMPRESSED_BYTES total.
+    let mut pos = 0usize;
+    let mut budget = MAX_DOCX_UNCOMPRESSED_BYTES;
+    while pos < bytes.len() && budget > 0 {
+        let Some(rel) = bytes[pos..].windows(6).position(|w| w == b"stream") else { break };
+        let mut s_start = pos + rel + 6;
+        if bytes.get(s_start) == Some(&b'\r') {
+            s_start += 1;
+        }
+        if bytes.get(s_start) == Some(&b'\n') {
+            s_start += 1;
+        }
+        let Some(end_rel) = bytes[s_start..].windows(9).position(|w| w == b"endstream") else { break };
+        let stream_bytes = &bytes[s_start..s_start + end_rel];
+        let dec = flate2::read::ZlibDecoder::new(stream_bytes);
+        let mut buf = Vec::new();
+        use std::io::Read;
+        if dec.take(budget as u64).read_to_end(&mut buf).is_ok() && !buf.is_empty() {
+            budget = budget.saturating_sub(buf.len());
+            extract_pdf_literals(&buf, &mut out);
+        }
+        pos = s_start + end_rel + 9;
+    }
+    let trimmed = out.trim().to_string();
+    if trimmed.is_empty() {
+        Err("PDF contains no extractable text layer (may be scanned image)".into())
+    } else {
+        Ok(trimmed)
+    }
+}
+
+fn extract_pdf_literals(stream: &[u8], out: &mut String) {
+    let mut i = 0usize;
+    let mut in_bt = false;
+    while i < stream.len() {
+        if !in_bt {
+            if stream[i..].starts_with(b"BT") && (i == 0 || stream[i - 1].is_ascii_whitespace()) {
+                in_bt = true;
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if stream[i..].starts_with(b"ET") && (i == 0 || stream[i - 1].is_ascii_whitespace()) {
+            in_bt = false;
+            if !out.ends_with('\n') && !out.is_empty() {
+                out.push('\n');
+            }
+            i += 2;
+            continue;
+        }
+        if stream[i] == b'(' {
+            i += 1;
+            let mut depth = 1usize;
+            let mut chunk = String::new();
+            while i < stream.len() && depth > 0 {
+                let b = stream[i];
+                if b == b'\\' && i + 1 < stream.len() {
+                    i += 1;
+                    match stream[i] {
+                        b'n' => chunk.push('\n'),
+                        b'r' => chunk.push('\r'),
+                        b't' => chunk.push('\t'),
+                        other if other.is_ascii_graphic() || other == b' ' => chunk.push(other as char),
+                        _ => {}
+                    }
+                    i += 1;
+                    continue;
+                }
+                if b == b'(' {
+                    depth += 1;
+                } else if b == b')' {
+                    depth -= 1;
+                    if depth == 0 {
+                        i += 1;
+                        break;
+                    }
+                }
+                if (0x20..=0x7e).contains(&b) {
+                    chunk.push(b as char);
+                }
+                i += 1;
+            }
+            let t = chunk.trim();
+            if !t.is_empty() {
+                if !out.is_empty() && !out.ends_with('\n') && !out.ends_with(' ') {
+                    out.push(' ');
+                }
+                out.push_str(t);
+            }
+            continue;
+        }
+        i += 1;
+    }
+}
+
 fn decode_bytes_to_text(name: &str, media: &str, bytes: &[u8]) -> std::result::Result<String, String> {
     if is_docx(name, media) {
         return extract_docx_text(bytes);
+    }
+    if is_xlsx(name, media) {
+        return extract_xlsx_text(bytes);
+    }
+    if is_pptx(name, media) {
+        return extract_pptx_text(bytes);
+    }
+    if is_pdf(name, media) {
+        return extract_pdf_text(bytes);
     }
     if is_text_media(name, media) {
         return Ok(String::from_utf8_lossy(bytes).into_owned());

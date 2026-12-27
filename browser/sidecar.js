@@ -81,8 +81,57 @@ function parseTarget(target) {
   return null;
 }
 
+const MAX_NETWORK_ENTRIES = 50;
+const MAX_NETWORK_BODY_BYTES = 16 * 1024;
+const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
+const WORKSPACE_ROOT = '/workspace';
+const DOWNLOAD_DIR = '/workspace/downloads';
+
+function attachObservers(entry, page) {
+  if (!page || page.__magnusObserved) return;
+  page.__magnusObserved = true;
+  page.on('response', async res => {
+    try {
+      const url = res.url();
+      if (!url.startsWith('http://') && !url.startsWith('https://')) return;
+      const ct = (res.headers()['content-type'] || '').toLowerCase();
+      const status = res.status();
+      const method = res.request().method();
+      let preview = '';
+      if (ct.includes('json') || ct.includes('csv') || ct.includes('text/plain') || ct.includes('xml')) {
+        const buf = await res.body().catch(() => null);
+        if (buf && buf.length > 0) {
+          preview = hide(entry.filled, buf.subarray(0, MAX_NETWORK_BODY_BYTES).toString('utf8'));
+        }
+      }
+      entry.network.push({ url: hide(entry.filled, url), method, status, content_type: ct.slice(0, 80), preview });
+      if (entry.network.length > MAX_NETWORK_ENTRIES) entry.network.shift();
+    } catch {}
+  });
+  if (vmProfile) {
+    page.on('download', async dl => {
+      try {
+        fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
+        const rawName = path.basename(dl.suggestedFilename() || 'download.bin').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120) || 'download.bin';
+        const dest = path.join(DOWNLOAD_DIR, `${Date.now()}-${rawName}`);
+        await dl.saveAs(dest);
+        const st = fs.statSync(dest);
+        if (st.size > MAX_DOWNLOAD_BYTES) {
+          fs.unlinkSync(dest);
+          entry.downloads.push({ name: rawName, error: `download exceeded ${MAX_DOWNLOAD_BYTES} bytes` });
+        } else {
+          entry.downloads.push({ name: rawName, path: dest, bytes: st.size, url: hide(entry.filled, dl.url()) });
+        }
+        if (entry.downloads.length > MAX_NETWORK_ENTRIES) entry.downloads.shift();
+      } catch {}
+    });
+  }
+}
+
 function trackPages(entry) {
+  attachObservers(entry, entry.page);
   entry.context.on('page', newPage => {
+    attachObservers(entry, newPage);
     if (!entry.rendering) {
       entry.page = newPage;
       entry.frames = [];
@@ -118,10 +167,10 @@ async function vmEntry(run) {
       userAgent: DEFAULT_USER_AGENT,
       args: ['--disable-dev-shm-usage', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp', '--disable-gpu', ...STEALTH_ARGS],
       proxy: { server: vmProxy },
-      viewport: { width: 1280, height: 860 }, acceptDownloads: false,
+      viewport: { width: 1280, height: 860 }, acceptDownloads: true,
     });
     await context.addInitScript(STEALTH_INIT_SCRIPT);
-    r = { context, page: context.pages()[0] || await context.newPage(), filled: new Set(), frames: [], rendering: 0 };
+    r = { context, page: context.pages()[0] || await context.newPage(), filled: new Set(), frames: [], rendering: 0, network: [], downloads: [] };
     trackPages(r);
     runs.set(run, r);
   }
@@ -160,7 +209,7 @@ async function runEntry(run) {
     if (at !== epoch) { await context.close().catch(() => {}); throw new Error('The browser was closed.'); }
     await context.addInitScript(STEALTH_INIT_SCRIPT);
     const p = await context.newPage();
-    r = { context, page: p, filled: new Set(), frames: [], rendering: 0 };
+    r = { context, page: p, filled: new Set(), frames: [], rendering: 0, network: [], downloads: [] };
     trackPages(r);
     runs.set(run, r);
   }
@@ -398,6 +447,30 @@ async function handle(req) {
     }
     case 'back': { await p.goBack({ timeout: 15000 }).catch(() => {}); return { text: await snapshotEntry(entry) }; }
     case 'screenshot': { visiblePage(p); await refuseIfShown(p, entry.filled); const b = await p.screenshot({ type: 'png' }); return { image_b64: b.toString('base64'), text: `URL: ${p.url()}` }; }
+    case 'network_log': {
+      const filter = typeof req.filter === 'string' ? req.filter.toLowerCase() : '';
+      const limit = Number.isFinite(Number(req.limit)) ? Math.min(Math.max(1, Number(req.limit)), MAX_NETWORK_ENTRIES) : 20;
+      const items = (entry.network || []).filter(n => !filter || n.url.toLowerCase().includes(filter) || n.content_type.includes(filter)).slice(-limit);
+      return { entries: items, text: JSON.stringify(items) };
+    }
+    case 'downloads': {
+      const items = entry.downloads || [];
+      return { downloads: items, text: JSON.stringify(items) };
+    }
+    case 'upload': {
+      if (!vmProfile) throw new Error('File uploads are supported only inside a computer browser session.');
+      const rawPath = typeof req.path === 'string' ? req.path.trim() : '';
+      if (!rawPath) throw new Error('path is required');
+      const resolved = path.resolve(rawPath);
+      if (resolved !== WORKSPACE_ROOT && !resolved.startsWith(`${WORKSPACE_ROOT}/`)) {
+        throw new Error('Uploads must come from /workspace.');
+      }
+      if (!fs.existsSync(resolved) || !fs.statSync(resolved).isFile()) {
+        throw new Error(`No file at ${resolved}`);
+      }
+      await locate(p, req.target, entry.frames).setInputFiles(resolved, { timeout: ACTION_MS });
+      return { uploaded: resolved, text: await snapshotEntry(entry) };
+    }
     default: return { error: `unknown op ${op}` };
   }
 }

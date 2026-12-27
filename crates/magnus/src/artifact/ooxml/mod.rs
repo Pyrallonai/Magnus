@@ -15,7 +15,7 @@ mod package;
 mod parts;
 pub mod pptx;
 mod pptx_foreign;
-mod pptx_read;
+pub(crate) mod pptx_read;
 pub mod sheet;
 mod sheet_look;
 pub mod slide_layout;

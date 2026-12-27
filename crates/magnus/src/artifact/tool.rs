@@ -92,12 +92,17 @@ fn refused(why: impl std::fmt::Display) -> Said {
     (format!("Nothing was changed: {why}."), true, None)
 }
 
-/// A write's outcome, as the model and the app are told it.
-fn said(w: Wrote) -> Said {
+/// A write's outcome, as the model and the app are told it, with optional runtime verification facts.
+fn said_verified(w: Wrote, verification: Option<super::verify::ArtifactVerification>) -> Said {
     match w {
         Wrote::Version { id, version, merged } => {
             let how = if merged { ", merged with changes made since" } else { "" };
-            (format!("{id} is at version {version}{how}."), false, Some(json!({ "artifact": id, "version": version })))
+            let note = verification.as_ref().map_or_else(String::new, |v| v.summary_note());
+            let mut data = json!({ "artifact": id, "version": version });
+            if let Some(v) = verification {
+                data["verification"] = json!(v);
+            }
+            (format!("{id} is at version {version}{how}.{note}"), false, Some(data))
         }
         Wrote::Conflicts { head, conflicts } => refused(format!("{} parts were changed since, and it is at version {head} now: read it again", conflicts.len())),
         Wrote::Refused(why) => refused(why),
@@ -164,7 +169,10 @@ impl Kernel {
             Err(why) => return Ok(refused(why)),
         };
         Ok(match written(format, title, &content) {
-            Ok(body) => said(self.artifact_make(Write { person: &run.person, run: Some(run), title: Some(title), body }, Kind::Doc).await?),
+            Ok(body) => {
+                let verification = super::verify::verify_body(&body);
+                said_verified(self.artifact_make(Write { person: &run.person, run: Some(run), title: Some(title), body }, Kind::Doc).await?, Some(verification))
+            }
             Err(why) => refused(why),
         })
     }
@@ -182,7 +190,10 @@ impl Kernel {
             Err(why) => return Ok(refused(why)),
         };
         Ok(match written(format, &title, &content) {
-            Ok(body) => said(self.artifact_edit(id, base, Write { person: &run.person, run: Some(run), title: None, body }).await?),
+            Ok(body) => {
+                let verification = super::verify::verify_body(&body);
+                said_verified(self.artifact_edit(id, base, Write { person: &run.person, run: Some(run), title: None, body }).await?, Some(verification))
+            }
             Err(why) => refused(why),
         })
     }

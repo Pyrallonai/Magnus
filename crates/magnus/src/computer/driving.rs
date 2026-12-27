@@ -144,9 +144,6 @@ impl Kernel {
         let Ok(Some(computer)) = self.computer_for(&self.owner_of_run(&r)).await else {
             return Ok(("There is no computer for a person to take over.".into(), true, None));
         };
-        if self.run_kind(run).is_background() {
-            return Ok(("Taking over needs a person, and this work has no one to ask.".into(), true, None));
-        }
         if let Some(open) = self.read(|s| open_request(s, run).map(|i| i.id.clone())) {
             return Ok((format!("You have already asked (item {open}). This run waits for the person."), false, None));
         }
@@ -155,7 +152,24 @@ impl Kernel {
             Ok(ev) => ev,
             Err(e) => return Ok((e, true, None)),
         };
+        let summary = input["why"].as_str().unwrap_or("Take over computer").trim().to_string();
         self.emit("kernel", ev).await?;
+        let thread = self.read(|s| s.tasks.get(&r.task).and_then(|t| t.chat.as_ref()).map(|c| c.thread.clone()));
+        let linked_work: Vec<String> = self.read(|s| s.open_work.open_of(&r.person).filter(|w| w.concerns(&r.id, &r.task, thread.as_deref())).map(|w| w.id.clone()).collect());
+        for work_id in linked_work {
+            let _ = self
+                .bind_work_blocker(crate::open_work::WorkBlockerSpec {
+                    person: &r.person,
+                    work_id: &work_id,
+                    run_id: &r.id,
+                    request_id: &id,
+                    operation_id: Some("takeover".into()),
+                    kind: "takeover_request",
+                    summary: &summary,
+                    blocks_all_branches: false,
+                })
+                .await;
+        }
         Ok((
             format!(
                 "The person has been asked to take over your computer (item {id}), and this run waits. When you continue, take a fresh screenshot: the screen will have changed."

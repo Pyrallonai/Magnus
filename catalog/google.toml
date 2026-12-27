@@ -238,7 +238,7 @@ revision_field = "revision"
 direction_field = "direction"
 receipt_time_field = "received_at"
 pagination = "history_replay"
-supported_predicates = ["discovery", "positive_reply"]
+supported_predicates = ["discovery", "positive_reply", "strict_negative_absence"]
 
 [[watch]]
 tool = "calendar_list_events"

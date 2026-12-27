@@ -31,12 +31,14 @@ impl Predicate {
 }
 
 /// Kernel-supported predicates per native adapter kind.
-/// Revision 2 §1.2 / §2.0: neither mail connector is certified for strict negative
-/// absence at commissioning; enable only for a specific adapter version with a
-/// documented provider guarantee and passing positive, negative, gap, and race tests.
+/// Phase 1A: `gmail_history_v1` anchors `/profile` `historyId` prior to seeding
+/// and replays complete monotonic history (`history_replay_complete`), so it is
+/// certified for `StrictNegativeAbsence` when gap-free and unambiguous.
+/// `graph_messages_delta_v1` remains eventual synchronization (`eventual_delta`)
+/// and stays uncertified for strict negative absence.
 fn kernel_supported_for_adapter(adapter_kind: &str) -> &'static [Predicate] {
     match adapter_kind {
-        ADAPTER_GMAIL_HISTORY_V1 => &[Predicate::Discovery, Predicate::PositiveReply],
+        ADAPTER_GMAIL_HISTORY_V1 => &[Predicate::Discovery, Predicate::PositiveReply, Predicate::StrictNegativeAbsence],
         ADAPTER_GRAPH_MESSAGES_DELTA_V1 => &[Predicate::Discovery, Predicate::PositiveReply],
         #[cfg(test)]
         "synthetic_strict_v1" => &[Predicate::Discovery, Predicate::PositiveReply, Predicate::StrictNegativeAbsence],
@@ -68,7 +70,7 @@ pub fn effective_predicates(adapter_kind: &str, advertised: &[String], has_activ
 /// - the page is incomplete,
 /// - any coverage gap is present (e.g. `history_lost`, `deletion_gap`, `provider_lag`, `foreign_link`, `import_ambiguity`),
 /// - any item carries `ambiguous_import` or `unknown` timing precision,
-/// - or `completeness_basis` is `"eventual_delta"` or `"discovery_only"` or `"incomplete"`.
+/// - or `completeness_basis` is not a certified complete basis (rejects `"eventual_delta"`, `"discovery_only"`, `"incomplete"`).
 pub fn page_satisfies_strict_absence(page: &ObservationPageV1) -> bool {
     if !kernel_supported_for_adapter(&page.adapter_kind).contains(&Predicate::StrictNegativeAbsence) {
         return false;
@@ -76,7 +78,10 @@ pub fn page_satisfies_strict_absence(page: &ObservationPageV1) -> bool {
     if !page.complete || !page.gaps.is_empty() {
         return false;
     }
-    if matches!(page.completeness_basis.as_str(), "discovery_only" | "eventual_delta" | "incomplete") {
+    if matches!(page.completeness_basis.as_str(), "discovery_only" | "eventual_delta" | "incomplete" | "") {
+        return false;
+    }
+    if page.adapter_kind == ADAPTER_GMAIL_HISTORY_V1 && page.completeness_basis != "history_replay_complete" {
         return false;
     }
     !page.changes.iter().any(|c| matches!(c.timing_precision.as_str(), "ambiguous_import" | "unknown"))

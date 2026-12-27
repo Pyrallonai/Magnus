@@ -73,21 +73,22 @@ fn positive_reply_wins_even_when_other_source_is_missing_or_revoked() {
 }
 
 #[test]
-fn uncertified_mail_connectors_never_satisfy_strict_negative_absence() {
+fn certified_gmail_satisfies_strict_absence_while_eventual_graph_stays_uncertified() {
     let now = Utc::now();
     let cutoff = now - Duration::minutes(5);
-    for adapter in ["gmail_history_v1", "graph_messages_delta_v1"] {
-        let cond = reply_condition(CutoffRule::FixedAt { at: cutoff }, adapter);
-        let snap = ConditionSnapshot {
-            positive_reply: None,
-            sources: vec![clean_obs(cutoff + Duration::seconds(10))],
-            deadline_at: cutoff + Duration::minutes(60),
-            expired_authority: false,
-            matching_pending: false,
-            remote_conditional_send_supported: false,
-        };
-        assert_eq!(evaluate(&cond, &snap, now), ConditionDecision::Unknown { reason: UnknownReason::UnsupportedPredicate, retry_at: None });
-    }
+    let gmail_cond = reply_condition(CutoffRule::FixedAt { at: cutoff }, "gmail_history_v1");
+    let snap = ConditionSnapshot {
+        positive_reply: None,
+        sources: vec![clean_obs(cutoff + Duration::seconds(10))],
+        deadline_at: cutoff + Duration::minutes(60),
+        expired_authority: false,
+        matching_pending: false,
+        remote_conditional_send_supported: false,
+    };
+    assert!(matches!(evaluate(&gmail_cond, &snap, now), ConditionDecision::Satisfied(_)), "clean certified gmail_history_v1 must satisfy strict negative absence");
+
+    let graph_cond = reply_condition(CutoffRule::FixedAt { at: cutoff }, "graph_messages_delta_v1");
+    assert_eq!(evaluate(&graph_cond, &snap, now), ConditionDecision::Unknown { reason: UnknownReason::UnsupportedPredicate, retry_at: None });
 }
 
 #[test]
@@ -396,6 +397,8 @@ async fn verify_dispatch_fence_rejects_stale_generation_and_active_gaps_and_pers
                 gaps: vec![],
                 change_count: 0,
                 provider_sequence: None,
+                strict_absence_ok: Some(true),
+                completeness_basis: Some("history_replay_complete".into()),
                 cursor_secret: None,
                 continuation_ref: None,
                 changes: vec![],

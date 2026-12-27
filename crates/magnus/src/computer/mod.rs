@@ -30,6 +30,7 @@ mod routes;
 mod service;
 mod service_version;
 mod settings;
+pub mod skills;
 pub(crate) use service_version::report as service_report;
 pub use settings::Settings;
 pub(crate) mod semantic_redact;

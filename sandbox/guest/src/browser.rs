@@ -34,7 +34,8 @@ const RUN: &str = "vm";
 
 /// Everything the broker may ask. `ping` and `sync` are the host's, for
 /// knowing the VM is up and for flushing the profile before a stop.
-pub const COMMANDS: [&str; 12] = ["navigate", "snapshot", "click", "type", "select", "scroll", "key", "back", "screenshot", "fill_secret", "close", "render_html"];
+pub const COMMANDS: [&str; 15] =
+    ["navigate", "snapshot", "click", "type", "select", "scroll", "key", "back", "screenshot", "fill_secret", "close", "render_html", "network_log", "downloads", "upload"];
 
 pub fn is_browser_vm() -> bool {
     std::fs::read_to_string("/proc/cmdline").is_ok_and(|c| c.split_whitespace().any(|a| a == ROLE))

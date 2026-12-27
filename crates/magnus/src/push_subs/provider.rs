@@ -57,7 +57,7 @@ pub enum Kind {
 pub fn kinds(app: &str) -> Vec<(Option<&'static str>, Kind)> {
     match app {
         "microsoft" => vec![
-            (Some("mail"), Kind::Graph { resource: "me/mailFolders('inbox')/messages", change_type: "created", life_minutes: GRAPH_OUTLOOK_LIFE_MINUTES }),
+            (Some("mail"), Kind::Graph { resource: "me/mailFolders('inbox')/messages", change_type: "created,updated,deleted", life_minutes: GRAPH_OUTLOOK_LIFE_MINUTES }),
             (Some("calendar"), Kind::Graph { resource: "me/events", change_type: "created,updated,deleted", life_minutes: GRAPH_OUTLOOK_LIFE_MINUTES }),
             // A drive's root takes only `updated`, and it covers the whole drive.
             (Some("drive"), Kind::Graph { resource: "me/drive/root", change_type: "updated", life_minutes: GRAPH_DRIVE_LIFE_MINUTES }),
@@ -84,7 +84,13 @@ pub struct Sub {
 pub async fn create(http: &reqwest::Client, ep: &Endpoints, kind: &Kind, bearer: &str, address: &str, base: &str, now: DateTime<Utc>) -> Result<Sub> {
     match kind {
         Kind::Graph { resource, change_type, life_minutes } => {
-            let body = json!({ "changeType": change_type, "notificationUrl": address, "resource": resource, "expirationDateTime": stamp(now + Duration::minutes(*life_minutes)) });
+            let body = json!({
+                "changeType": change_type,
+                "notificationUrl": address,
+                "lifecycleNotificationUrl": address,
+                "resource": resource,
+                "expirationDateTime": stamp(now + Duration::minutes(*life_minutes))
+            });
             let v = answer(http.post(format!("{}/subscriptions", ep.graph)).bearer_auth(bearer).json(&body).send().await?).await?;
             let id = v["id"].as_str().ok_or_else(|| anyhow!("Graph made a subscription with no id"))?;
             Ok(Sub { id: id.into(), resource: None, expires: graph_expiry(&v)?, base: base.into() })

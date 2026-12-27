@@ -78,15 +78,38 @@ fn feed_key_canonicalizes_selector_and_ignores_pagination_tokens() {
 }
 
 #[test]
-fn capability_matrix_never_certifies_strict_negative_absence_for_unverified_mail_adapters() {
+fn capability_matrix_certifies_gmail_history_and_rejects_eventual_delta() {
     let advertised = vec!["discovery".into(), "positive_reply".into(), "strict_negative_absence".into()];
     let gmail_preds = effective_predicates(ADAPTER_GMAIL_HISTORY_V1, &advertised, true);
     let graph_preds = effective_predicates(ADAPTER_GRAPH_MESSAGES_DELTA_V1, &advertised, true);
     assert!(gmail_preds.contains(&Predicate::Discovery) && gmail_preds.contains(&Predicate::PositiveReply));
-    assert!(!gmail_preds.contains(&Predicate::StrictNegativeAbsence), "gmail must not start certified for strict negative absence");
+    assert!(gmail_preds.contains(&Predicate::StrictNegativeAbsence), "gmail_history_v1 is certified for strict negative absence");
     assert!(graph_preds.contains(&Predicate::Discovery) && graph_preds.contains(&Predicate::PositiveReply));
-    assert!(!graph_preds.contains(&Predicate::StrictNegativeAbsence), "graph must not start certified for strict negative absence");
+    assert!(!graph_preds.contains(&Predicate::StrictNegativeAbsence), "graph eventual_delta must not certify strict negative absence");
     assert!(effective_predicates(ADAPTER_GMAIL_HISTORY_V1, &advertised, false).is_empty(), "revoked grant yields no predicates");
+
+    let complete_gmail = ObservationPageV1 {
+        feed_ref: "feed_g".into(),
+        adapter_kind: ADAPTER_GMAIL_HISTORY_V1.into(),
+        observed_start: "2026-12-24T12:00:00Z".into(),
+        observed_finish: "2026-12-24T12:00:01Z".into(),
+        changes: vec![sample_change("m1", "100", "millisecond")],
+        continuation_ref: None,
+        terminal_cursor_ref: Some("hist-100".into()),
+        gaps: vec![],
+        complete: true,
+        completeness_basis: "history_replay_complete".into(),
+        provider_sequence: Some("100".into()),
+    };
+    assert!(page_satisfies_strict_absence(&complete_gmail), "clean gap-free history_replay_complete Gmail page certifies strict absence");
+
+    let mut ambiguous_gmail = complete_gmail.clone();
+    ambiguous_gmail.changes = vec![sample_change("m2", "101", "ambiguous_import")];
+    assert!(!page_satisfies_strict_absence(&ambiguous_gmail), "ambiguous_import timing must reject strict absence");
+
+    let mut wrong_basis_gmail = complete_gmail;
+    wrong_basis_gmail.completeness_basis = "eventual_delta".into();
+    assert!(!page_satisfies_strict_absence(&wrong_basis_gmail), "eventual_delta basis must reject strict absence even on Gmail");
 
     let complete_delta = ObservationPageV1 {
         feed_ref: "feed_1".into(),
@@ -347,6 +370,8 @@ fn r16_continuation_ref_persists_until_complete_and_fifo_seen_eviction() {
             gaps: vec![],
             change_count: 2,
             provider_sequence: None,
+            strict_absence_ok: Some(false),
+            completeness_basis: Some("incomplete".into()),
             cursor_secret: None,
             continuation_ref: Some("seed:900:p65".into()),
             changes: vec![json!({ "object_id": "zzz_first", "revision": "1" }), json!({ "object_id": "aaa_second", "revision": "1" })],
@@ -378,6 +403,8 @@ fn r16_continuation_ref_persists_until_complete_and_fifo_seen_eviction() {
             gaps: vec![],
             change_count: 4095,
             provider_sequence: Some("905".into()),
+            strict_absence_ok: Some(true),
+            completeness_basis: Some("history_replay_complete".into()),
             cursor_secret: Some("905".into()),
             continuation_ref: None,
             changes: (0..4095).map(|i| json!({ "object_id": format!("m_{i:04}"), "revision": "1" })).collect(),

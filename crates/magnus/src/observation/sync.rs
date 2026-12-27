@@ -40,6 +40,10 @@ pub struct FeedState {
     pub continuation_seq: Option<i64>,
     /// Unresolved gaps accumulated on this binding (preserved across cursor resets).
     pub active_gaps: Vec<String>,
+    /// Timestamp of the most recent recorded gap on this binding.
+    pub last_gap_at: Option<DateTime<Utc>>,
+    /// Timestamp of the first complete, gap-free strict page after any prior gap.
+    pub clean_since: Option<DateTime<Utc>>,
     pub last_complete_at: Option<DateTime<Utc>>,
     pub last_read_start: Option<DateTime<Utc>>,
     pub last_read_finish: Option<DateTime<Utc>>,
@@ -49,6 +53,20 @@ pub struct FeedState {
     pub total_changes_committed: u64,
     pub seen_revisions: BTreeSet<(String, String)>,
     seen_order: VecDeque<(String, String)>,
+}
+
+impl FeedState {
+    /// Gaps overlapping a condition starting at `start_at`. A historical gap
+    /// followed by a complete, gap-free strict resync at or before `start_at`
+    /// does not affect intervals strictly after that clean baseline.
+    pub fn gaps_affecting(&self, start_at: DateTime<Utc>) -> Vec<String> {
+        if let Some(clean) = self.clean_since {
+            if clean <= start_at && self.last_gap_at.is_none_or(|g| g < clean) {
+                return Vec::new();
+            }
+        }
+        self.active_gaps.clone()
+    }
 }
 
 /// Projection of `FeedAdvancedV1` events keyed by canonical `binding_id`.
@@ -72,6 +90,8 @@ impl Ledger {
             continuation_ref: None,
             continuation_seq: None,
             active_gaps: Vec::new(),
+            last_gap_at: None,
+            clean_since: None,
             last_complete_at: None,
             last_read_start: None,
             last_read_finish: None,
@@ -87,13 +107,20 @@ impl Ledger {
         entry.last_round_id = Some(p.round_id.clone());
         entry.last_read_start = Some(p.observed_start);
         entry.last_read_finish = Some(p.observed_finish);
-        entry.latest_page_strict_ok = p.complete && p.gaps.is_empty();
+        let strict_ok = p.strict_absence_ok.unwrap_or(p.complete && p.gaps.is_empty());
+        entry.latest_page_strict_ok = strict_ok;
         entry.matching_high_water_seq = entry.matching_high_water_seq.max(seq);
         // Preserve gaps across cursor resets; deduplicate gap labels.
-        for g in &p.gaps {
-            if !entry.active_gaps.contains(g) {
-                entry.active_gaps.push(g.clone());
+        if !p.gaps.is_empty() {
+            entry.last_gap_at = Some(p.observed_finish);
+            entry.clean_since = None;
+            for g in &p.gaps {
+                if !entry.active_gaps.contains(g) {
+                    entry.active_gaps.push(g.clone());
+                }
             }
+        } else if p.complete && strict_ok && entry.clean_since.is_none() {
+            entry.clean_since = Some(p.observed_start);
         }
         if p.complete {
             if let Some(ref cur) = p.resulting_cursor_ref {

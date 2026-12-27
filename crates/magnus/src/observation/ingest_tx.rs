@@ -187,6 +187,8 @@ impl Kernel {
                         gaps,
                         change_count: fresh_changes.len() as u64,
                         provider_sequence: page_c.provider_sequence.clone(),
+                        strict_absence_ok: Some(super::coverage::page_satisfies_strict_absence(&page_c)),
+                        completeness_basis: Some(page_c.completeness_basis.clone()),
                         cursor_secret,
                         continuation_ref,
                         changes: fresh_changes,
