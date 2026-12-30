@@ -130,8 +130,9 @@ impl Kernel {
         let title = w.title.map(str::trim).filter(|t| !t.is_empty()).map_or_else(|| title_of(&w.body.markup()), String::from);
         let id = new_id("art");
         let (label, sources) = w.taint();
+        let verification = Some(super::verify::verify_body(&w.body));
         let (format, file, text) = w.body.stored();
-        let made = Change::Made { id: id.clone(), person: w.person.into(), kind, title, text, format, file, run: w.run_id(), label, sources, at: Utc::now() };
+        let made = Change::Made { id: id.clone(), person: w.person.into(), kind, title, text, format, file, run: w.run_id(), label, sources, verification, at: Utc::now() };
         let mut evs = vec![Ev::Artifact(made)];
         // One made in a shared chat is that chat's, as everything said there is.
         if let Some(workspace) = w.run.and_then(|r| self.read(|s| s.shared.run_of(&r.task).map(|x| x.workspace.clone()))) {
@@ -182,8 +183,10 @@ impl Kernel {
         }
         let version = head + 1;
         let (label, sources) = w.taint();
+        let verification = Some(super::verify::verify_body(&w.body));
         let (format, file, text) = w.body.stored();
-        let edited = Change::Edited { id: id.into(), person: w.person.into(), version, base, title, text, format, file, run: w.run_id(), label, sources, at: Utc::now() };
+        let edited =
+            Change::Edited { id: id.into(), person: w.person.into(), version, base, title, text, format, file, run: w.run_id(), label, sources, verification, at: Utc::now() };
         self.emit(&w.actor(), Ev::Artifact(edited)).await?;
         Ok(Wrote::Version { id: id.into(), version, merged })
     }

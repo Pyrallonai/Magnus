@@ -162,10 +162,16 @@ impl Outbound for EmailCc {
     }
 
     async fn ask(&self, to: &Binding, ask: &Ask) -> Result<String> {
-        let body = match &ask.open_url {
-            Some(u) => format!("{}\n\nReview and decide in Magnus: {u}", ask.text),
-            None => ask.text.clone(),
-        };
+        let mut body = ask.text.clone();
+        if !ask.signed_links.is_empty() {
+            body.push_str("\n\nQuick actions:");
+            for (label, url) in &ask.signed_links {
+                body.push_str(&format!("\n- {label}: {url}"));
+            }
+        }
+        if let Some(u) = &ask.open_url {
+            body.push_str(&format!("\n\nReview and decide in Magnus: {u}"));
+        }
         let subject = if ask.decide { "Magnus approval needed" } else { "Magnus needs your input" };
         self.send_email(&to.chat, subject, None, &body).await?;
         Ok(format!("email:{}:{}", to.person, ask.item))

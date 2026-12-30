@@ -106,6 +106,27 @@ async fn stop(State(p): S, h: HeaderMap, Path(api): Path<String>, Json(b): Json<
     }
 }
 
+async fn gmail_watch(State(p): S, h: HeaderMap, Json(b): Json<Value>) -> Result<Json<Value>, StatusCode> {
+    authorised(&h)?;
+    let mut p = lock(&p);
+    p.seen.push(("POST".into(), "/gmail/v1/users/me/watch".into(), b.clone()));
+    p.next += 1;
+    let hist = format!("{}", 9000 + p.next);
+    p.live.insert("gmail-watch".into(), json!({ "topicName": b["topicName"], "historyId": hist }));
+    let exp = (Utc::now() + Duration::days(7)).timestamp_millis().to_string();
+    Ok(Json(json!({ "historyId": hist, "expiration": exp })))
+}
+
+async fn gmail_stop(State(p): S, h: HeaderMap, Json(b): Json<Value>) -> StatusCode {
+    if authorised(&h).is_err() {
+        return StatusCode::UNAUTHORIZED;
+    }
+    let mut p = lock(&p);
+    p.seen.push(("POST".into(), "/gmail/v1/users/me/stop".into(), b));
+    p.live.remove("gmail-watch");
+    StatusCode::NO_CONTENT
+}
+
 async fn stand_in() -> std::io::Result<(Endpoints, Arc<Mutex<Provider>>)> {
     let p = Arc::new(Mutex::new(Provider::default()));
     let app = Router::new()
@@ -116,13 +137,15 @@ async fn stand_in() -> std::io::Result<(Endpoints, Arc<Mutex<Provider>>)> {
         .route("/google/drive/v3/changes/watch", post(watch))
         .route("/google/calendar/v3/calendars/primary/events/watch", post(watch))
         .route("/google/{api}/v3/channels/stop", post(stop))
+        .route("/gmail/gmail/v1/users/me/watch", post(gmail_watch))
+        .route("/gmail/gmail/v1/users/me/stop", post(gmail_stop))
         .with_state(p.clone());
     let l = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let at = l.local_addr()?;
     tokio::spawn(async move {
         let _ = axum::serve(l, app).await;
     });
-    Ok((Endpoints { graph: format!("http://{at}/graph"), google: format!("http://{at}/google") }, p))
+    Ok((Endpoints { graph: format!("http://{at}/graph"), google: format!("http://{at}/google"), gmail: format!("http://{at}/gmail") }, p))
 }
 
 fn graph() -> Option<Kind> {
@@ -215,5 +238,32 @@ async fn a_refused_subscription_is_an_error() {
     let http = reqwest::Client::new();
     let e = provider::create(&http, &ep, &graph().unwrap(), "someone-else", ADDRESS, BASE, Utc::now()).await.unwrap_err();
     assert!(format!("{e:#}").contains("401"), "{e:#}");
+    assert!(p.lock().unwrap().live.is_empty());
+}
+
+#[tokio::test]
+async fn a_gmail_watch_subscription_is_made_renewed_and_stopped() {
+    let (ep, p) = stand_in().await.unwrap();
+    let http = reqwest::Client::new();
+    let now = Utc::now();
+    let token = "person-token";
+    let gmail = provider::kinds_with_gmail_topic("google", Some("projects/acme/topics/magnus-gmail")).into_iter().find(|(ch, _)| *ch == Some("mail")).map(|(_, k)| k).unwrap();
+
+    let sub = provider::create(&http, &ep, &gmail, token, ADDRESS, BASE, now).await.unwrap();
+    assert_eq!(sub.id, "9001");
+    assert_eq!(sub.resource.as_deref(), Some("projects/acme/topics/magnus-gmail"));
+    {
+        let pr = p.lock().unwrap();
+        let watch_req = pr.seen.iter().find(|s| s.1 == "/gmail/v1/users/me/watch").expect("watch call");
+        assert_eq!(watch_req.2["topicName"], "projects/acme/topics/magnus-gmail");
+        assert_eq!(watch_req.2["labelIds"], json!(["INBOX"]));
+    }
+
+    let renewed = provider::renew(&http, &ep, &gmail, token, &sub, ADDRESS, now + Duration::days(6)).await.unwrap();
+    assert_eq!(renewed.id, "9002", "Gmail renew should re-issue users.watch in place without stopping");
+    assert!(!p.lock().unwrap().seen.iter().any(|s| s.1 == "/gmail/v1/users/me/stop"));
+
+    provider::delete(&http, &ep, &gmail, token, &renewed).await.unwrap();
+    assert!(p.lock().unwrap().seen.iter().any(|s| s.1 == "/gmail/v1/users/me/stop"));
     assert!(p.lock().unwrap().live.is_empty());
 }

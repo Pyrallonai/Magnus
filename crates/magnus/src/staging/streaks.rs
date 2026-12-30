@@ -68,7 +68,7 @@ impl StreakTracker {
 
 /// Extract `(scope_name, canonical_target)` pairs for a staged item's destinations.
 /// Includes each exact recipient and any non-public corporate email domain (`@domain`).
-fn item_targets(item: &StagedItem) -> Vec<(&'static str, String)> {
+pub(crate) fn item_targets(item: &StagedItem) -> Vec<(&'static str, String)> {
     let mut out = Vec::new();
     for prov in &item.provenance {
         let norm = crate::rules::normalized(&prov.destination);

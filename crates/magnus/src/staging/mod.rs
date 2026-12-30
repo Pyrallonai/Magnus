@@ -30,10 +30,12 @@ pub use condition::{
 pub(crate) use condition_eval::verify_dispatch_fence;
 pub(crate) use condition_eval::verify_dispatch_fence_for_attempt;
 pub use condition_routes::condition_route;
+pub(crate) use grace::GraceCommandResult;
 pub use grace::{grace_route, GraceCommandBody, GraceOp};
 pub use plan::{plan_words, Plan, PlanHold};
 pub use routes::{list_route, resolve_route, ResolveBody};
 pub(crate) use send::StagedAuth;
+pub(crate) use streaks::DEFAULT_SUGGESTED_GRACE_SECS;
 
 mod condition;
 mod condition_eval;
@@ -276,6 +278,8 @@ pub struct Ledger {
     legacy_unplanned: std::collections::BTreeSet<String>,
     /// Actor that resolved each staged item (`person:...` vs `kernel:grace` / `kernel`).
     resolved_by: BTreeMap<String, String>,
+    /// Timestamp when each staged item was resolved.
+    resolved_at: BTreeMap<String, DateTime<Utc>>,
     /// Consecutive unedited `Resolution::Sent` approval streaks per `(person, app, tool, target)`.
     pub(super) streaks: streaks::StreakTracker,
 }
@@ -285,6 +289,7 @@ impl crate::forget::Forget for Ledger {
         self.items.retain(|_, item| item.person != who.person && !who.runs.contains(&item.run));
         self.legacy_unplanned.retain(|id| self.items.contains_key(id));
         self.resolved_by.retain(|id, _| self.items.contains_key(id));
+        self.resolved_at.retain(|id, _| self.items.contains_key(id));
         self.streaks.forget(who);
     }
 }
@@ -298,11 +303,21 @@ impl Ledger {
         self.resolved_by.get(id).map(String::as_str)
     }
 
-    pub(crate) fn has_active_grace_for_rule(&self, rule_id: &str) -> bool {
-        self.items.values().any(|i| i.resolution.is_none() && i.reservation.as_ref().is_some_and(|r| !r.cancelled && r.mandate_rule_id.as_deref() == Some(rule_id)))
+    pub(crate) fn resolved_at(&self, id: &str) -> Option<DateTime<Utc>> {
+        self.resolved_at.get(id).copied()
+    }
+
+    pub(crate) fn has_active_grace_for_rule(&self, rule_id: &str, excluding_id: Option<&str>) -> bool {
+        self.items.values().any(|i| {
+            excluding_id != Some(i.id.as_str()) && i.resolution.is_none() && i.reservation.as_ref().is_some_and(|r| !r.cancelled && r.mandate_rule_id.as_deref() == Some(rule_id))
+        })
     }
 
     pub fn apply(&mut self, c: &Change) {
+        self.apply_at(Utc::now(), c);
+    }
+
+    pub fn apply_at(&mut self, at: DateTime<Utc>, c: &Change) {
         match c {
             Change::Created(item) => {
                 self.items.insert(item.id.clone(), (**item).clone());
@@ -310,6 +325,7 @@ impl Ledger {
             Change::Resolved { id, outcome, by, grant_id } => {
                 self.legacy_unplanned.remove(id);
                 self.resolved_by.insert(id.clone(), by.clone());
+                self.resolved_at.insert(id.clone(), at);
                 if let Some(item) = self.items.get_mut(id) {
                     item.resolution = Some(*outcome);
                     if grant_id.is_some() {

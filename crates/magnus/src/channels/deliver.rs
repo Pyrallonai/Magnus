@@ -62,33 +62,81 @@ pub async fn sweep(k: &Arc<Kernel>, out: &dyn Outbound, seen: &mut Seen, now: Da
 }
 
 /// Deliver terminal outcomes of `open_work` items explicitly bound to this
-/// channel (`channel_origin.channel == out.id() && !quiet`), skipping items
-/// already delivered via their bound channel thread or prior outbox receipt.
+/// channel (`channel_origin.channel == out.id() && !quiet`), deduplicating
+/// 1:1 DM completions already delivered by `replies()` and routing multi-party
+/// Slack `@mention` / Email CC completions to their originating thread after
+/// outbound screening.
 async fn work_outcomes(k: &Arc<Kernel>, out: &dyn Outbound, b: &Binding, now: DateTime<Utc>) -> Result<()> {
     let channel = out.id();
-    let pending: Vec<(String, usize)> = k.read(|s| {
+    let dm_thread = k.read(|s| s.channels.thread_of(&b.person, channel).map(String::from));
+    let dm_entries = match dm_thread.as_deref() {
+        Some(t) => k.thread_entries(&b.person, t).await?.unwrap_or_default(),
+        None => Vec::new(),
+    };
+    let pending = k.read(|s| {
         s.open_work
             .of(&b.person)
             .filter(|w| {
                 w.status == crate::open_work::Status::Done
+                    && w.owner_control.is_none()
                     && w.changed >= b.at
                     && w.channel_origin.as_ref().is_some_and(|o| o.channel == channel && !o.quiet)
                     && !s.channels.was_delivered(&b.person, channel, &format!("work_done:{}", w.id))
                     && !s.channels.outbox.gave_up(&b.person, channel, &outbox::entry_key(&format!("work_done:{}", w.id)))
             })
-            .map(|w| (w.id.clone(), w.evidence_refs.len()))
-            .collect()
+            .filter_map(|w| {
+                let origin = w.channel_origin.clone()?;
+                let resolving_run = s.runs.get(&w.run).cloned();
+                let resolving_task = resolving_run.as_ref().map(|r| r.task.clone());
+                let is_private = w.label.private || resolving_run.as_ref().is_some_and(|r| r.private);
+                Some((w.id.clone(), w.evidence_refs.len(), w.thread.clone(), origin, resolving_run, resolving_task, is_private))
+            })
+            .collect::<Vec<_>>()
     });
-    for (work_id, evidence_count) in pending {
+    for (work_id, evidence_count, item_thread, origin, resolving_run, resolving_task, is_private) in pending {
         let entry_id = format!("work_done:{work_id}");
+        if origin.chat.is_none() && dm_thread.is_some() && item_thread == dm_thread {
+            let already_in_dm = resolving_task
+                .as_deref()
+                .is_some_and(|tid| dm_entries.iter().any(|e| matches!(e.kind, Kind::Answer | Kind::Turn | Kind::Result) && e.task_id.as_deref() == Some(tid)));
+            if already_in_dm {
+                let c = Change::Delivered { person: b.person.clone(), channel: channel.into(), entry: entry_id };
+                k.emit(&format!("channel:{channel}"), Ev::Channel(c)).await?;
+                continue;
+            }
+        }
         let key = outbox::entry_key(&entry_id);
         let what = k.open_work_one_json(&b.person, &work_id).await.ok().flatten().and_then(|v| v["what"].as_str().map(String::from)).unwrap_or_else(|| work_id.clone());
-        let text = if evidence_count > 0 {
+        let base_text = if evidence_count > 0 {
             format!("Completed objective: {what} ({evidence_count} verified output{}).", if evidence_count == 1 { "" } else { "s" })
         } else {
             format!("Completed objective: {what}.")
         };
-        match outbox::send(k, out, b, None, &key, &text, now, None).await? {
+        let scrub_flagged = crate::compartment::query_gate::scrub_check(&base_text).is_some();
+        let (target_binding, target_thread, send_text) = if origin.chat.is_some() && channel != crate::channels::email_cc::CHANNEL {
+            let gate_ok = !scrub_flagged
+                && !is_private
+                && match resolving_run.as_ref() {
+                    Some(r) => matches!(k.release_answer(r, &r.task, &base_text, vec![]).await, crate::shared::post_check::Gate::Post),
+                    None => true,
+                };
+            if gate_ok {
+                if let Some((tb, tt)) = out.origin_target(b, &origin) {
+                    (tb, tt, base_text)
+                } else {
+                    (b.clone(), None, base_text)
+                }
+            } else {
+                let safe_body = if scrub_flagged { "Completed objective (open Magnus to view sensitive details).".to_string() } else { base_text };
+                (b.clone(), None, format!("Your completed objective for the thread stayed with you:\n\n{safe_body}"))
+            }
+        } else if origin.chat.is_some() && channel == crate::channels::email_cc::CHANNEL {
+            let safe_body = if scrub_flagged { "Completed objective (open Magnus to view sensitive details).".to_string() } else { base_text };
+            (b.clone(), origin.thread.clone(), safe_body)
+        } else {
+            (b.clone(), None, base_text)
+        };
+        match outbox::send(k, out, &target_binding, target_thread.as_deref(), &key, &send_text, now, None).await? {
             Sent::Done => {
                 let c = Change::Delivered { person: b.person.clone(), channel: channel.into(), entry: entry_id };
                 k.emit(&format!("channel:{channel}"), Ev::Channel(c)).await?;
@@ -161,9 +209,10 @@ pub fn ask_of(k: &Kernel, i: &Item) -> Ask {
     let summary: String = i.summary.chars().take(ASK_SUMMARY_MAX_CHARS).collect();
     let decide = i.kind == "approval" || i.kind == "workflow_gate" || i.kind == "peer_ask";
     let is_grace = i.details["reason"].as_str() == Some("grace_window");
+    let grace_rev = if is_grace { i.details["staged_id"].as_str().map_or(0, |sid| k.read(|s| s.staged.get(sid).map_or(0, |st| st.revision))) } else { 0 };
     let text = if is_grace {
         let secs = i.details["grace_window_secs"].as_u64().unwrap_or(0);
-        format!("Scheduled auto-send ({secs}s undo window): {summary}\n\nOpen Magnus Inbox to cancel, edit, or send now.")
+        format!("Scheduled auto-send ({secs}s undo window): {summary}\n\nCancel now to stop it, send immediately, or open Magnus to edit.")
     } else if i.kind == "peer_ask" {
         let excerpt: String = i.details["text"].as_str().unwrap_or_default().chars().take(400).collect();
         if excerpt.is_empty() {
@@ -180,20 +229,46 @@ pub fn ask_of(k: &Kernel, i: &Item) -> Ask {
         format!("Magnus: {summary}")
     } else if let Some(opts) = i.details["options"].as_array().filter(|a| !a.is_empty()) {
         let numbered: Vec<String> = opts.iter().enumerate().filter_map(|(idx, v)| v.as_str().map(|s| format!("{}. {s}", idx + 1))).collect();
-        format!("Magnus needs you: {summary}\n\n{}\n\nAnswer in the Magnus app.", numbered.join("\n"))
+        format!("Magnus needs you: {summary}\n\n{}", numbered.join("\n"))
     } else {
         format!("Magnus needs you: {summary}\n\nAnswer it in the Magnus app.")
     };
+    let mut actions: Vec<super::AskButton> = Vec::new();
+    if is_grace {
+        actions.push(super::AskButton { label: "Cancel send".into(), action: format!("grace_cancel:{grace_rev}"), style: "danger" });
+        actions.push(super::AskButton { label: "Send now".into(), action: format!("grace_send_now:{grace_rev}"), style: "primary" });
+    } else if i.kind == "peer_ask" {
+        actions.push(super::AskButton { label: "Approve".into(), action: "approve".into(), style: "primary" });
+        if i.details["asked_by"].as_str().is_some_and(|s| !s.is_empty()) {
+            actions.push(super::AskButton { label: "Always allow".into(), action: "always".into(), style: "" });
+        }
+        actions.push(super::AskButton { label: "Reject".into(), action: "reject".into(), style: "danger" });
+    } else if decide {
+        actions.push(super::AskButton { label: "Approve".into(), action: "approve".into(), style: "primary" });
+        actions.push(super::AskButton { label: "Reject".into(), action: "reject".into(), style: "danger" });
+    } else if i.kind == "question" {
+        if let Some(opts) = i.details["options"].as_array() {
+            for (idx, opt) in opts.iter().take(4).enumerate() {
+                if let Some(lbl) = opt.as_str().map(str::trim).filter(|s| !s.is_empty()) {
+                    actions.push(super::AskButton { label: lbl.chars().take(32).collect(), action: format!("opt:{idx}"), style: if idx == 0 { "primary" } else { "" } });
+                }
+            }
+        }
+    }
+    let signed_links: Vec<(String, String)> =
+        actions.iter().filter_map(|btn| super::decide_link::build_url(k, &i.person, &i.id, &btn.action, &btn.label, grace_rev).map(|url| (btn.label.clone(), url))).collect();
     let open_url = k.cfg.server.public_url.as_ref().map(|u| {
         if i.kind == "takeover_request" {
             format!("{}/#/computer", u.as_str())
+        } else if is_grace {
+            format!("{}/#/briefing", u.as_str())
         } else if decide {
             u.approve(Some(&i.id))
         } else {
             format!("{}/#/inbox", u.as_str())
         }
     });
-    Ask { item: i.id.clone(), text, decide, open_url }
+    Ask { item: i.id.clone(), text, decide, actions, open_url, signed_links }
 }
 
 async fn asks(k: &Arc<Kernel>, out: &dyn Outbound, b: &Binding, now: DateTime<Utc>) -> Result<()> {
@@ -227,8 +302,11 @@ pub fn settled_text(k: &Kernel, channel: &str, item: &str) -> Option<String> {
         } else {
             let done = match decision.as_str() {
                 "approve" => "Approved",
-                "reject" => "Rejected",
+                "always" => "Allowed (standing rule saved)",
+                "reject" | "decline" => "Rejected",
                 "dismiss" => "Dismissed",
+                "grace_cancelled" => "Cancelled scheduled send",
+                "grace_sent" => "Sent immediately",
                 _ => "Answered",
             };
             let place = if s.channels.answered_on(channel, item).is_some() { super::title(channel) } else { "the app" };

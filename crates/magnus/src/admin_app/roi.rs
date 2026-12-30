@@ -100,6 +100,8 @@ pub struct RoiReport {
     pub ecr_pct: f64,
     #[serde(default)]
     pub false_stop_rate_pct: f64,
+    #[serde(default)]
+    pub avg_intervention_minutes_per_completed: Option<f64>,
 }
 
 pub(super) fn routes() -> Router<Arc<Kernel>> {
@@ -250,7 +252,8 @@ pub fn compute(k: &Kernel, month: &str, hourly_rate_usd: f64, minutes_per_task: 
         let estimated_hours_saved = round2(raw_hours);
         let estimated_value_usd = round2(raw_hours * hourly_rate_usd);
         let net_roi_multiple = (spent.total_usd > 0.0).then(|| round2(estimated_value_usd / spent.total_usd));
-        let win = crate::telemetry::aggregate_for_window(s, start, end, Utc::now());
+        let is_state_change = |tool: &str| crate::boundary::facts(k, tool).is_some_and(|f| f.risk.changes_state());
+        let win = crate::telemetry::aggregate_for_window_with(s, start, end, Utc::now(), &is_state_change);
 
         RoiReport {
             month: month.to_string(),
@@ -298,6 +301,7 @@ pub fn compute(k: &Kernel, month: &str, hourly_rate_usd: f64, minutes_per_task: 
             objectives_autonomous_completed: win.objectives_autonomous_completed,
             ecr_pct: win.ecr_pct,
             false_stop_rate_pct: win.false_stop_rate_pct,
+            avg_intervention_minutes_per_completed: win.avg_intervention_minutes_per_completed,
         }
     }))
 }

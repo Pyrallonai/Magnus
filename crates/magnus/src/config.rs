@@ -154,6 +154,9 @@ pub struct ServerSection {
     pub tls_key: Option<PathBuf>,
     /// The server's https address on the internet, where providers send notifications; unset, none are subscribed to.
     pub public_url: Option<crate::public_url::PublicUrl>,
+    /// Optional Google Cloud Pub/Sub topic (`projects/<project>/topics/<topic>`) for Gmail `users.watch` push notifications.
+    #[serde(default)]
+    pub gmail_watch_topic: Option<String>,
 }
 
 #[derive(Deserialize, Clone, Debug)]

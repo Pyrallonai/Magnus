@@ -432,7 +432,8 @@ impl Kernel {
         if !may {
             return None;
         }
-        self.covering_rule(a, run, f, shown, reason == Some(Reason::NewDestination)).map(Cover::Rule)
+        let tainted_new_dest = reason == Some(Reason::NewDestination) || (f.risk == Risk::Financial && run.untrusted && run.private);
+        self.covering_rule(a, run, f, shown, tainted_new_dest).map(Cover::Rule)
     }
 
     async fn record_cover(&self, a: &Action, cover: Cover, rule: Option<String>) -> Result<()> {
@@ -466,7 +467,9 @@ impl Kernel {
         if let Some(c) = self.person_cover(run, a, f, shown, &hash, &dests, asked.as_ref().map(|(_, r)| r.as_str())) {
             if let Cover::Rule(ref rule_id) = c {
                 let grace_secs = self.read(|s| s.rules.get(rule_id).and_then(|r| r.compiled.as_ref()).and_then(|co| co.grace_window_secs).filter(|g| *g > 0));
-                if let (Some(secs), Some(kind)) = (grace_secs, f.connector.as_ref().and_then(|_| crate::staging::classify_stageable(&f.app, &a.tool, f.risk, &a.input))) {
+                let stage_kind =
+                    f.connector.as_ref().map(|_| crate::staging::classify_stageable(&f.app, &a.tool, f.risk, &a.input).unwrap_or(crate::staging::StageKind::MagnusHeld));
+                if let (Some(secs), Some(kind)) = (grace_secs, stage_kind) {
                     let (staged_id, dispatch_at) = self.stage_grace_action(a, run, f, shown, kind, &dests, rule_id, secs).await?;
                     self.decision(a, "allow", "approval", &format!("scheduled with {secs}s undo grace window under rule {rule_id}"), asked.map(|(_, r)| r)).await?;
                     let msg = format!(
@@ -581,7 +584,15 @@ impl Kernel {
                 (id, Some(ev))
             }
         };
-        self.suspend_on(&a.run, "approval", id, item).await?;
+        let summary_for_work = item.as_ref().and_then(|e| match e {
+            Ev::Item { summary, .. } => Some(summary.clone()),
+            _ => None,
+        });
+        let has_sibling_calls = run.pending_calls().iter().any(|(_, c)| c.id != a.call_id);
+        self.suspend_on(&a.run, "approval", id.clone(), item).await?;
+        if let Some(summary) = summary_for_work {
+            self.bind_work_blockers_for_run(&run.person, &a.run, &id, Some(a.call_id.clone()), "approval", &summary, !has_sibling_calls).await;
+        }
         Ok(Gate::Stop(Verdict::Suspended))
     }
 

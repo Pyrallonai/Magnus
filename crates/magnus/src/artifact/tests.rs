@@ -140,6 +140,7 @@ fn an_artifact_event_is_read_back_as_one() {
         run: None,
         label: Label::PRINCIPAL,
         sources: vec![],
+        verification: None,
         at: Utc::now(),
     });
     let body = serde_json::to_value(&made).unwrap();
@@ -169,6 +170,7 @@ fn a_run_s_cards_show_the_version_it_left_each_artifact_at() {
             run: Some("r1".into()),
             label: Label::PRINCIPAL,
             sources: vec![],
+            verification: None,
             at,
         },
         1,
@@ -186,6 +188,7 @@ fn a_run_s_cards_show_the_version_it_left_each_artifact_at() {
             run: Some("r1".into()),
             label: Label::PRINCIPAL,
             sources: vec![],
+            verification: None,
             at,
         },
         2,
@@ -203,6 +206,7 @@ fn a_run_s_cards_show_the_version_it_left_each_artifact_at() {
             run: None,
             label: Label::PRINCIPAL,
             sources: vec![],
+            verification: None,
             at,
         },
         3,
@@ -493,6 +497,7 @@ async fn deleted_version_has_no_body_and_empty_edit_keeps_binary_body() {
             run: None,
             label: crate::tools::Label::default(),
             sources: vec![],
+            verification: None,
             at: Utc::now(),
         }),
     )

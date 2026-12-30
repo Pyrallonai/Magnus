@@ -6,7 +6,7 @@
 //! WebSocket subprotocol, never in a URL. Only the ticket's hash is kept.
 use super::leftovers;
 use super::service::failed;
-use super::wake::{screenshot, Woken};
+use super::wake::Woken;
 use super::{client, Activity, Change, Computer, Ledger, OperatorSession, Owner, Status};
 use crate::config::Person;
 use crate::controls::Refused;
@@ -85,12 +85,16 @@ pub(super) fn apply(l: &mut Ledger, change: &Change) {
     match change {
         Change::TakeoverStarted { id, by, at, cause, runs } => {
             l.takeovers.push((cause.clone(), runs.clone()));
+            l.takeover_windows.push((id.clone(), runs.clone(), *at, None));
             if let Some(c) = l.computers.get_mut(id) {
                 c.controller = Some(by.clone());
                 c.activity.push(note("took control".into(), by, *at));
             }
         }
         Change::TakeoverEnded { id, by, at } => {
+            if let Some((_, _, _, ended)) = l.takeover_windows.iter_mut().rev().find(|(cid, _, _, ended)| cid == id && ended.is_none()) {
+                *ended = Some(*at);
+            }
             if let Some(c) = l.computers.get_mut(id) {
                 c.controller = None;
                 c.activity.push(note("handed back".into(), by, *at));
@@ -245,6 +249,9 @@ impl Kernel {
             return Ok(Some((format!("Your computer could not wake: {e}"), true, None)));
         }
         super::idle::touch(&id);
+        if let Some(run_id) = run {
+            self.sync_inputs_to_computer(run_id, &id).await;
+        }
         let socket = self.computer_socket().map_err(|e| anyhow!("{e}"))?;
         let display = if is_background {
             let lease_key = run.unwrap_or(actor);
@@ -292,7 +299,8 @@ impl Kernel {
         }
         if c.controller.as_deref() != Some(who.id.as_str()) {
             let (cause, runs) = self.read(|s| {
-                let on_it = runs_on(s, &c.owner).filter(|r| !r.status.terminal() && !super::virtual_display::run_uses_virtual_display(s, &r.id));
+                let on_it = runs_on(s, &c.owner)
+                    .filter(|r| !r.status.terminal() && (!super::virtual_display::run_uses_virtual_display(s, &r.id) || super::driving::open_request(s, &r.id).is_some()));
                 let (waiting, active): (Vec<_>, Vec<_>) = on_it.partition(|r| r.status == crate::state::Status::Suspended);
                 let asked = waiting.iter().find_map(|r| s.inbox.items().values().find(|i| i.run.as_deref() == Some(r.id.as_str()) && i.resolution.is_none()));
                 let cause = match (asked, waiting.is_empty() && active.is_empty()) {
@@ -327,6 +335,7 @@ impl Kernel {
         }
         let socket = self.computer_socket()?;
         self.workflow_recorder.abort_computer(id);
+        let target_display = self.active_takeover_display(id);
         let _closing = leftovers::handing_back(id);
         super::display::cut(id);
         let cleared = match leftovers::end(&socket, id).await {
@@ -337,7 +346,10 @@ impl Kernel {
                 return Err(Refused::Conflict(leftovers::unclean(&why)));
             }
         };
-        let frame = screenshot(&socket, id).await.ok();
+        let frame = super::wake::act_and_capture_on(&socket, id, &target_display, "computer_screenshot", &json!({})).await.ok();
+        if target_display != super::virtual_display::FOREGROUND_DISPLAY {
+            self.switch_guest_vnc_display(&socket, id, super::virtual_display::FOREGROUND_DISPLAY).await;
+        }
         // The cards it answers are decided as any card is: under the owner's
         // lock, from what is still open and waiting now.
         let lock_key = match &c.owner {
@@ -352,8 +364,15 @@ impl Kernel {
                 .collect()
         });
         let ids: Vec<String> = runs.iter().map(|(r, _)| r.clone()).collect();
-        let answered = self.read(|s| super::driving::answered_by_handback(s, id, &ids));
-        let answered_for_work = answered.clone();
+        let answered_items: Vec<(String, String)> = self.read(|s| {
+            super::driving::answered_by_handback(s, id, &ids)
+                .into_iter()
+                .map(|req_id| {
+                    let req_run = s.inbox.items().get(&req_id).and_then(|i| i.run.clone()).unwrap_or_default();
+                    (req_id, req_run)
+                })
+                .collect()
+        });
         let actor = format!("person:{}", who.id);
         let now = Utc::now();
         let report = json!({ "stopped": cleared.stopped, "stopped_count": cleared.stopped_count, "removed": cleared.removed });
@@ -362,7 +381,7 @@ impl Kernel {
         let mut evs: Vec<(&str, Ev)> =
             vec![(actor.as_str(), Ev::Computer(leftover)), (actor.as_str(), Ev::Computer(Change::TakeoverEnded { id: id.into(), by: who.id.clone(), at: now }))];
         // What the agent asked for is answered by handing back.
-        evs.extend(answered.into_iter().map(|item| (actor.as_str(), Ev::ItemResolved { id: item, decision: "handed_back".into(), scope: None, text: None })));
+        evs.extend(answered_items.iter().map(|(item, _)| (actor.as_str(), Ev::ItemResolved { id: item.clone(), decision: "handed_back".into(), scope: None, text: None })));
         for (run, step) in &runs {
             evs.push((
                 "kernel",
@@ -380,11 +399,9 @@ impl Kernel {
         }
         self.emit_all(evs).await.map_err(failed)?;
         drop(decide);
-        for req_id in answered_for_work {
-            let clear_evs: Vec<(String, Ev)> = self.read(|s| s.open_work.open_of(&who.id).filter_map(|w| Self::clear_work_blocker_event(s, &who.id, &w.id, &req_id)).collect());
-            for (act, ev) in clear_evs {
-                let _ = self.emit(&act, ev).await;
-            }
+        for (req_id, req_run) in answered_items {
+            let was_resumed = !req_run.is_empty() && ids.contains(&req_run);
+            self.clear_work_blockers_and_wake(&who.id, &req_id, &req_run, was_resumed, "takeover_handed_back").await;
         }
         for (run, _) in &runs {
             self.wake(run);
@@ -453,6 +470,41 @@ impl Kernel {
         Ok(super::files::as_reply(path, &bytes))
     }
 
+    /// Resolve the X11 display (`:0` or `:10..:25`) that an open `takeover_request`
+    /// on `computer_id` is waiting on, defaulting to `:0`.
+    pub(crate) fn active_takeover_display(&self, computer_id: &str) -> String {
+        let candidate = self.read(|s| {
+            s.inbox.items().values().filter(|i| i.kind == super::driving::REQUEST_KIND && i.resolution.is_none() && i.details["computer"] == json!(computer_id)).find_map(|i| {
+                if let Some(d) = i.details["display"].as_str().and_then(|raw| super::virtual_display::parse_display(raw).ok()) {
+                    if d != super::virtual_display::FOREGROUND_DISPLAY_NUM {
+                        return Some(format!(":{d}"));
+                    }
+                }
+                let run_id = i.run.as_deref()?;
+                self.virtual_displays.get(run_id).filter(|l| l.computer_id == computer_id).map(|l| l.display)
+            })
+        });
+        candidate.unwrap_or_else(|| super::virtual_display::FOREGROUND_DISPLAY.to_string())
+    }
+
+    async fn switch_guest_vnc_display(&self, socket: &std::path::Path, id: &str, display: &str) {
+        use base64::Engine as _;
+        let Ok(num) = super::virtual_display::parse_display(display) else {
+            return;
+        };
+        let canonical = format!(":{num}");
+        let b64 = base64::engine::general_purpose::STANDARD.encode(canonical.as_bytes());
+        let _ = client::guest(socket, id, client::GuestRequest::write("/tmp/magnus-takeover-display", b64)).await;
+        let script = if num == super::virtual_display::FOREGROUND_DISPLAY_NUM {
+            "export DISPLAY=:0; magnus-desktop start >/dev/null 2>&1; pgrep -f 'x11vnc -display :0 ' >/dev/null || (pkill -x x11vnc >/dev/null 2>&1 || true; x11vnc -display :0 -rfbport 5901 -localhost -nopw -forever -shared -bg -o /tmp/x11vnc.log >/dev/null 2>&1)".to_string()
+        } else {
+            format!(
+                "magnus-desktop virtual-start :{num} >/dev/null 2>&1; pgrep -f 'x11vnc -display :{num} ' >/dev/null || (pkill -x x11vnc >/dev/null 2>&1 || true; x11vnc -display :{num} -rfbport 5901 -localhost -nopw -forever -shared -bg -o /tmp/x11vnc.log >/dev/null 2>&1)"
+            )
+        };
+        let _ = client::guest(socket, id, client::GuestRequest::exec(script, 10)).await;
+    }
+
     /// A look at the screen, for the person. It is no use of the computer,
     /// so it neither keeps it awake nor wakes it. While it sleeps or wakes
     /// the answer is its last screenshot and how far the wake has got.
@@ -464,8 +516,9 @@ impl Kernel {
             return Ok(json!({ "image_b64": image, "at": at, "status": c.status, "waking": waking, "last": true }));
         }
         let socket = self.computer_socket()?;
-        let image = screenshot(&socket, id).await.map_err(failed)?;
-        Ok(json!({ "image_b64": image, "status": c.status }))
+        let disp = self.active_takeover_display(id);
+        let image = super::wake::act_and_capture_on(&socket, id, &disp, "computer_screenshot", &json!({})).await.map_err(failed)?;
+        Ok(json!({ "image_b64": image, "status": c.status, "display": disp }))
     }
 
     pub async fn operator_screen(&self, who: &Person, id: &str) -> Result<Value, Refused> {
@@ -474,8 +527,9 @@ impl Kernel {
             return Err(Refused::Conflict("the computer is not running".into()));
         }
         let socket = self.computer_socket()?;
-        let image = screenshot(&socket, id).await.map_err(failed)?;
-        Ok(json!({ "image_b64": image }))
+        let disp = self.active_takeover_display(id);
+        let image = super::wake::act_and_capture_on(&socket, id, &disp, "computer_screenshot", &json!({})).await.map_err(failed)?;
+        Ok(json!({ "image_b64": image, "display": disp }))
     }
 
     /// The controller's display stream, once the ticket has been redeemed.
@@ -485,6 +539,10 @@ impl Kernel {
             return Err(Refused::Denied("you do not hold this computer".into()));
         }
         let socket = self.computer_socket()?;
+        let disp = self.active_takeover_display(id);
+        if disp != super::virtual_display::FOREGROUND_DISPLAY {
+            self.switch_guest_vnc_display(&socket, id, &disp).await;
+        }
         client::display(&socket, id).await.map_err(failed)
     }
 }

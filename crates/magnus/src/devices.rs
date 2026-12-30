@@ -212,6 +212,17 @@ pub fn admit(on: bool, peer: SocketAddr, headers: &axum::http::HeaderMap, method
     if crate::connectors::store_privacy::PUBLIC_PATHS.iter().any(|(m, p)| method.as_str() == *m && path == *p) {
         return Ok(());
     }
+    // Provider push webhooks (`/v1/push/google-pubsub/{token}` and `/v1/push/{app}/{person}/{token}`)
+    // authenticate via their own constant-time HMAC token (`crate::push`).
+    if method == axum::http::Method::POST
+        && (path.starts_with("/v1/push/google-pubsub/") || (path.starts_with("/v1/push/") && path.split('/').filter(|s| !s.is_empty()).count() == 5))
+    {
+        return Ok(());
+    }
+    // HMAC-signed one-click channel decision links (`GET/POST /v1/channels/decide/{token}`).
+    if (method == axum::http::Method::GET || method == axum::http::Method::POST) && path.starts_with("/v1/channels/decide/") {
+        return Ok(());
+    }
     if live {
         Ok(())
     } else {

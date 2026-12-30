@@ -34,14 +34,14 @@ static BOOT: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 fn seal_key_name(id: &str) -> String {
     format!("browser-profile/{id}")
 }
-fn password_name(id: &str) -> String {
+pub(crate) fn password_name(id: &str) -> String {
     format!("identity/{id}/password")
 }
-fn username_name(id: &str) -> String {
+pub(crate) fn username_name(id: &str) -> String {
     format!("identity/{id}/username")
 }
-pub(crate) fn identity_secret_names(id: &str) -> [String; 3] {
-    [seal_key_name(id), password_name(id), username_name(id)]
+pub(crate) fn identity_secret_names(id: &str) -> [String; 5] {
+    [seal_key_name(id), password_name(id), username_name(id), super::totp::totp_secret_name(id), super::totp::passkeys_secret_name(id)]
 }
 
 /// `Debug` is deliberately not derived: this holds the secret itself.
@@ -56,6 +56,10 @@ pub struct SecureForm {
     save: bool,
     #[serde(default)]
     username: Option<String>,
+    #[serde(default)]
+    totp_secret: Option<String>,
+    #[serde(default)]
+    is_totp: bool,
 }
 
 impl Kernel {
@@ -175,11 +179,27 @@ impl Kernel {
         client::ask(&socket, Request::StartBrowser { id: c.id.clone() }).await.context("start the browser VM")?;
         wait_for_guest(&socket, &c.id).await?;
         self.emit("kernel", Ev::Computer(Change::Started { id: c.id.clone() })).await?;
+        if matches!(c.role, Role::Identity { .. }) {
+            if let Ok(Some(pk)) = self.vault.get(&super::totp::passkeys_secret_name(&c.id)) {
+                if let Ok(creds) = serde_json::from_str::<Value>(pk.expose()) {
+                    let _ = client::guest_value_for(&socket, &c.id, &json!({ "op": "configure_passkeys", "credentials": creds }), BROKER_WAIT_SECS).await;
+                }
+            }
+        }
         Ok(())
     }
 
-    /// Stops a browser VM. An identity's profile goes back under its key.
+    /// Stops a browser VM. An identity's profile and WebAuthn passkeys go back under its key.
     pub(super) async fn stop_browser(&self, socket: &Path, c: &Computer) -> Result<()> {
+        if matches!(c.role, Role::Identity { .. }) {
+            if let Ok(exported) = client::guest_value_for(socket, &c.id, &json!({ "op": "export_passkeys" }), BROKER_WAIT_SECS).await {
+                if let Some(arr) = exported["credentials"].as_array().filter(|a| !a.is_empty()) {
+                    if let Ok(raw) = serde_json::to_string(arr) {
+                        let _ = self.vault.put(&super::totp::passkeys_secret_name(&c.id), &raw);
+                    }
+                }
+            }
+        }
         let _ = client::guest(socket, &c.id, GuestRequest::Sync).await;
         client::ask(socket, Request::Stop { id: c.id.clone() }).await?;
         self.emit("kernel", Ev::Computer(Change::BrowserStopped { id: c.id.clone() })).await?;
@@ -280,9 +300,42 @@ impl Kernel {
         if let Some(done) = self.browser_vm_tool(&a.run, &a.tool, &a.input).await? {
             return Ok(done);
         }
+        let person = self.read(|s| s.runs.get(&a.run).map(|r| r.person.clone())).context("no such run")?;
+        if a.tool == "browser_sign_in" {
+            return self.sign_in_host(&a.run, &person, &a.input).await;
+        }
+        let op = a.tool.strip_prefix("browser_as_").unwrap_or_else(|| a.tool.trim_start_matches("browser_"));
         let mut req = a.input.clone();
-        req["op"] = json!(a.tool.trim_start_matches("browser_"));
+        if let Some(fields) = req.as_object_mut() {
+            fields.remove("identity");
+        }
+        if op == "upload" {
+            let raw_path = a.input["path"].as_str().unwrap_or_default();
+            let (norm, file_name, bytes) = match self.read_workspace_upload_bytes(&a.run, &person, raw_path).await {
+                Ok(found) => found,
+                Err(why) => return Ok((why, true, None)),
+            };
+            req = json!({
+                "op": "upload",
+                "target": a.input["target"],
+                "path": norm,
+                "file_name": file_name,
+                "content_b64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+            });
+        } else {
+            req["op"] = json!(op);
+        }
         let v = self.browser.request(&a.run, req).await?;
+        if op == "downloads" {
+            let run_id = a.run.clone();
+            let (text, data) = self
+                .materialize_browser_downloads(&a.run, &person, &v, |dl_id| {
+                    let run_c = run_id.clone();
+                    async move { self.browser.request(&run_c, json!({ "op": "read_download", "download_id": dl_id })).await }
+                })
+                .await?;
+            return Ok((text, false, data));
+        }
         let text = v["text"].as_str().unwrap_or_default().to_string();
         let data = v["image_b64"].as_str().map(|i| json!({ "image_b64": i }));
         Ok((text, false, data))
@@ -313,8 +366,33 @@ impl Kernel {
         if let Some(fields) = req.as_object_mut() {
             fields.remove("identity");
         }
-        req["op"] = json!(op);
+        if op == "upload" {
+            let raw_path = input["path"].as_str().unwrap_or_default();
+            let (norm, file_name, bytes) = match self.read_workspace_upload_bytes(run, &person, raw_path).await {
+                Ok(found) => found,
+                Err(why) => return Ok(Some((why, true, None))),
+            };
+            req = json!({
+                "op": "upload",
+                "target": input["target"],
+                "path": norm,
+                "file_name": file_name,
+                "content_b64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+            });
+        } else {
+            req["op"] = json!(op);
+        }
         let v = self.broker(&c.id, req).await?;
+        if op == "downloads" {
+            let cid = c.id.clone();
+            let (text, data) = self
+                .materialize_browser_downloads(run, &person, &v, |dl_id| {
+                    let cid_c = cid.clone();
+                    async move { self.broker(&cid_c, json!({ "op": "read_download", "download_id": dl_id })).await }
+                })
+                .await?;
+            return Ok(Some((text, false, data)));
+        }
         let mut text = v["text"].as_str().unwrap_or_default().to_string();
         if throwaway && op == "navigate" {
             text = format!("{THROWAWAY_PAGE_NOTE}\n{text}");
@@ -339,13 +417,62 @@ impl Kernel {
         Some((v["username"].as_str().map(String::from), password))
     }
 
-    /// Fills a login in and signs in. The values go only to the browser VM.
-    async fn fill_login(&self, id: &str, username_field: Option<&str>, username: Option<&str>, password_field: &str, password: &str) -> Result<()> {
+    /// Fills a login (and optional RFC 6238 TOTP code) in and signs in. The values go only to the browser VM.
+    #[allow(clippy::too_many_arguments)]
+    async fn fill_login(
+        &self,
+        id: &str,
+        username_field: Option<&str>,
+        username: Option<&str>,
+        password_field: &str,
+        password: &str,
+        totp_field: Option<&str>,
+        totp_code: Option<&str>,
+    ) -> Result<()> {
         if let (Some(field), Some(user)) = (username_field, username) {
             self.broker(id, json!({ "op": "fill_secret", "target": field, "value": user })).await?;
         }
-        self.broker(id, json!({ "op": "fill_secret", "target": password_field, "value": password, "submit": true })).await?;
+        let submit_on_pw = totp_field.is_none() || totp_code.is_none();
+        self.broker(id, json!({ "op": "fill_secret", "target": password_field, "value": password, "submit": submit_on_pw })).await?;
+        if let (Some(tfield), Some(code)) = (totp_field, totp_code) {
+            self.broker(id, json!({ "op": "fill_secret", "target": tfield, "value": code, "quiet": true, "submit": true })).await?;
+        }
         Ok(())
+    }
+
+    fn current_totp_for(&self, id: &str) -> Option<String> {
+        let secret = self.vault.get(&super::totp::totp_secret_name(id)).ok().flatten()?;
+        super::totp::generate_totp_now(secret.expose()).ok()
+    }
+
+    /// Host-jail fallback for vault-backed `browser_sign_in` when `cfg.computer` is absent.
+    async fn sign_in_host(&self, run: &str, person: &str, input: &Value) -> Result<(String, bool, Option<Value>)> {
+        let raw_id = input["identity"].as_str().unwrap_or_default().trim();
+        let scoped_key = format!("{person}:{raw_id}");
+        let key_id = if self.vault.get(&password_name(&scoped_key))?.is_some() { scoped_key.as_str() } else { raw_id };
+        let password_field = input["password_field"].as_str().unwrap_or_default();
+        let totp_field = input["totp_field"].as_str().filter(|s| !s.trim().is_empty());
+        let totp_code = self.current_totp_for(key_id);
+        if password_field.is_empty() {
+            if let (Some(tfield), Some(code)) = (totp_field, totp_code.as_deref()) {
+                self.browser.request(run, json!({ "op": "fill_secret", "target": tfield, "value": code, "quiet": true, "submit": true })).await?;
+                return Ok(("Filled one-time verification code from vault.".into(), false, None));
+            }
+            return Ok(("password_field (or totp_field with a saved TOTP secret) is required.".into(), true, None));
+        }
+        let Some(password) = self.vault.get(&password_name(key_id))? else {
+            return Ok((format!("No saved login in vault for {raw_id:?}."), true, None));
+        };
+        let user = self.vault.get(&username_name(key_id))?;
+        if let (Some(ufield), Some(uval)) = (input["username_field"].as_str(), user.as_ref()) {
+            self.browser.request(run, json!({ "op": "fill_secret", "target": ufield, "value": uval.expose() })).await?;
+        }
+        let submit_on_pw = totp_field.is_none() || totp_code.is_none();
+        self.browser.request(run, json!({ "op": "fill_secret", "target": password_field, "value": password.expose(), "submit": submit_on_pw })).await?;
+        if let (Some(tfield), Some(code)) = (totp_field, totp_code.as_deref()) {
+            self.browser.request(run, json!({ "op": "fill_secret", "target": tfield, "value": code, "quiet": true, "submit": true })).await?;
+        }
+        Ok(("Signed in with the saved login.".into(), false, None))
     }
 
     /// The vault first, then a connected password manager, then the person
@@ -353,15 +480,24 @@ impl Kernel {
     async fn sign_in(&self, run: &str, person: &str, input: &Value) -> Result<(String, bool, Option<Value>)> {
         let id = input["identity"].as_str().unwrap_or_default();
         let Ok(c) = self.own_identity(person, id) else { return Ok((self.no_such_identity(person, id), true, None)) };
-        let password_field = input["password_field"].as_str().context("password_field is required")?;
+        let totp_field = input["totp_field"].as_str().filter(|s| !s.trim().is_empty());
+        let totp_code = self.current_totp_for(id);
+        let password_field = input["password_field"].as_str().unwrap_or_default();
         self.running_browser(&c).await?;
+        if password_field.is_empty() {
+            if let (Some(tfield), Some(code)) = (totp_field, totp_code.as_deref()) {
+                self.broker(id, json!({ "op": "fill_secret", "target": tfield, "value": code, "quiet": true, "submit": true })).await?;
+                return Ok(("Filled one-time verification code from vault.".into(), false, None));
+            }
+            return Err(anyhow!("password_field is required"));
+        }
         if let Some(password) = self.vault.get(&password_name(id))? {
             let user = self.vault.get(&username_name(id))?;
-            self.fill_login(id, input["username_field"].as_str(), user.as_ref().map(|u| u.expose()), password_field, password.expose()).await?;
+            self.fill_login(id, input["username_field"].as_str(), user.as_ref().map(|u| u.expose()), password_field, password.expose(), totp_field, totp_code.as_deref()).await?;
             return Ok(("Signed in with the saved login.".to_string(), false, None));
         }
         if let Some((user, password)) = self.password_manager_login(run, person, site_of(&c)).await {
-            self.fill_login(id, input["username_field"].as_str(), user.as_deref(), password_field, &password).await?;
+            self.fill_login(id, input["username_field"].as_str(), user.as_deref(), password_field, &password, totp_field, totp_code.as_deref()).await?;
             return Ok(("Signed in from the password manager.".to_string(), false, None));
         }
         if self.run_kind(run).is_background() {
@@ -370,12 +506,21 @@ impl Kernel {
         let task = self.read(|s| s.runs.get(run).map(|r| r.task.clone())).unwrap_or_default();
         let item = crate::kernel::new_id("item");
         let summary = "Sign in through the secure form so the agent can continue.".to_string();
-        let details = json!({ "identity": id, "site": site_of(&c), "password_field": password_field, "username_field": input["username_field"] });
+        let details = json!({ "identity": id, "site": site_of(&c), "password_field": password_field, "username_field": input["username_field"], "totp_field": totp_field });
         self.emit(
             "kernel",
-            Ev::Item { id: item.clone(), item_kind: "secure_form".into(), task: Some(task), run: Some(run.to_string()), person: person.to_string(), summary, details },
+            Ev::Item {
+                id: item.clone(),
+                item_kind: "secure_form".into(),
+                task: Some(task),
+                run: Some(run.to_string()),
+                person: person.to_string(),
+                summary: summary.clone(),
+                details,
+            },
         )
         .await?;
+        self.bind_work_blockers_for_run(person, run, &item, Some("secure_form".into()), "secure_form", &summary, false).await;
         Ok((
             format!(
                 "No saved login. The person has been asked to sign in through a secure form (item {item}), and this run waits for them. You never see the value. Check the page when you continue."
@@ -402,22 +547,39 @@ impl Kernel {
     /// From a person's own form: the value goes to the page, and to the
     /// vault if they say so, and is never logged or returned.
     pub async fn fill_secure_form(self: &Arc<Self>, who: &Person, id: &str, form: &SecureForm) -> Result<Value, Refused> {
-        let SecureForm { target, value, submit, save, username } = form;
-        let (submit, save) = (*submit, *save);
+        let SecureForm { target, value, submit, save, username, totp_secret, is_totp } = form;
+        let (submit, save, is_totp) = (*submit, *save, *is_totp);
         if value.len() > MAX_FORM_VALUE_BYTES {
             return Err(Refused::Invalid("that value is too long".into()));
         }
+        let totp_trimmed = totp_secret.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let Some(totp_raw) = totp_trimmed {
+            super::totp::validate_totp_secret(totp_raw).map_err(Refused::Invalid)?;
+        }
+        let fill_value = if value.is_empty() {
+            match totp_trimmed {
+                Some(totp_raw) => super::totp::generate_totp_now(totp_raw).map_err(Refused::Invalid)?,
+                None => return Err(Refused::Invalid("enter a value or TOTP secret".into())),
+            }
+        } else {
+            value.clone()
+        };
         let c = self.own_identity(&who.id, id)?;
         self.running_browser(&c).await.map_err(failed)?;
         // Written before the fill, so a fill always has its record.
         self.record_computer(who, Change::SecureFormFilled { id: id.into(), by: who.id.clone(), saved: save, at: Utc::now() }).await?;
-        self.broker(id, json!({ "op": "fill_secret", "target": target, "value": value, "submit": submit }))
+        self.broker(id, json!({ "op": "fill_secret", "target": target, "value": fill_value, "submit": submit }))
             .await
             .map_err(|_| Refused::Conflict("the page could not be filled".into()))?;
         if save {
-            self.vault.put(&password_name(id), value).map_err(failed)?;
+            if !is_totp && !value.is_empty() {
+                self.vault.put(&password_name(id), value).map_err(failed)?;
+            }
             if let Some(u) = username.as_deref() {
                 self.vault.put(&username_name(id), u).map_err(failed)?;
+            }
+            if let Some(totp_raw) = totp_trimmed {
+                self.vault.put(&super::totp::totp_secret_name(id), totp_raw).map_err(failed)?;
             }
         }
         self.finish_forms(who, id).await?;
@@ -435,18 +597,29 @@ impl Kernel {
         let actor = format!("person:{}", who.id);
         let mut evs: Vec<(&str, Ev)> = vec![];
         let mut woken = vec![];
+        let mut resolved_items: Vec<(String, String, bool)> = Vec::new();
         for item in open {
             evs.push((actor.as_str(), Ev::ItemResolved { id: item.id.clone(), decision: "filled".into(), scope: None, text: None }));
-            if let Some(run) = item.run.clone() {
-                evs.extend(self.resume_on(&run, &item));
-                woken.push(run);
+            let mut resumed_this = false;
+            let run_id = item.run.clone().unwrap_or_default();
+            if !run_id.is_empty() {
+                let r_evs = self.resume_on(&run_id, &item);
+                resumed_this = r_evs.is_some();
+                evs.extend(r_evs);
+                if resumed_this {
+                    woken.push(run_id.clone());
+                }
             }
+            resolved_items.push((item.id, run_id, resumed_this));
         }
         if evs.is_empty() {
             return Ok(());
         }
         self.emit_all(evs).await.map_err(failed)?;
         drop(decide);
+        for (item_id, run_id, resumed_this) in resolved_items {
+            self.clear_work_blockers_and_wake(&who.id, &item_id, &run_id, resumed_this, "secure_form_filled").await;
+        }
         for run in woken {
             self.wake(&run);
         }

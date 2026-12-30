@@ -7,6 +7,13 @@ impl Config {
         let text = std::fs::read_to_string(path)?;
         let mut cfg: Config = toml::from_str(&text)?;
         cfg.path = path.canonicalize()?;
+        if let Some(topic) = &cfg.server.gmail_watch_topic {
+            let trimmed = topic.trim();
+            anyhow::ensure!(
+                trimmed.starts_with("projects/") && trimmed.contains("/topics/") && trimmed.split('/').count() == 4 && trimmed.split('/').all(|s| !s.is_empty()),
+                "[server] gmail_watch_topic must be 'projects/<project>/topics/<topic>', not {topic:?}"
+            );
+        }
         cfg.outcomes.check()?;
         cfg.proactive.capacity.validate().map_err(anyhow::Error::msg)?;
         if cfg.legal.is_set() {

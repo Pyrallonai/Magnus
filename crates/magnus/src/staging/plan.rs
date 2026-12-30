@@ -88,8 +88,9 @@ impl super::Ledger {
         self.items.values().filter(|i| i.person == person && i.resolution.is_none() && i.created_at <= before && i.plan.as_ref().is_some_and(|p| p.unless_reply)).cloned().collect()
     }
 
-    /// Pure match of stoppable conditional plans against `news` and matched
-    /// open-work `replied` pairs, returning `(staged_id, work_id, fresh_source_id)`.
+    /// Pure match of stoppable conditional plans AND pending mail/chat grace-window
+    /// reservations against `news` and matched open-work `replied` pairs, returning
+    /// `(staged_id, work_id, fresh_source_id)`.
     pub(crate) fn matching_plan_hits(
         &self,
         person: &str,
@@ -115,6 +116,42 @@ impl super::Ledger {
             let by_work = plan.work.as_ref().and_then(|w| replied.iter().find(|(r, _)| r == w)).map(|(_, f)| f.clone());
             if let Some(fresh) = by_work.or_else(own) {
                 out.push((item.id.clone(), plan.work.clone(), fresh));
+            }
+        }
+        // Phase 2B: an incoming reply from the recipient/thread during an active
+        // mail or chat undo grace window also cancels the pending dispatch.
+        for item in self.items.values() {
+            if item.person != person || item.resolution.is_some() || item.created_at > before || item.plan.is_some() {
+                continue;
+            }
+            let is_pending_grace = item.reservation.as_ref().is_some_and(|r| r.unconditional && r.dispatch_at.is_some() && !r.cancelled && !r.consumed);
+            if !is_pending_grace {
+                continue;
+            }
+            let is_mail_or_chat = match &item.kind {
+                super::StageKind::NativeDraft { .. } => true,
+                super::StageKind::MagnusHeld => matches!(item.app.as_str(), "google" | "microsoft" | "gmail" | "outlook" | "google-workspace" | "microsoft-365" | "slack"),
+                super::StageKind::CalendarSilentEvent => false,
+            };
+            if !is_mail_or_chat || !crate::open_work::same_app(Some(&item.app), app) {
+                continue;
+            }
+            let item_thread = item
+                .input
+                .get("thread_id")
+                .or_else(|| item.input.get("conversation_id"))
+                .or_else(|| item.input.get("thread"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let from: Vec<&str> = item.provenance.iter().map(|p| p.destination.as_str()).collect();
+            let hit = news
+                .iter()
+                .find(|(_, new)| (item_thread.is_some() && crate::open_work::is_reply(new, item_thread, "")) || from.iter().any(|f| crate::open_work::is_reply(new, None, f)));
+            if let Some((fresh, _)) = hit {
+                if !out.iter().any(|(id, _, _)| id == &item.id) {
+                    out.push((item.id.clone(), None, fresh.clone()));
+                }
             }
         }
         out
@@ -284,6 +321,7 @@ impl Kernel {
     /// and persist `Replied`, `Held`, or a checked one-use reservation.
     pub async fn send_planned(self: &Arc<Self>, now: DateTime<Utc>) {
         self.dispatch_grace_due(now).await;
+        self.expire_due_peer_handoffs(now).await;
         let due = self.read(|s| s.staged.plans_due(now));
         for item in due {
             let Some(plan) = item.plan.clone() else { continue };
@@ -331,26 +369,9 @@ impl Kernel {
         before: Option<DateTime<Utc>>,
     ) -> Result<Vec<(String, String)>> {
         let Some(before) = before else { return Ok(vec![]) };
-        let plans = self.read(|s| s.staged.stoppable(person, before));
+        let hits = self.read(|s| s.staged.matching_plan_hits(person, app, news, replied, before));
         let mut woke = vec![];
-        for item in plans {
-            let Some(plan) = &item.plan else { continue };
-            let from: Vec<&str> = item.provenance.iter().map(|p| p.destination.as_str()).collect();
-            let own = || {
-                crate::open_work::same_app(Some(&item.app), app)
-                    .then(|| {
-                        news.iter().find(|(_, new)| {
-                            (plan.thread.is_some() && crate::open_work::is_reply(new, plan.thread.as_deref(), "")) || from.iter().any(|f| crate::open_work::is_reply(new, None, f))
-                        })
-                    })
-                    .flatten()
-                    .map(|(id, _)| id.clone())
-            };
-            let by_work = plan.work.as_ref().and_then(|w| replied.iter().find(|(r, _)| r == w)).map(|(_, f)| f.clone());
-            let Some(fresh) = by_work.or_else(own) else {
-                continue;
-            };
-            let id_s = item.id.clone();
+        for (id_s, work_opt, fresh) in hits {
             let now = Utc::now();
             let outcome = self
                 .try_emit_all::<bool, ()>(|s| {
@@ -378,8 +399,8 @@ impl Kernel {
                 .await?;
             let stopped = matches!(outcome, crate::commit::WriteOutcome::Committed { receipt: true, .. });
             if stopped {
-                if let Some(w) = &plan.work {
-                    woke.push((w.clone(), fresh.clone()));
+                if let Some(w) = work_opt {
+                    woke.push((w, fresh));
                 }
             }
         }

@@ -92,6 +92,9 @@ impl Kernel {
             return Ok(Some((format!("Your computer could not wake: {e}"), true, None)));
         }
         super::idle::touch(&id);
+        if let Some(run_id) = actor.strip_prefix("run:") {
+            self.sync_inputs_to_computer(run_id, &id).await;
+        }
         let socket = self.computer_socket().map_err(|e| anyhow!("{e}"))?;
         if tool == EXEC_TOOL {
             let command = input["command"].as_str().unwrap_or_default();

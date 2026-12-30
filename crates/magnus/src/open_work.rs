@@ -188,6 +188,16 @@ pub enum WorkOp {
         #[serde(default)]
         request_id: Option<String>,
     },
+    SetBranchWaiting {
+        branch_id: String,
+        waiting: bool,
+    },
+    AmendConfig {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_lineage_usd: Option<f64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        quiet: Option<bool>,
+    },
     BindChannel {
         origin: ChannelOrigin,
     },
@@ -478,7 +488,7 @@ impl Ledger {
                     at,
                     changed: at,
                     woken: vec![],
-                    woken_runs: vec![],
+                    woken_runs: cmd.run.iter().filter(|r| !r.is_empty()).cloned().collect(),
                 };
                 self.items.insert(cmd.id.clone(), item);
             }
@@ -488,8 +498,13 @@ impl Ledger {
                     return;
                 }
                 i.revision = cmd.resulting_revision.max(i.revision.saturating_add(1));
-                if let Some(run) = &cmd.run {
-                    i.run = run.clone();
+                if let Some(run) = cmd.run.as_ref().filter(|r| !r.is_empty()) {
+                    if !i.woken_runs.iter().any(|r| r == run) {
+                        i.woken_runs.push(run.clone());
+                    }
+                    if !matches!(op, WorkOp::CompleteBranch { .. } | WorkOp::FailBranch { .. } | WorkOp::SetBranchBlocker { .. } | WorkOp::SetBranchWaiting { .. }) {
+                        i.run = run.clone();
+                    }
                 }
                 match op {
                     WorkOp::Create { .. } => {}

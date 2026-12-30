@@ -235,6 +235,9 @@ impl Kernel {
             Op::Side => self.side_tool(a).await,
             Op::Computer => {
                 let t = a.tool.as_str();
+                if t == crate::computer::SKILL_TOOL {
+                    return self.computer_skill_tool(&a.run, &a.input).await;
+                }
                 if let Some(done) = self.computer_tool(&a.run, t, &a.input).await? {
                     return Ok(done);
                 }

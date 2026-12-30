@@ -113,16 +113,67 @@ pub(crate) fn request_doc_for(words: &RunWords, autonomous: bool) -> String {
     json!({ "earlier": earlier, "request": request }).to_string()
 }
 
+/// Pure catalog/handle discovery lookups whose immediate follow-up step can
+/// de-escalate one tier on Auto runs when all calls succeeded cleanly.
+const DISCOVERY_ONLY_TOOLS: &[&str] = &["find_tools", "find_apps", "app_details", "evidence_locate", "playbook_search", "memory_search", "commitments_search"];
+
+/// Deterministic per-step reasoning complexity adjustment on Auto runs (Phase 5B).
+/// Uses purely operational execution facts (tool error flags, runtime artifact
+/// verification mismatches, and pure catalog discovery steps) with zero extra
+/// LLM calls and zero domain rubrics.
+pub(crate) fn step_level_for(run: &Run, base: &str) -> String {
+    let Some(last) = run.replies.last() else {
+        return base.to_string();
+    };
+    let calls = last.calls();
+    if calls.is_empty() {
+        return base.to_string();
+    }
+    let mut error_count = 0usize;
+    let mut verification_failed = false;
+    let mut all_discovery = true;
+    for c in &calls {
+        if !c.tool().is_some_and(|t| DISCOVERY_ONLY_TOOLS.contains(&t)) {
+            all_discovery = false;
+        }
+        if let Some(res) = run.results.get(&c.id) {
+            if res.is_error {
+                error_count += 1;
+            }
+            if res.data.as_ref().and_then(|d| d["verification"]["ok"].as_bool()) == Some(false) {
+                verification_failed = true;
+            }
+        }
+    }
+    if verification_failed || error_count >= 2 {
+        return "high".into();
+    }
+    if error_count == 1 {
+        return match base {
+            "low" => "medium".into(),
+            _ => "high".into(),
+        };
+    }
+    if all_discovery {
+        return match base {
+            "high" => "medium".into(),
+            _ => "low".into(),
+        };
+    }
+    base.to_string()
+}
+
 impl Kernel {
     /// The reasoning effort the run's next model call carries: the person's
-    /// pick, the persisted `auto_reasoning` choice, or provider-native adaptive
-    /// reasoning when explicitly advertised (`native_adaptive_reasoning == Some(true)`).
+    /// pick, the persisted `auto_reasoning` choice adjusted deterministically by
+    /// step operational complexity, or provider-native adaptive reasoning when
+    /// explicitly advertised (`native_adaptive_reasoning == Some(true)`).
     pub(crate) async fn reasoning_for(&self, run: &Run) -> Result<Option<String>> {
         if let Some(level) = &run.config.reasoning {
             return Ok(Some(level.clone()));
         }
         if let Some(chosen) = &run.auto_reasoning {
-            return Ok(chosen.clone());
+            return Ok(chosen.as_deref().map(|base| step_level_for(run, base)));
         }
         let kind = self.run_kind(&run.id);
         if !chooses_for(&kind) {

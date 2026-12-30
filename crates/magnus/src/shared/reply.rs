@@ -153,7 +153,9 @@ impl Kernel {
                     task: task.clone(),
                     requester: meta.requester,
                     work_id: meta.work_id,
+                    branch_id: meta.branch_id,
                     disclosure_scope: meta.disclosure_scope,
+                    deadline: meta.deadline,
                 }),
             );
         }
@@ -195,7 +197,7 @@ impl Kernel {
         let meta = self.read(|s| s.shared.peer_handoff_of(task).cloned());
         if let Some(m) = meta {
             if let Some(wid) = m.work_id.as_deref() {
-                self.record_peer_handoff_wake(&m.requester, wid, person, task, "peer_held").await;
+                self.record_peer_handoff_wake_with_branch(&m.requester, wid, m.branch_id.as_deref(), person, task, "peer_held").await;
             }
         }
     }
@@ -239,7 +241,8 @@ impl Kernel {
         self.emit(&actor, Ev::Shared(Change::WhisperShared { workspace: workspace.into(), task: task.into() })).await?;
         if let Some(m) = handoff {
             if let Some(wid) = m.work_id.as_deref() {
-                self.record_peer_handoff_wake(&m.requester, wid, person, &id, "peer_answered").await;
+                let shared_handle = format!("shared:{workspace}:{channel}:{id}");
+                self.record_peer_handoff_wake_with_branch(&m.requester, wid, m.branch_id.as_deref(), person, &shared_handle, "peer_answered").await;
             }
         }
         Ok(Ok(id))

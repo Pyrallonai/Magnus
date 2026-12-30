@@ -206,11 +206,29 @@ impl Slack {
     }
 }
 
-/// An ask's blocks: its words, and Approve and Reject for an approval, with
-/// the app's own page for changing it.
+/// An ask's blocks: its words, rich interactive decision buttons (preserving
+/// `APPROVE_ACTION` / `REJECT_ACTION` for standard approve/reject), and the
+/// app's own page for changing or inspecting it.
 pub fn ask_blocks(ask: &Ask) -> Value {
     let mut buttons = vec![];
-    if ask.decide {
+    if !ask.actions.is_empty() {
+        for (idx, act) in ask.actions.iter().enumerate() {
+            let style = match act.style {
+                "primary" => Some("primary"),
+                "danger" => Some("danger"),
+                _ => None,
+            };
+            match act.action.as_str() {
+                "approve" => buttons.push(api::button(&act.label, APPROVE_ACTION, Some(&ask.item), None, style)),
+                "reject" => buttons.push(api::button(&act.label, REJECT_ACTION, Some(&ask.item), None, style)),
+                other => {
+                    let action_id = format!("magnus_act_{idx}");
+                    let val = format!("{}|{other}", ask.item);
+                    buttons.push(api::button(&act.label, &action_id, Some(&val), None, style));
+                }
+            }
+        }
+    } else if ask.decide {
         buttons.push(api::button("Approve", APPROVE_ACTION, Some(&ask.item), None, Some("primary")));
         buttons.push(api::button("Reject", REJECT_ACTION, Some(&ask.item), None, Some("danger")));
     }
@@ -242,6 +260,14 @@ impl Outbound for Slack {
     async fn ask(&self, to: &Binding, ask: &Ask) -> anyhow::Result<String> {
         let token = self.token_for(&to.account)?;
         self.web.say(token, &to.chat, None, &ask.text, Some(ask_blocks(ask))).await
+    }
+
+    fn origin_target(&self, b: &Binding, origin: &crate::open_work::ChannelOrigin) -> Option<(Binding, Option<String>)> {
+        let ws = origin.workspace.as_deref()?;
+        self.installs.get(ws)?;
+        let chat = origin.chat.as_ref()?;
+        let user = split(&b.account).map_or("", |(_, u)| u);
+        Some((Binding { chat: chat.clone(), account: account(ws, user), ..b.clone() }, origin.thread.clone()))
     }
 
     async fn settle(&self, to: &Binding, message: &str, outcome: &str) -> anyhow::Result<()> {

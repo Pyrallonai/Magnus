@@ -497,7 +497,7 @@ const BRIEFING_RECENT_HOURS: i64 = 24;
 async fn briefing(State(k): K, Caller(p): Caller) -> ApiResult {
     let now = chrono::Utc::now();
     let cutoff = now - chrono::Duration::hours(BRIEFING_RECENT_HOURS);
-    let (needs, staged_count, active_tasks, completed_recent, upcoming, cmt_meta) = k.read(|s| {
+    let (needs, staged_count, active_tasks, completed_recent, sent_recent, resolved_ow_meta, upcoming, cmt_meta) = k.read(|s| {
         let needs: Vec<Value> = s
             .inbox
             .items()
@@ -506,6 +506,33 @@ async fn briefing(State(k): K, Caller(p): Caller) -> ApiResult {
             .map(|i| json!({ "id": i.id, "kind": crate::inbox::inbox_kind(&i.kind), "summary": i.summary, "blocking": crate::inbox::blocking(s, i), "created_at": i.created_at }))
             .collect();
         let staged_count = s.staged.open_for(&p.id).len();
+        let sent_recent: Vec<Value> = s
+            .staged
+            .all()
+            .filter(|st| {
+                st.person == p.id
+                    && matches!(st.resolution, Some(crate::staging::Resolution::Sent | crate::staging::Resolution::Edited | crate::staging::Resolution::SentExternally))
+                    && st.dispatch_attempt.as_ref().map_or(st.created_at, |a| a.at) >= cutoff
+            })
+            .map(|st| {
+                json!({
+                    "id": st.id,
+                    "task": st.task,
+                    "app": st.app,
+                    "app_title": st.app_title,
+                    "tool": st.tool,
+                    "sentence": st.sentence,
+                    "sent_at": st.dispatch_attempt.as_ref().map_or(st.created_at, |a| a.at),
+                    "auto_grace": s.staged.resolved_by(&st.id) == Some("kernel:grace"),
+                })
+            })
+            .collect();
+        let resolved_ow_meta: Vec<_> = s
+            .open_work
+            .of(&p.id)
+            .filter(|i| i.status == crate::open_work::Status::Done && i.changed >= cutoff)
+            .map(|i| (i.id.clone(), i.task.clone(), i.seqs.first().copied(), i.evidence_refs.clone(), i.changed))
+            .collect();
         let mut active_tasks = Vec::new();
         let mut completed_recent = Vec::new();
         for t in s.tasks.values().filter(|t| t.person == p.id && !t.review && !t.poll) {
@@ -544,16 +571,24 @@ async fn briefing(State(k): K, Caller(p): Caller) -> ApiResult {
                 (overdue || due <= now + chrono::Duration::hours(BRIEFING_RECENT_HOURS)).then(|| (c.id.clone(), c.seq, c.by.clone(), overdue))
             })
             .collect();
-        (needs, staged_count, active_tasks, completed_recent, upcoming, cmt_meta)
+        (needs, staged_count, active_tasks, completed_recent, sent_recent, resolved_ow_meta, upcoming, cmt_meta)
     });
-    let c_seqs: Vec<i64> = cmt_meta.iter().map(|(_, seq, ..)| *seq).collect();
-    let c_content = if c_seqs.is_empty() { std::collections::HashMap::new() } else { k.recall.content(&p.id, &c_seqs).await.unwrap_or_default() };
+    let mut recall_seqs: Vec<i64> = cmt_meta.iter().map(|(_, seq, ..)| *seq).collect();
+    recall_seqs.extend(resolved_ow_meta.iter().filter_map(|(_, _, seq, ..)| *seq));
+    let recalled = if recall_seqs.is_empty() { std::collections::HashMap::new() } else { k.recall.content(&p.id, &recall_seqs).await.unwrap_or_default() };
     let commitments: Vec<Value> = cmt_meta
         .into_iter()
         .map(|(id, seq, by, overdue)| {
-            let what = c_content.get(&seq).and_then(|v| v["what"].as_str()).unwrap_or_default();
-            let to = c_content.get(&seq).and_then(|v| v["to"].as_str());
+            let what = recalled.get(&seq).and_then(|v| v["what"].as_str()).unwrap_or_default();
+            let to = recalled.get(&seq).and_then(|v| v["to"].as_str());
             json!({ "id": id, "what": what, "to": to, "by": by, "overdue": overdue })
+        })
+        .collect();
+    let resolved_work_recent: Vec<Value> = resolved_ow_meta
+        .into_iter()
+        .map(|(id, task, seq, evidence, changed)| {
+            let what = seq.and_then(|sq| recalled.get(&sq)).and_then(|v| v["what"].as_str()).unwrap_or_default();
+            json!({ "id": id, "task": task, "what": what, "evidence": evidence, "ended_at": changed })
         })
         .collect();
     Ok(Json(json!({
@@ -562,13 +597,15 @@ async fn briefing(State(k): K, Caller(p): Caller) -> ApiResult {
         "staged_count": staged_count,
         "active_tasks": active_tasks,
         "completed_recent": completed_recent,
+        "sent_recent": sent_recent,
+        "resolved_work_recent": resolved_work_recent,
         "upcoming_schedules": upcoming,
         "overdue_commitments": commitments,
         "stats": {
             "needs_count": needs.len(),
             "staged_count": staged_count,
             "active_count": active_tasks.len(),
-            "completed_24h": completed_recent.len(),
+            "completed_24h": completed_recent.len() + resolved_work_recent.len(),
             "overdue_count": commitments.iter().filter(|c| c["overdue"] == true).count(),
         }
     }))

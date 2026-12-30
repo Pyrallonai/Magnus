@@ -148,28 +148,18 @@ impl Kernel {
             return Ok((format!("You have already asked (item {open}). This run waits for the person."), false, None));
         }
         let id = crate::kernel::new_id("item");
-        let ev = match request_item(&id, &r, &computer, input) {
+        let mut ev = match request_item(&id, &r, &computer, input) {
             Ok(ev) => ev,
             Err(e) => return Ok((e, true, None)),
         };
+        if let Some(lease) = self.virtual_displays.get(&r.id).filter(|l| l.computer_id == computer) {
+            if let Ev::Item { details, .. } = &mut ev {
+                details["display"] = json!(lease.display);
+            }
+        }
         let summary = input["why"].as_str().unwrap_or("Take over computer").trim().to_string();
         self.emit("kernel", ev).await?;
-        let thread = self.read(|s| s.tasks.get(&r.task).and_then(|t| t.chat.as_ref()).map(|c| c.thread.clone()));
-        let linked_work: Vec<String> = self.read(|s| s.open_work.open_of(&r.person).filter(|w| w.concerns(&r.id, &r.task, thread.as_deref())).map(|w| w.id.clone()).collect());
-        for work_id in linked_work {
-            let _ = self
-                .bind_work_blocker(crate::open_work::WorkBlockerSpec {
-                    person: &r.person,
-                    work_id: &work_id,
-                    run_id: &r.id,
-                    request_id: &id,
-                    operation_id: Some("takeover".into()),
-                    kind: "takeover_request",
-                    summary: &summary,
-                    blocks_all_branches: false,
-                })
-                .await;
-        }
+        self.bind_work_blockers_for_run(&r.person, &r.id, &id, Some("takeover".into()), "takeover_request", &summary, false).await;
         Ok((
             format!(
                 "The person has been asked to take over your computer (item {id}), and this run waits. When you continue, take a fresh screenshot: the screen will have changed."

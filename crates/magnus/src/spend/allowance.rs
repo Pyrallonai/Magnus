@@ -64,7 +64,7 @@ impl Left {
     }
 
     /// The tighter of this and `usd` left of `of`.
-    pub(super) fn under(self, usd: Option<f64>, of: &'static str) -> Left {
+    pub(crate) fn under(self, usd: Option<f64>, of: &'static str) -> Left {
         match usd {
             Some(u) if u < self.usd => Left { usd: u.max(0.0), of },
             _ => self,
@@ -77,6 +77,8 @@ impl Left {
             "grant" => "the grant's budget",
             "person" => "your spend limit for this month",
             "server" => "the server's spend limit for this month",
+            "branch" => "the branch's budget",
+            "objective" => "the objective's lineage budget",
             _ => "the task's budget",
         }
     }

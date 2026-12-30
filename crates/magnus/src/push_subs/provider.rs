@@ -19,6 +19,8 @@ use serde_json::{json, Value};
 pub const GRAPH_BASE: &str = "https://graph.microsoft.com/v1.0";
 /// Google's API address, for Calendar and Drive.
 pub const GOOGLE_BASE: &str = "https://www.googleapis.com";
+/// Gmail's API address, for `users.watch` and `users.stop`.
+pub const GMAIL_BASE: &str = "https://gmail.googleapis.com";
 /// What Magnus asks for an Outlook mail or calendar subscription: under
 /// Graph's most (10,080 minutes, under seven days).
 pub const GRAPH_OUTLOOK_LIFE_MINUTES: i64 = 10_000;
@@ -35,11 +37,12 @@ pub const GOOGLE_CHANNEL_LIFE_SECS: i64 = 7 * 24 * 3600 - 3600;
 pub struct Endpoints {
     pub graph: String,
     pub google: String,
+    pub gmail: String,
 }
 
 impl Default for Endpoints {
     fn default() -> Self {
-        Endpoints { graph: GRAPH_BASE.into(), google: GOOGLE_BASE.into() }
+        Endpoints { graph: GRAPH_BASE.into(), google: GOOGLE_BASE.into(), gmail: GMAIL_BASE.into() }
     }
 }
 
@@ -49,12 +52,19 @@ pub enum Kind {
     Graph { resource: &'static str, change_type: &'static str, life_minutes: i64 },
     GoogleCalendar,
     GoogleDrive,
+    GoogleGmail { topic: String },
 }
 
 /// The subscription channels for a catalog app, where Magnus subscribes by
 /// itself. Empty for every other app: it is polled, or its address is given
 /// to it by hand.
 pub fn kinds(app: &str) -> Vec<(Option<&'static str>, Kind)> {
+    kinds_with_gmail_topic(app, None)
+}
+
+/// Subscription channels for `app`, including Gmail `users.watch` when a
+/// Google Cloud Pub/Sub `gmail_watch_topic` is configured.
+pub fn kinds_with_gmail_topic(app: &str, gmail_topic: Option<&str>) -> Vec<(Option<&'static str>, Kind)> {
     match app {
         "microsoft" => vec![
             (Some("mail"), Kind::Graph { resource: "me/mailFolders('inbox')/messages", change_type: "created,updated,deleted", life_minutes: GRAPH_OUTLOOK_LIFE_MINUTES }),
@@ -62,7 +72,13 @@ pub fn kinds(app: &str) -> Vec<(Option<&'static str>, Kind)> {
             // A drive's root takes only `updated`, and it covers the whole drive.
             (Some("drive"), Kind::Graph { resource: "me/drive/root", change_type: "updated", life_minutes: GRAPH_DRIVE_LIFE_MINUTES }),
         ],
-        "google" => vec![(Some("calendar"), Kind::GoogleCalendar), (Some("drive"), Kind::GoogleDrive)],
+        "google" => {
+            let mut out = vec![(Some("calendar"), Kind::GoogleCalendar), (Some("drive"), Kind::GoogleDrive)];
+            if let Some(topic) = gmail_topic.map(str::trim).filter(|s| !s.is_empty()) {
+                out.push((Some("mail"), Kind::GoogleGmail { topic: topic.to_string() }));
+            }
+            out
+        }
         _ => vec![],
     }
 }
@@ -102,12 +118,26 @@ pub async fn create(http: &reqwest::Client, ep: &Endpoints, kind: &Kind, bearer:
             let url = format!("{}/drive/v3/changes/watch?pageToken={}", ep.google, url::form_urlencoded::byte_serialize(token.as_bytes()).collect::<String>());
             channel(http, bearer, url, address, base, now).await
         }
+        Kind::GoogleGmail { topic } => {
+            let body = json!({
+                "topicName": topic,
+                "labelIds": ["INBOX"],
+                "labelFilterBehavior": "INCLUDE",
+            });
+            let v = answer(http.post(format!("{}/gmail/v1/users/me/watch", ep.gmail)).bearer_auth(bearer).json(&body).send().await?).await?;
+            let history_id = v["historyId"].as_str().map(String::from).or_else(|| v["historyId"].as_u64().map(|n| n.to_string())).unwrap_or_else(|| "gmail-watch".into());
+            let fallback_ms = (now + Duration::seconds(GOOGLE_CHANNEL_LIFE_SECS)).timestamp_millis();
+            let ms = v["expiration"].as_str().and_then(|s| s.parse::<i64>().ok()).or_else(|| v["expiration"].as_i64()).unwrap_or(fallback_ms);
+            let expires = DateTime::from_timestamp_millis(ms).ok_or_else(|| anyhow!("Gmail watch gave an invalid expiration: {ms}"))?;
+            Ok(Sub { id: history_id, resource: Some(topic.clone()), expires, base: base.into() })
+        }
     }
 }
 
 /// Keep a subscription going: Graph's is extended in place (made again if
 /// Graph no longer has it); Google's is replaced by a new channel, and the
-/// old one stopped.
+/// old one stopped; Gmail's `users.watch` is re-issued in place (Google
+/// recommends calling `watch` daily without `stop` so no history gap opens).
 pub async fn renew(http: &reqwest::Client, ep: &Endpoints, kind: &Kind, bearer: &str, sub: &Sub, address: &str, now: DateTime<Utc>) -> Result<Sub> {
     match kind {
         Kind::Graph { life_minutes, .. } => {
@@ -126,6 +156,7 @@ pub async fn renew(http: &reqwest::Client, ep: &Endpoints, kind: &Kind, bearer: 
             }
             Ok(new)
         }
+        Kind::GoogleGmail { .. } => create(http, ep, kind, bearer, address, &sub.base, now).await,
     }
 }
 
@@ -138,6 +169,7 @@ pub async fn delete(http: &reqwest::Client, ep: &Endpoints, kind: &Kind, bearer:
             let body = json!({ "id": sub.id, "resourceId": sub.resource });
             http.post(format!("{}/{api}/channels/stop", ep.google)).bearer_auth(bearer).json(&body).send().await?
         }
+        Kind::GoogleGmail { .. } => http.post(format!("{}/gmail/v1/users/me/stop", ep.gmail)).bearer_auth(bearer).json(&json!({})).send().await?,
     };
     if matches!(r.status(), StatusCode::NOT_FOUND | StatusCode::GONE) {
         return Ok(());
@@ -195,7 +227,10 @@ mod tests {
         let ms = kinds("microsoft");
         assert_eq!(ms.len(), 3, "microsoft should subscribe to mail, calendar and drive");
         let g = kinds("google");
-        assert_eq!(g.len(), 2, "google should subscribe to calendar and drive");
+        assert_eq!(g.len(), 2, "google should subscribe to calendar and drive by default");
+        let g_with_mail = kinds_with_gmail_topic("google", Some("projects/acme/topics/magnus-gmail"));
+        assert_eq!(g_with_mail.len(), 3, "google with gmail_watch_topic should also subscribe to mail");
+        assert!(g_with_mail.iter().any(|(ch, k)| *ch == Some("mail") && matches!(k, Kind::GoogleGmail { topic } if topic == "projects/acme/topics/magnus-gmail")));
         for app in ["slack", "github", "asana", "vercel", "mail"] {
             assert!(kinds(app).is_empty(), "{app} has a subscription kind it cannot have");
         }

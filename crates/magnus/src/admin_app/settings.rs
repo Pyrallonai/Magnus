@@ -115,5 +115,5 @@ impl crate::kernel::Kernel {
 /// A workspace rule as one of `person`'s: accepted, never used up.
 pub fn workspace_rule(person: &str, id: &str, w: &WorkspaceRule) -> crate::rules::Rule {
     let compiled = crate::rules::compile(person, &w.connector, &w.tool, &w.destinations, false, w.effect).ok();
-    crate::rules::Rule { id: format!("{WORKSPACE_RULE}{id}"), person: person.to_string(), compiled, words: w.words.clone(), accepted: true, used: 0 }
+    crate::rules::Rule { id: format!("{WORKSPACE_RULE}{id}"), person: person.to_string(), compiled, words: w.words.clone(), accepted: true, used: 0, uses: Vec::new() }
 }

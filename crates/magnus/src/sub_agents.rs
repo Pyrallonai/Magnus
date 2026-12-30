@@ -374,18 +374,18 @@ impl Kernel {
         self.read(|s| s.requester_run(run))
     }
 
-    pub(crate) async fn start_sub_agent(self: &Arc<Self>, a: &Action) -> Result<(String, bool, Option<Value>)> {
+    pub(crate) async fn prepare_sub_agent(self: &Arc<Self>, a: &Action) -> Result<std::result::Result<(crate::start::Ready, bool), String>> {
         let parent = self.read(|s| s.runs.get(&a.run).cloned()).context("no such run")?;
         let ask: Ask = serde_json::from_value(a.input.clone()).context("goal is required")?;
         if let Err(why) = self.read(|s| s.sub_agents.may_start(&a.run)) {
-            return Ok(refused(why));
+            return Ok(Err(why));
         }
         // Never a tool the parent lacks, nor one outside its own limit.
         let held: Vec<String> = self.every_tool_for(&parent).await.into_iter().map(|t| t.name).collect();
         let ceiling = self.read(|s| s.sub_agents.get(&a.run).map(|p| p.tools.clone())).unwrap_or_default();
         let tools = match narrowed(ask.tools, &held, ceiling) {
             Ok(t) => t,
-            Err(why) => return Ok(refused(why)),
+            Err(why) => return Ok(Err(why)),
         };
         // The scope the person confirmed for the top run is said to the
         // child as it was to the parent. Its grant, schedule and project
@@ -410,8 +410,16 @@ impl Kernel {
         // Recorded with it, ahead of it: its first call already acts within
         // the parent's authority and its own limits.
         ready.before("kernel", crate::events::Ev::SubAgent(SubAgent { child: ready.run.clone(), parent: a.run.clone(), tools }));
+        Ok(Ok((ready, ask.background)))
+    }
+
+    pub(crate) async fn start_sub_agent(self: &Arc<Self>, a: &Action) -> Result<(String, bool, Option<Value>)> {
+        let (ready, background) = match self.prepare_sub_agent(a).await? {
+            Ok(pair) => pair,
+            Err(why) => return Ok(refused(why)),
+        };
         let (task, child) = self.go(ready).await?;
-        if ask.background {
+        if background {
             let meta = json!({ "untrusted": false, "private": false, "child_run": child, "task": task, "background": true });
             return Ok((format!("Started background sub-agent task {task} (run {child}). It is running concurrently."), false, Some(meta)));
         }

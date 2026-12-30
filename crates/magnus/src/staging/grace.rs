@@ -96,6 +96,18 @@ impl super::Ledger {
             .cloned()
             .collect()
     }
+
+    /// Earliest upcoming `dispatch_at` across pending unconsumed grace-window reservations.
+    pub(crate) fn next_grace_due(&self) -> Option<DateTime<Utc>> {
+        self.items
+            .values()
+            .filter(|i| i.resolution.is_none())
+            .filter_map(|i| {
+                let r = i.reservation.as_ref()?;
+                (!r.consumed && !r.cancelled && r.unconditional).then_some(r.dispatch_at).flatten()
+            })
+            .min()
+    }
 }
 
 pub(crate) enum GraceCommandResult {
@@ -104,6 +116,47 @@ pub(crate) enum GraceCommandResult {
 }
 
 impl Kernel {
+    /// Re-verify that the standing mandate rule still covers `item` at `now`
+    /// (including edited recipients/tool/effect, blast-radius tier, financial cap,
+    /// and absence of any overriding Block rule).
+    async fn grace_mandate_still_covers(&self, item: &StagedItem, rule_id: &str, now: DateTime<Utc>) -> bool {
+        let Some(rule) = self.rules_for(&item.person).into_iter().find(|r| r.id == rule_id) else {
+            return false;
+        };
+        let Some(f) = crate::boundary::facts(self, &item.tool) else {
+            return false;
+        };
+        let Some(person) = self.person(&item.person) else {
+            return false;
+        };
+        let Some(run) = self.read(|s| s.runs.get(&item.run).cloned()) else {
+            return rule.live_at(now) && rule.effect() == crate::rules::Effect::Allow;
+        };
+        let a = Action {
+            run: item.run.clone(),
+            call_id: item.id.clone(),
+            step_id: item.id.clone(),
+            tool: item.tool.clone(),
+            input: item.input.clone(),
+            issuer: crate::boundary::Issuer::Model,
+        };
+        let shown = self.read_destinations(&a, &f, &run, &person).await.ok().flatten();
+        let dests = self.destinations_of(&a, &f, shown.as_ref());
+        let tainted_new_dest = if run.untrusted && run.private && !dests.is_empty() {
+            let typed: Vec<crate::envelope::Destination> = dests.iter().filter_map(|d| crate::envelope::Destination::parse_for_app(&f.app, d)).collect();
+            if typed.is_empty() {
+                true
+            } else if let Ok(env) = self.ensure_envelope(&run).await {
+                !env.allows_all(&typed)
+            } else {
+                true
+            }
+        } else {
+            false
+        };
+        self.rule_covers_action_at(&rule, &a, &run, &f, shown.as_ref(), tainted_new_dest, now, Some(&item.id))
+    }
+
     /// Atomically stage a mandate-covered stageable action with an undo grace window,
     /// emit its bounded `EffectReservation`, and emit a quiet notice.
     /// `Ev::Rule(Change::Used)` is deferred until dispatch succeeds so a `once: true`
@@ -184,16 +237,25 @@ impl Kernel {
             ("kernel", notice),
         ])
         .await?;
+        self.due_notify.notify_one();
         Ok((id, dispatch_at))
     }
 
     /// Sweep and dispatch grace-window reservations whose `dispatch_at` has elapsed.
-    /// Re-verifies the standing mandate rule is still live; revoked/expired mandates
-    /// cancel the reservation without dispatching.
+    /// Re-verifies full standing mandate coverage; narrowed, revoked, or expired mandates
+    /// cancel the reservation without dispatching, while temporary kill-switch/app holds
+    /// leave the reservation pending until lifted.
     pub(crate) async fn dispatch_grace_due(self: &Arc<Self>, now: DateTime<Utc>) {
+        if self.read(|s| s.vault.kill_switch()) {
+            return;
+        }
         let due = self.read(|s| s.staged.grace_due(now));
         for item in due {
             let Some(_claim) = Claim::take(&item.id) else { continue };
+            let app_opt = (!item.app.is_empty()).then_some(item.app.as_str());
+            if self.hold(&crate::halts::Subject::person_app(&item.person, app_opt), crate::halts::Phase::Call).is_some() {
+                continue;
+            }
             let snapshot = self.read(|s| {
                 let cur = s.staged.get(&item.id)?.clone();
                 if cur.resolution.is_some() {
@@ -203,17 +265,25 @@ impl Kernel {
                 if resv.consumed || resv.cancelled || !resv.unconditional || resv.dispatch_at.is_none_or(|at| at > now) {
                     return None;
                 }
-                let mandate_live = resv.mandate_rule_id.as_deref().is_none_or(|rid| s.rules.get(rid).is_some_and(|r| r.live_at(now)));
-                Some((cur, resv, mandate_live))
+                Some((cur, resv))
             });
-            let Some((fresh_item, resv, mandate_live)) = snapshot else { continue };
+            let Some((fresh_item, resv)) = snapshot else { continue };
             let id = fresh_item.id.clone();
-            if !mandate_live {
+            let mandate_ok = match resv.mandate_rule_id.as_deref() {
+                Some(rid) => self.grace_mandate_still_covers(&fresh_item, rid, now).await,
+                None => true,
+            };
+            if !mandate_ok {
                 let _ = self
                     .emit_all(vec![
                         (
                             "kernel",
-                            Ev::Staged(Change::ReservationCancelled { id: id.clone(), reservation_id: resv.reservation_id.clone(), reason: "mandate_revoked".into(), at: now }),
+                            Ev::Staged(Change::ReservationCancelled {
+                                id: id.clone(),
+                                reservation_id: resv.reservation_id.clone(),
+                                reason: "mandate_narrowed_or_revoked".into(),
+                                at: now,
+                            }),
                         ),
                         ("kernel", Ev::Staged(Change::Resolved { id, outcome: Resolution::Discarded, by: "kernel".into(), grant_id: None })),
                     ])
@@ -244,21 +314,43 @@ impl Kernel {
                 }
                 Ok(Sent::NotDone(why)) => {
                     tracing::warn!("grace dispatch {id} did not go: {why}");
-                    let _ = self
-                        .emit(
-                            "kernel",
-                            Ev::Staged(Change::ReservationCancelled { id, reservation_id: resv.reservation_id.clone(), reason: format!("dispatch_failed: {why}"), at: now }),
-                        )
-                        .await;
+                    let unresolved = self.read(|s| s.staged.get(&id).is_some_and(|cur| is_dispatch_unresolved(s, cur)));
+                    if !unresolved {
+                        let _ = self
+                            .emit_all(vec![
+                                (
+                                    "kernel",
+                                    Ev::Staged(Change::ReservationCancelled {
+                                        id: id.clone(),
+                                        reservation_id: resv.reservation_id.clone(),
+                                        reason: format!("dispatch_failed: {why}"),
+                                        at: now,
+                                    }),
+                                ),
+                                ("kernel", Ev::Staged(Change::Resolved { id, outcome: Resolution::Discarded, by: "kernel".into(), grant_id: None })),
+                            ])
+                            .await;
+                    }
                 }
                 Err(e) => {
                     tracing::warn!("grace dispatch {id} failed: {e:#}");
-                    let _ = self
-                        .emit(
-                            "kernel",
-                            Ev::Staged(Change::ReservationCancelled { id, reservation_id: resv.reservation_id.clone(), reason: format!("dispatch_error: {e:#}"), at: now }),
-                        )
-                        .await;
+                    let unresolved = self.read(|s| s.staged.get(&id).is_some_and(|cur| is_dispatch_unresolved(s, cur)));
+                    if !unresolved {
+                        let _ = self
+                            .emit_all(vec![
+                                (
+                                    "kernel",
+                                    Ev::Staged(Change::ReservationCancelled {
+                                        id: id.clone(),
+                                        reservation_id: resv.reservation_id.clone(),
+                                        reason: format!("dispatch_error: {e:#}"),
+                                        at: now,
+                                    }),
+                                ),
+                                ("kernel", Ev::Staged(Change::Resolved { id, outcome: Resolution::Discarded, by: "kernel".into(), grant_id: None })),
+                            ])
+                            .await;
+                    }
                 }
             }
         }
@@ -276,6 +368,51 @@ impl Kernel {
         let req_digest = grace_command_digest(id, body.expected_revision, body.operation, body.edited_input.as_ref());
         let by = format!("person:{person_id}");
         let now = Utc::now();
+
+        // For `GraceOp::Edit` on a provider-held `NativeDraft`, update the remote draft
+        // and re-read its destinations/hash outside the writer lock before committing.
+        let mut prepared_native_edit: Option<(StagedItem, Value, Value)> = None;
+        if body.operation == GraceOp::Edit {
+            let pre_item = self.read(|s| {
+                let item = s.staged.get(id)?;
+                if item.commands.contains_key(cmd_id) || item.resolution.is_some() || item.revision != body.expected_revision {
+                    return None;
+                }
+                let resv = item.reservation.as_ref()?;
+                if !resv.unconditional || resv.dispatch_at.is_none() || resv.consumed || is_dispatch_unresolved(s, item) {
+                    return None;
+                }
+                Some(item.clone())
+            });
+            if let Some(cur_item) = pre_item {
+                if let Some(Value::Object(patch)) = body.edited_input.clone().filter(|v| v.as_object().is_some_and(|o| !o.is_empty())) {
+                    let before_map = super::routes::effective_fields(&cur_item);
+                    let mut after_map = before_map.clone();
+                    for (k, v) in &patch {
+                        after_map.insert(k.clone(), v.clone());
+                    }
+                    let update_tool = format!("{}__update_draft", cur_item.app);
+                    if let StageKind::NativeDraft { draft_id: Some(ref draft_id) } = cur_item.kind {
+                        if crate::boundary::facts(self, &update_tool).is_some() {
+                            let mut next = cur_item.clone();
+                            let update_args = json!({
+                                "draft_id": draft_id,
+                                "to": super::routes::addr_list(after_map.get("to")),
+                                "cc": super::routes::addr_list(after_map.get("cc")),
+                                "bcc": super::routes::addr_list(after_map.get("bcc")),
+                                "subject": after_map.get("subject").and_then(Value::as_str).unwrap_or_default(),
+                                "body": after_map.get("body").and_then(Value::as_str).unwrap_or_default(),
+                            });
+                            if let Err(why) = self.update_staged_draft(&mut next, &update_args, &by).await? {
+                                return Ok(GraceCommandResult::Conflict(json!({ "error": why })));
+                            }
+                            prepared_native_edit = Some((next, Value::Object(before_map), Value::Object(after_map)));
+                        }
+                    }
+                }
+            }
+        }
+
         let id_s = id.to_string();
         let cmd_s = cmd_id.to_string();
         let digest_s = req_digest.clone();
@@ -283,9 +420,12 @@ impl Kernel {
         let op = body.operation;
         let expected_rev = body.expected_revision;
         let edited_input = body.edited_input.clone();
+        let native_edit_for_tx = prepared_native_edit.as_ref().map(|(st, _, _)| st.clone());
 
+        #[allow(clippy::large_enum_variant)]
         enum AfterCommit {
             Done(Value),
+            EditedDone { receipt: Value, person: String, run: String, id: String, sentence: String, before: Value, after: Value },
             DispatchNow { item: Box<StagedItem>, reservation_id: String, operation_id: String, generation: u64, mandate_rule_id: Option<String> },
         }
 
@@ -410,30 +550,45 @@ impl Kernel {
                         let Some(Value::Object(patch)) = edited_input.clone().filter(|v| v.as_object().is_some_and(|o| !o.is_empty())) else {
                             return CheckedPlan::Conflict(json!({ "error": "edited_input object is required for edit" }));
                         };
-                        let mut next_input = item.input.clone();
-                        if let Some(base) = next_input.as_object_mut() {
-                            for (k, v) in patch {
-                                base.insert(k, v);
-                            }
-                        } else {
-                            next_input = Value::Object(patch);
+                        let before_map = super::routes::effective_fields(item);
+                        let mut after_map = before_map.clone();
+                        for (k, v) in &patch {
+                            after_map.insert(k.clone(), v.clone());
                         }
                         let restaged_id = new_id("staged");
-                        let a = Action {
-                            run: item.run.clone(),
-                            call_id: restaged_id.clone(),
-                            step_id: restaged_id.clone(),
-                            tool: item.tool.clone(),
-                            input: next_input.clone(),
-                            issuer: crate::boundary::Issuer::Model,
+                        let mut restaged = if let Some(ref pre) = native_edit_for_tx {
+                            pre.clone()
+                        } else {
+                            let mut next_input = item.input.clone();
+                            if let Some(base) = next_input.as_object_mut() {
+                                for (k, v) in patch {
+                                    base.insert(k, v);
+                                }
+                            } else {
+                                next_input = Value::Object(patch);
+                            }
+                            let mut r = item.clone();
+                            for addr in crate::tools::addresses_in(&next_input.to_string()) {
+                                if !r.provenance.iter().any(|p| p.destination.eq_ignore_ascii_case(&addr)) {
+                                    r.provenance.push(DestinationProvenance { destination: addr, source: "Edited by you before sending".into() });
+                                }
+                            }
+                            let a = Action {
+                                run: item.run.clone(),
+                                call_id: restaged_id.clone(),
+                                step_id: restaged_id.clone(),
+                                tool: item.tool.clone(),
+                                input: next_input.clone(),
+                                issuer: crate::boundary::Issuer::Model,
+                            };
+                            r.input = next_input;
+                            r.hash = Some(crate::boundary::shown_hash(&a, None));
+                            r
                         };
-                        let mut restaged = item.clone();
                         restaged.id = restaged_id.clone();
-                        restaged.input = next_input;
                         restaged.created_at = now;
                         restaged.resolution = None;
                         restaged.grant_id = None;
-                        restaged.hash = Some(crate::boundary::shown_hash(&a, None));
                         restaged.reservation = None;
                         restaged.dispatch_attempt = None;
                         restaged.revision = 0;
@@ -466,7 +621,18 @@ impl Kernel {
                                 }),
                             ),
                         ];
-                        CheckedPlan::Emit(evs, AfterCommit::Done(receipt))
+                        CheckedPlan::Emit(
+                            evs,
+                            AfterCommit::EditedDone {
+                                receipt,
+                                person: item.person.clone(),
+                                run: item.run.clone(),
+                                id: item.id.clone(),
+                                sentence: item.sentence.clone(),
+                                before: Value::Object(before_map),
+                                after: Value::Object(after_map),
+                            },
+                        )
                     }
                 }
             })
@@ -475,6 +641,11 @@ impl Kernel {
         match out {
             WriteOutcome::Conflict(v) => Ok(GraceCommandResult::Conflict(v)),
             WriteOutcome::Replayed(AfterCommit::Done(v)) | WriteOutcome::Committed { receipt: AfterCommit::Done(v), .. } => Ok(GraceCommandResult::Ok(v)),
+            WriteOutcome::Replayed(AfterCommit::EditedDone { receipt, .. }) => Ok(GraceCommandResult::Ok(receipt)),
+            WriteOutcome::Committed { receipt: AfterCommit::EditedDone { receipt, person, run, id, sentence, before, after }, .. } => {
+                self.observe_edit(&person, &run, &id, &sentence, &before, &after).await;
+                Ok(GraceCommandResult::Ok(receipt))
+            }
             WriteOutcome::Committed { receipt: AfterCommit::DispatchNow { item, reservation_id, operation_id, generation, mandate_rule_id }, .. }
             | WriteOutcome::Replayed(AfterCommit::DispatchNow { item, reservation_id, operation_id, generation, mandate_rule_id }) => {
                 let resv_id = reservation_id.clone();

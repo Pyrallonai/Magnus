@@ -19,6 +19,7 @@
 //! A channel implements `Outbound` (say, ask, settle), and what it sends
 //! goes through the `outbox`; what arrives goes through the `intake`.
 
+pub mod decide_link;
 pub mod deliver;
 pub mod driver;
 pub mod email_cc;
@@ -450,6 +451,14 @@ impl Links {
     }
 }
 
+/// One interactive decision button carried on a channel [`Ask`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct AskButton {
+    pub label: String,
+    pub action: String,
+    pub style: &'static str,
+}
+
 /// An ask as a channel puts it: what it says and the choices it offers.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Ask {
@@ -457,8 +466,12 @@ pub struct Ask {
     pub text: String,
     /// Approve and Reject, for an approval; none for an ask the app answers.
     pub decide: bool,
+    /// Rich interactive buttons (grace-window Cancel/Send now, question options, peer_ask Always allow, etc.).
+    pub actions: Vec<AskButton>,
     /// The ask in the app, where Change (or answering) is done.
     pub open_url: Option<String>,
+    /// Signed one-click action URLs (`GET/POST /v1/channels/decide/{token}`) for non-button channels.
+    pub signed_links: Vec<(String, String)>,
 }
 
 /// How Magnus reaches a linked account on a channel.
@@ -473,6 +486,11 @@ pub trait Outbound: Send + Sync {
     async fn say(&self, to: &Binding, thread: Option<&str>, piece: &str) -> anyhow::Result<()>;
     /// Put an ask in the account's chat; the message's id there.
     async fn ask(&self, to: &Binding, ask: &Ask) -> anyhow::Result<String>;
+    /// Resolve the `(Binding, thread_ts)` target for an objective originating from
+    /// a multi-party thread (e.g. Slack `@mention` or Email CC `In-Reply-To`).
+    fn origin_target(&self, b: &Binding, origin: &crate::open_work::ChannelOrigin) -> Option<(Binding, Option<String>)> {
+        origin.thread.as_ref().filter(|_| origin.chat.is_some()).map(|t| (b.clone(), Some(t.clone())))
+    }
     /// Show on an ask's message how it was decided, without its buttons.
     async fn settle(&self, to: &Binding, message: &str, outcome: &str) -> anyhow::Result<()>;
 }

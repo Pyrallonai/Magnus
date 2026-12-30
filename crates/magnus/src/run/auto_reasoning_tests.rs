@@ -330,3 +330,86 @@ async fn work_turn_triggers_auto_reasoning_with_server_wake_context() {
     assert_eq!(f.asked(Asked::Choice).len(), 1);
     s.done().await;
 }
+
+/// Phase 5B: On Auto runs, deterministic step complexity re-tiering de-escalates
+/// after a clean catalog discovery hop (`find_tools`) and escalates on tool
+/// errors or artifact verification failures — with zero extra choice calls.
+#[tokio::test(flavor = "multi_thread")]
+async fn per_step_complexity_retiering_adjusts_auto_runs_without_extra_calls() {
+    let (s, f) = boot(Choice::Calls(json!({ "level": "medium" }))).await;
+    let r0 = run(&s, "r_step", None, None).await;
+    assert_eq!(s.k.reasoning_for(&r0).await.unwrap().as_deref(), Some("medium"));
+    assert_eq!(f.asked(Asked::Choice).len(), 1);
+
+    // Step 0 called `find_tools` and succeeded -> Step 1 de-escalates to `low`.
+    s.k.emit(
+        "kernel",
+        Ev::ModelReply(crate::events::ModelReplyPayload {
+            run: "r_step".into(),
+            step: 0,
+            blocks: vec![Block::ToolCall { id: "c_disc".into(), name: "find_tools".into(), input: json!({ "query": "mail" }) }],
+            state: None,
+            usage: Usage { input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.001 },
+            served_model: "fake/m".into(),
+            stop: "tool_use".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    s.k.emit(
+        "kernel",
+        Ev::ToolResult {
+            run: "r_step".into(),
+            call_id: "c_disc".into(),
+            key: None,
+            status: "ok".into(),
+            text: "found mail__send".into(),
+            is_error: false,
+            label: crate::tools::Label::default(),
+            data: None,
+            sources: vec![],
+            check: false,
+        },
+    )
+    .await
+    .unwrap();
+    let r_after_disc = current(&s, "r_step");
+    assert_eq!(s.k.reasoning_for(&r_after_disc).await.unwrap().as_deref(), Some("low"), "pure discovery hop must de-escalate medium -> low");
+
+    // Step 1 called `artifact_create` and got a verification mismatch -> Step 2 escalates to `high`.
+    s.k.emit(
+        "kernel",
+        Ev::ModelReply(crate::events::ModelReplyPayload {
+            run: "r_step".into(),
+            step: 1,
+            blocks: vec![Block::ToolCall { id: "c_art".into(), name: "artifact".into(), input: json!({ "action": "create" }) }],
+            state: None,
+            usage: Usage { input_tokens: 10, output_tokens: 5, cache_read_tokens: 0, cache_write_tokens: 0, cost_usd: 0.001 },
+            served_model: "fake/m".into(),
+            stop: "tool_use".into(),
+        }),
+    )
+    .await
+    .unwrap();
+    s.k.emit(
+        "kernel",
+        Ev::ToolResult {
+            run: "r_step".into(),
+            call_id: "c_art".into(),
+            key: None,
+            status: "ok".into(),
+            text: "formula error".into(),
+            is_error: false,
+            label: crate::tools::Label::default(),
+            data: Some(json!({ "verification": { "ok": false, "formula_errors": 2 } })),
+            sources: vec![],
+            check: false,
+        },
+    )
+    .await
+    .unwrap();
+    let r_after_err = current(&s, "r_step");
+    assert_eq!(s.k.reasoning_for(&r_after_err).await.unwrap().as_deref(), Some("high"), "verification mismatch must escalate to high");
+    assert_eq!(f.asked(Asked::Choice).len(), 1, "re-tiering must never issue extra LLM choice calls");
+    s.done().await;
+}

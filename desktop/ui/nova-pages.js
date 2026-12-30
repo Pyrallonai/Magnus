@@ -35,29 +35,34 @@ const NovaPages = (() => {
       // The person's own routines that still run: a system schedule (the
       // retired heartbeat) or an ended one is not a routine to run.
       const scheds = (App.schedules || []).filter(s => !s.deleted && !s.ended && !s.system);
-      let brief = null, spend = null, commitments = [], suggestions = [], onIt = [], telemetry = null;
+      let brief = null, spend = null, commitments = [], suggestions = [], onIt = [], telemetry = null, artifacts = [];
       try {
         if (typeof Server !== "undefined" && Server.call) {
-          const [b, sp, cmt, sug, ow, tel] = await Promise.all([
+          const [b, sp, cmt, sug, ow, tel, art] = await Promise.all([
             Server.call("GET", "/v1/briefing"),
             Server.spend?.get?.().catch(() => null),
             Server.memory?.commitments?.().catch(() => null),
             Server.rules?.suggestions?.().catch(() => null),
             Server.memory?.openWork?.().catch(() => null),
             Server.telemetry?.objectives?.().catch(() => null),
+            Server.artifacts?.list?.().catch(() => null),
           ]);
           brief = b;
           spend = sp;
           commitments = (cmt?.commitments || []).filter(c => c.status === "open").slice(0, 5);
           suggestions = (sug?.suggestions || []).slice(0, 4);
-          onIt = (ow?.open_work || []).slice(0, 8);
+          onIt = ow?.open_work || [];
           telemetry = tel;
+          artifacts = Array.isArray(art?.artifacts) ? art.artifacts : (Array.isArray(App.artifacts) ? App.artifacts : []);
         }
       } catch { /* optional endpoint */ }
       const dnd = typeof Notices !== "undefined" && Notices.isDnd?.();
       const usd = v => `$${Number(v || 0).toFixed(2)}`;
+      const tierNote = telemetry && telemetry.by_reasoning_tier && typeof telemetry.by_reasoning_tier === "object" && Object.keys(telemetry.by_reasoning_tier).length
+        ? ` · Tiers: ${Object.entries(telemetry.by_reasoning_tier).map(([k, v]) => `${k} ${usd(v)}`).join(", ")}`
+        : "";
       const spendCard = spend && Number.isFinite(spend.spent_usd)
-        ? `<div class="card"><span class="small muted">Spend This Month</span><strong class="nova-metric-val">${esc(usd(spend.spent_usd))}</strong><span class="small muted">${Number.isFinite(spend.limit_usd) ? `of ${esc(usd(spend.limit_usd))} limit` : "No limit set"}</span></div>`
+        ? `<div class="card"><span class="small muted">Spend This Month</span><strong class="nova-metric-val">${esc(usd(spend.spent_usd))}</strong><span class="small muted">${Number.isFinite(spend.limit_usd) ? `of ${esc(usd(spend.limit_usd))} limit` : "No limit set"}${esc(tierNote)}</span></div>`
         : "";
       const ecrCard = telemetry && typeof telemetry.ecr_pct === "number"
         ? `<div class="card" data-brief-ecr><span class="small muted">Autonomous Completion</span><strong class="nova-metric-val">${esc(String(Math.round(telemetry.ecr_pct)))}%</strong><span class="small muted">${esc(String(telemetry.autonomous_completed_objectives || 0))} of ${esc(String(telemetry.completed_objectives || 0))} completed hands-free</span></div>`
@@ -73,25 +78,20 @@ const NovaPages = (() => {
           : "All quiet — nothing needs your attention";
 
       const batchIds = typeof batchableApprovals === "function" ? batchableApprovals(pending) : [];
-      const approvalsHtml = pending.length && typeof askCard === "function"
+      const renderPendingCard = (/** @type {any} */ i) => typeof card === "function"
+        ? card(i, false)
+        : `<div class="card flat">${askCard(i, i.can_respond !== false)}</div>`;
+      const approvalsHtml = pending.length && (typeof card === "function" || typeof askCard === "function")
         ? `<section class="nova-brief-sec" data-brief-approvals>
-            <div class="spread"><h2>Needs 1 decision</h2>${batchIds.length >= 2 ? `<button type="button" class="primary small" data-brief-batch>Allow all ${batchIds.length}</button>` : ""}</div>
-            <div class="stack">${pending.slice(0, 3).map(i => `<div class="card flat">${askCard(i, i.can_respond !== false)}</div>`).join("")}</div>
-            ${pending.length > 3 ? `<p class="small"><a href="#/inbox">View all ${pending.length} waiting in Inbox →</a></p>` : ""}
+            <div class="spread"><h2>${pending.length === 1 ? "Needs 1 decision" : `Needs ${pending.length} decisions`}</h2>${batchIds.length >= 2 ? `<button type="button" class="primary small" data-brief-batch>Allow all ${batchIds.length}</button>` : ""}</div>
+            <div class="stack">${pending.map(renderPendingCard).join("")}</div>
           </section>`
         : "";
 
       const stagedHtml = reviewStaged.length && typeof stagedDraftCard === "function"
         ? `<section class="nova-brief-sec" data-brief-staged>
             <h2>Staged drafts ready to send</h2>
-            <div class="stack">${reviewStaged.slice(0, 5).map(st => stagedDraftCard(st)).join("")}</div>
-          </section>`
-        : "";
-
-      const graceHtml = graceStaged.length && typeof stagedDraftCard === "function"
-        ? `<section class="nova-brief-sec" data-brief-grace>
-            <h2>Auto-sending with undo window</h2>
-            <div class="stack">${graceStaged.slice(0, 5).map(st => stagedDraftCard(st)).join("")}</div>
+            <div class="stack">${reviewStaged.map(st => stagedDraftCard(st)).join("")}</div>
           </section>`
         : "";
 
@@ -106,14 +106,49 @@ const NovaPages = (() => {
         : "";
 
       const DAY_MS = 24 * 60 * 60 * 1000;
-      const done24h = (App.tasks || []).filter(t => t.status === "completed" && !t.routine && !t.system && t.ended_at && (Date.now() - Date.parse(t.ended_at)) < DAY_MS).slice(0, 5);
-      const completedHtml = done24h.length
+      const nowMs = Date.now();
+      const done24h = (App.tasks || []).filter(t => t.status === "completed" && !t.routine && !t.system && t.ended_at && (nowMs - Date.parse(t.ended_at)) < DAY_MS);
+      const recentArtifacts = artifacts.filter(a => a && (!a.changed || (nowMs - Date.parse(a.changed)) < DAY_MS));
+      const resolvedWork24h = Array.isArray(brief?.resolved_work_recent) ? brief.resolved_work_recent : [];
+      const sentRecent24h = Array.isArray(brief?.sent_recent) ? brief.sent_recent : [];
+      const graceRowsHtml = graceStaged.length && typeof stagedDraftCard === "function"
+        ? `<div class="stack" data-brief-grace>${graceStaged.map(st => stagedDraftCard(st)).join("")}</div>`
+        : "";
+      const artifactRowsHtml = recentArtifacts.map(a => {
+        const v = a.verification;
+        const verLabel = v ? (v.ok === false ? "Check failed" : "Verified deliverable") : "Deliverable";
+        const unit = { xlsx: "sheets", pptx: "slides", pdf: "pages", docx: "blocks" }[v?.format] || "parts";
+        const facts = v ? [
+          v.item_count ? `${v.item_count} ${unit}` : "",
+          v.page_render_ok === true ? "renders" : v.page_render_ok === false ? "does not render" : "",
+          v.provider_readback_id ? "confirmed at the provider" : "",
+        ].filter(Boolean) : [];
+        return `<a class="card flat spread" data-brief-artifact="${esc(a.id)}" href="#/artifacts/${enc(a.id)}"${v?.provider_readback_id ? ` data-provider-readback="${esc(v.provider_readback_id)}"` : ""}><div>
+          <strong>${esc(a.title || a.id)}</strong>
+          <div class="small muted">Version ${esc(String(a.version || 1))}${a.format ? ` · ${esc(String(a.format).toUpperCase())}` : ""}${facts.length ? ` · ${esc(facts.join(" · "))}` : ""}</div></div>
+          <span class="small muted num">${esc(verLabel)}</span></a>`;
+      }).join("");
+      const resolvedWorkRowsHtml = resolvedWork24h.map(rw => {
+        const href = rw.task ? `#/task/${enc(rw.task)}` : "#/tasks";
+        const evCount = Array.isArray(rw.evidence) ? rw.evidence.length : 0;
+        return `<a class="card flat spread" data-brief-resolved-ow="${esc(rw.id)}" href="${href}"><div>
+          <strong>${esc(rw.what || "Resolved objective")}</strong>
+          <div class="small muted">Objective completed</div></div>
+          <span class="small muted num">${evCount ? `${evCount} verified` : "Done"}</span></a>`;
+      }).join("");
+      const sentRowsHtml = sentRecent24h.map(sr => `<div class="card flat spread" data-brief-sent="${esc(sr.id)}"><div>
+        <strong>${esc(sr.sentence || sr.tool || "Sent action")}</strong>
+        <div class="small muted">${esc(sr.app_title || sr.app || "App")}${sr.auto_grace ? " · Auto-sent after undo window" : " · Sent"}</div></div>
+        <span class="small muted num">Sent</span></div>`).join("");
+      const taskRowsHtml = done24h.map(t => `<a class="card flat spread" href="#/task/${enc(t.task_id)}"><div>
+        <strong>${esc(t.title || "Completed task")}</strong>
+        ${t.summary ? `<div class="small muted">${esc(String(t.summary).split("\n")[0].slice(0, 140))}</div>` : ""}</div>
+        <span class="small muted num">${t.receipts_count ? `${t.receipts_count} verified` : "Done"}</span></a>`).join("");
+      const hasDoneSection = Boolean(graceRowsHtml || artifactRowsHtml || resolvedWorkRowsHtml || sentRowsHtml || taskRowsHtml);
+      const completedHtml = hasDoneSection
         ? `<section class="nova-brief-sec" data-brief-completed>
             <h2>Done for you (last 24 hours)</h2>
-            <div class="stack">${done24h.map(t => `<a class="card flat spread" href="#/task/${enc(t.task_id)}"><div>
-              <strong>${esc(t.title || "Completed task")}</strong>
-              ${t.summary ? `<div class="small muted">${esc(String(t.summary).split("\n")[0].slice(0, 140))}</div>` : ""}</div>
-              <span class="small muted num">${t.receipts_count ? `${t.receipts_count} verified` : "Done"}</span></a>`).join("")}</div>
+            <div class="stack">${graceRowsHtml}${artifactRowsHtml}${resolvedWorkRowsHtml}${sentRowsHtml}${taskRowsHtml}</div>
           </section>`
         : "";
 
@@ -127,6 +162,7 @@ const NovaPages = (() => {
           </section>`
         : "";
 
+      const artifactIds = new Set(artifacts.map(a => a?.id).filter(Boolean));
       const onItLine = (/** @type {any} */ w) => {
         const parts = [];
         if (w.paused) parts.push("Paused");
@@ -134,20 +170,42 @@ const NovaPages = (() => {
         else if (w.waiting_from) parts.push(`Waiting on ${w.waiting_from}`);
         else if (w.waiting_app) parts.push(`Waiting on a reply in ${w.waiting_app}`);
         else parts.push("Active");
-        if (w.by) parts.push(`by ${w.by}`);
+        if (w.next_eligible_at) {
+          const nextTxt = typeof until === "function" ? until(w.next_eligible_at) : w.next_eligible_at;
+          parts.push(`next wake ${nextTxt}`);
+        } else if (w.by) {
+          parts.push(`by ${w.by}`);
+        }
+        if (w.reasoning_tier) parts.push(`tier: ${w.reasoning_tier}`);
+        if (Number.isFinite(w.max_lineage_usd)) {
+          parts.push(`${usd(w.lineage_spent_usd || 0)} / ${usd(w.max_lineage_usd)}`);
+        } else if (Number.isFinite(w.lineage_spent_usd) && w.lineage_spent_usd > 0) {
+          parts.push(`spent ${usd(w.lineage_spent_usd)}`);
+        }
         if (w.channel_origin?.channel) parts.push(`via ${w.channel_origin.channel}`);
         return parts.join(" · ");
       };
       const branchesHtml = (/** @type {any} */ w) => Array.isArray(w.branches) && w.branches.length
         ? `<div class="row" style="margin-top:4px;flex-wrap:wrap;gap:4px">${w.branches.map(b => `<span class="chip small">${esc(b.label || b.branch_id)} · ${esc(b.status || "active")}</span>`).join("")}</div>`
         : "";
+      const evidenceHtml = (/** @type {any} */ w) => {
+        const evs = Array.isArray(w.evidence) ? w.evidence.filter(Boolean) : [];
+        if (!evs.length) return "";
+        return `<div class="row" style="margin-top:4px;flex-wrap:wrap;gap:4px">${evs.map(ev => {
+          const str = String(ev);
+          const isArt = artifactIds.has(str) || str.startsWith("art_") || str.startsWith("artifact_");
+          const href = isArt ? `#/artifacts/${enc(str)}` : (w.task ? `#/task/${enc(w.task)}` : "#/explore");
+          return `<a class="chip small mono" data-ow-evidence="${esc(str)}" href="${href}">${esc(str)}</a>`;
+        }).join("")}</div>`;
+      };
       const onItHtml = onIt.length
         ? `<section class="nova-brief-sec" data-brief-open-work>
             <h2>In flight</h2>
             <div class="stack">${onIt.map(w => `<div class="card flat spread" data-brief-ow="${esc(w.id)}" data-ow-rev="${esc(String(w.revision || 0))}"><div>
               <strong>${esc(w.what || "")}</strong>
               <div class="small muted">${esc(onItLine(w))}</div>
-              ${branchesHtml(w)}</div>
+              ${branchesHtml(w)}
+              ${evidenceHtml(w)}</div>
               <div class="row" style="flex-wrap:wrap">
                 <button type="button" class="small" data-ow-details="${esc(w.id)}">Details</button>
                 <button type="button" class="small" data-ow-op="${w.paused ? "resume" : "pause"}" data-ow-id="${esc(w.id)}" data-ow-rev="${esc(String(w.revision || 0))}">${w.paused ? "Resume" : "Pause"}</button>
@@ -203,7 +261,6 @@ const NovaPages = (() => {
         </div>
         ${approvalsHtml}
         ${stagedHtml}
-        ${graceHtml}
         ${trustHtml}
         ${onItHtml}
         ${completedHtml}

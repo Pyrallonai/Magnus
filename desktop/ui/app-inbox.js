@@ -112,13 +112,19 @@ function card(i, composed) {
         <div class="field"><span>Asked by</span><span>${esc(d.by_name)}</span></div><div class="field"><span>To add</span><span>${esc(d.person_name)}</span></div></div>
         ${buttons(i, [["approve", `Add ${d.person_name || "them"}`, "primary"], ["decline", "Decline"]])}`;
       break;
-    case "peer_ask":
-      body = `<div class="what"><div class="field"><span>From</span><span>${esc(d.asked_by_name || d.asked_by || "Collaborator")}</span></div>
+    case "peer_ask": {
+      const peerWho = d.asked_by_name || d.asked_by || "Collaborator";
+      const peerBtns = [["answer", "Let my Magnus answer", "primary"]];
+      if (d.asked_by) peerBtns.push(["always", `Always allow from ${peerWho}`]);
+      peerBtns.push(["decline", "Decline"]);
+      body = `<div class="what"><div class="field"><span>From</span><span>${esc(peerWho)}</span></div>
         <div class="field"><span>Where</span><span>${esc(d.workspace_name || d.workspace || "Shared project")}${d.channel_name ? ` · #${esc(d.channel_name)}` : ""}</span></div>
+        ${d.deadline ? `<div class="field"><span>Deadline</span><span>${esc(d.deadline)}</span></div>` : ""}
         <div class="field"><span>Question</span><span class="pre">${esc(d.text || "")}</span></div></div>
         <p class="small muted">Your Magnus will answer using your context and pass the outbound safety check before posting to the shared thread.</p>
-        ${buttons(i, [["answer", "Let my Magnus answer", "primary"], ["decline", "Decline"]])}`;
+        ${buttons(i, peerBtns)}`;
       break;
+    }
     // An entry to make a company fact: what it says, where it came from, and
     // what the server found when it checked its citations.
     case "endorsement": {
@@ -190,7 +196,8 @@ async function respond(btn, root) {
       if (btn.dataset.patternId) body.pattern_id = btn.dataset.patternId;
     }
   }
-  if (decision === "answer" && !body.text) { toast("Write an answer first."); return; }
+  const itemKind = typeof App !== "undefined" ? App.inbox?.find(x => x.id === id)?.kind : "";
+  if (decision === "answer" && itemKind !== "peer_ask" && !body.text) { toast("Write an answer first."); return; }
   if (decision === "dismiss" && typeof UndoToast !== "undefined") {
     const cardEl = btn.closest(".card.item, .item");
     btn.disabled = true;
@@ -578,7 +585,7 @@ function stagedDraftCard(st) {
       : !plan
         ? `${scopes.length > 1 ? `<select data-staged-scope aria-label="Future scope">${scopes.map(s => `<option value="${esc(s)}">${esc(scopeLabels[s] || s)}</option>`).join("")}</select>` : ""}
           <button type="button" class="primary" data-staged-act="sent" data-id="${esc(st.id)}">Send</button>
-          ${hint ? `<button type="button" data-staged-graduate data-id="${esc(st.id)}" data-scope="${esc(hint.scope)}" data-grace-secs="${esc(String(hint.suggested_grace_window_secs || 300))}">Send &amp; auto-allow ${esc(hint.destination)} (5m undo)</button>` : ""}
+          ${hint ? `<button type="button" data-staged-graduate data-id="${esc(st.id)}" data-scope="${esc(hint.scope)}" data-destination="${esc(hint.destination)}" data-grace-secs="${esc(String(hint.suggested_grace_window_secs || 300))}">Send &amp; auto-allow ${esc(hint.destination)} (5m undo)</button>` : ""}
           <button type="button" data-staged-act="discarded" data-id="${esc(st.id)}">Discard</button>`
         : approved
           ? `<button type="button" data-staged-act="sent" data-id="${esc(st.id)}">Send now</button>

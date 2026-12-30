@@ -170,6 +170,9 @@ impl Kernel {
             Verdict::Done { text, .. } => (format!("Not read back: {} could not be read ({}).", rb.read, first_line(&text)), Value::Null, None),
             Verdict::Suspended => (format!("Not read back: {} was held.", rb.read), Value::Null, None),
         };
+        if matches == Some(true) {
+            self.confirm_artifacts_read_back(a, shown, data, &found).await?;
+        }
         self.emit("kernel", record(Some(rb.read.clone()), found, matches, note.clone())).await?;
         Ok(note)
     }

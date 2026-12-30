@@ -155,8 +155,9 @@ impl Kernel {
             return Ok(());
         };
         let at = self.notify_due(&person);
-        let (summary, link) = if prepared > 0 && n == 0 {
-            (format!("Magnus prepared {prepared} ready-to-review draft{} from your connected apps", if prepared == 1 { "" } else { "s" }), "#/briefing")
+        let (summary, link) = if prepared > 0 {
+            let drafts_msg = format!("Magnus prepared {prepared} ready-to-review draft{} from your connected apps", if prepared == 1 { "" } else { "s" });
+            (drafts_msg, "#/briefing")
         } else {
             (DISCOVERY_NOTICE.to_string(), YOU_PAGE)
         };

@@ -108,6 +108,8 @@ pub struct Rule {
     pub words: Option<String>,
     pub accepted: bool,
     pub used: u32,
+    #[serde(skip)]
+    pub(crate) uses: Vec<(String, String)>,
 }
 
 impl Rule {
@@ -140,13 +142,17 @@ impl Ledger {
     pub fn apply(&mut self, c: &Change) {
         match c {
             Change::Proposed { id, person, compiled, words } => {
-                self.0.insert(id.clone(), Rule { id: id.clone(), person: person.clone(), compiled: compiled.clone(), words: words.clone(), accepted: false, used: 0 });
+                self.0.insert(
+                    id.clone(),
+                    Rule { id: id.clone(), person: person.clone(), compiled: compiled.clone(), words: words.clone(), accepted: false, used: 0, uses: Vec::new() },
+                );
             }
             Change::Edited { id, compiled, words, .. } => {
                 if let Some(r) = self.0.get_mut(id) {
                     r.compiled = compiled.clone();
                     r.words = words.clone();
                     r.used = 0;
+                    r.uses.clear();
                 }
             }
             Change::Accepted { id } => {
@@ -154,9 +160,10 @@ impl Ledger {
                     r.accepted = true;
                 }
             }
-            Change::Used { id, .. } => {
+            Change::Used { id, run, call_id } => {
                 if let Some(r) = self.0.get_mut(id) {
                     r.used += 1;
+                    r.uses.push((run.clone(), call_id.clone()));
                 }
             }
             Change::Removed { id } => {
@@ -316,47 +323,62 @@ fn secret_values(raw: &str) -> Vec<String> {
     out
 }
 
-/// Extract a positive USD amount from an action's input if unambiguously present.
-pub(crate) fn extract_financial_usd(input: &Value) -> Option<f64> {
-    let raw = input.get("amount_usd").and_then(Value::as_f64).or_else(|| {
-        let cur = input.get("currency").and_then(Value::as_str).map(str::to_ascii_uppercase);
-        if cur.as_deref() == Some("USD") || cur.is_none() {
-            input.get("amount").and_then(Value::as_f64).or_else(|| input.get("amount_cents").and_then(Value::as_f64).map(|c| c / 100.0))
-        } else {
-            None
-        }
-    })?;
-    (raw.is_finite() && raw > 0.0).then_some(raw)
-}
+pub(crate) use crate::rule_mandates::extract_financial_usd;
 
 impl Kernel {
-    /// The accepted rule that covers this action, if one matches exactly.
-    /// For case 3 (`new_destination`), only a rule that names destinations.
-    /// For `Risk::Financial`, only a rule that explicitly declares `max_financial_usd`
-    /// covering the action's unambiguously extracted positive USD amount.
-    pub(crate) fn covering_rule(&self, a: &Action, run: &Run, f: &Facts, shown: Option<&Shown>, new_destination: bool) -> Option<String> {
-        let destinations = self.destinations_of(a, f, shown);
-        let person = self.person(&run.person)?;
-        let facts = ToolFacts::from(f);
-        let financial = f.risk == crate::tools::Risk::Financial;
-        let charge_usd = financial.then(|| extract_financial_usd(&a.input)).flatten();
-        if financial && charge_usd.is_none() {
-            return None;
+    /// Check whether one specific `rule` covers `a` at `now` (including tier,
+    /// cumulative financial cap, Cedar, destination patterns, and `once` hold).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn rule_covers_action_at(
+        &self,
+        r: &Rule,
+        a: &Action,
+        run: &Run,
+        f: &Facts,
+        shown: Option<&Shown>,
+        new_destination: bool,
+        now: chrono::DateTime<chrono::Utc>,
+        allow_own_grace_id: Option<&str>,
+    ) -> bool {
+        if !r.live_at(now) || r.effect() != Effect::Allow {
+            return false;
         }
-        let rules = self.rules_for(&run.person);
-        rules.into_iter().filter(|r| r.live() && r.effect() == Effect::Allow).find_map(|r| {
-            let c = r.compiled.as_ref()?;
-            if c.once && self.read(|s| s.staged.has_active_grace_for_rule(&r.id)) {
-                return None;
-            }
-            if financial {
-                let cap = c.max_financial_usd?;
-                if charge_usd.is_none_or(|amt| amt > cap) {
-                    return None;
+        let Some(c) = r.compiled.as_ref() else { return false };
+        if !crate::rule_mandates::tier_permits_auto_allow(c, f.risk) {
+            return false;
+        }
+        if c.once && self.read(|s| s.staged.has_active_grace_for_rule(&r.id, allow_own_grace_id)) {
+            return false;
+        }
+        let destinations = self.destinations_of(a, f, shown);
+        let Some(person) = self.person(&run.person) else { return false };
+        let facts = ToolFacts::from(f);
+        if f.risk == crate::tools::Risk::Financial {
+            let Some(cap) = c.max_financial_usd else { return false };
+            let Some(amt) = extract_financial_usd(&a.input) else { return false };
+            let spent = self.read(|s| {
+                let mut sum = crate::rule_mandates::rule_financial_spent_usd(s, r);
+                if let Some(own_id) = allow_own_grace_id {
+                    if let Some(own_st) = s.staged.get(own_id) {
+                        if own_st.resolution.is_none() {
+                            sum = (sum - extract_financial_usd(&own_st.input).unwrap_or(0.0)).max(0.0);
+                        }
+                    }
                 }
+                sum
+            });
+            if amt > cap || (spent + amt) > cap + 1e-6 {
+                return false;
             }
-            rule_answers(c, &person, &facts, &destinations, new_destination).then_some(r.id)
-        })
+        }
+        rule_answers(c, &person, &facts, &destinations, new_destination)
+    }
+
+    /// The accepted rule that covers this action, if one matches exactly.
+    pub(crate) fn covering_rule(&self, a: &Action, run: &Run, f: &Facts, shown: Option<&Shown>, new_destination: bool) -> Option<String> {
+        let now = chrono::Utc::now();
+        let rules = self.rules_for(&run.person);
+        rules.into_iter().find(|r| self.rule_covers_action_at(r, a, run, f, shown, new_destination, now, None)).map(|r| r.id)
     }
 
     /// Denied whatever a policy, grant, rule or approval says, and never
@@ -436,29 +458,7 @@ impl NewRule {
         let compiled = match connector {
             Some(c) => {
                 let mut compiled = compile(person, c, self.tool.as_deref().unwrap_or_default().trim(), &self.destinations, self.once, self.effect)?;
-                if let Some(secs) = self.grace_window_secs {
-                    if secs > MAX_GRACE_WINDOW_SECS {
-                        return Err(format!("grace_window_secs must be at most {MAX_GRACE_WINDOW_SECS}"));
-                    }
-                    if self.effect == Effect::Allow && secs > 0 {
-                        compiled.grace_window_secs = Some(secs);
-                    }
-                }
-                if let Some(tier) = self.tier {
-                    if !(1..=3).contains(&tier) {
-                        return Err("tier must be 1, 2, or 3".into());
-                    }
-                    compiled.tier = Some(tier);
-                }
-                if let Some(cap) = self.max_financial_usd {
-                    if !cap.is_finite() || cap <= 0.0 || cap > MAX_RULE_FINANCIAL_USD {
-                        return Err(format!("max_financial_usd must be between 0 and {MAX_RULE_FINANCIAL_USD}"));
-                    }
-                    if self.effect == Effect::Allow {
-                        compiled.max_financial_usd = Some(cap);
-                    }
-                }
-                compiled.expires_at = self.expires_at;
+                crate::rule_mandates::apply_mandate_fields(&mut compiled, self.effect, self.grace_window_secs, self.tier, self.max_financial_usd, self.expires_at)?;
                 Some(compiled)
             }
             None => None,
@@ -469,11 +469,6 @@ impl NewRule {
         Ok((words, compiled))
     }
 }
-
-/// Minimum identical approvals before suggesting a standing allow rule for irreversible actions.
-const TRUST_GRADUATION_MIN_APPROVALS: usize = 3;
-/// Minimum identical approvals before suggesting a standing allow rule for reversible writes.
-const TRUST_GRADUATION_MIN_REVERSIBLE_APPROVALS: usize = 2;
 
 pub fn router() -> Router<Arc<Kernel>> {
     Router::new()
@@ -490,76 +485,7 @@ async fn list(State(k): State<Arc<Kernel>>, h: HeaderMap) -> Response {
     }
 }
 
-/// Compute graduation suggestions for a person from their approval history.
-pub(crate) fn suggestions_for(s: &crate::state::State, person_id: &str) -> Vec<Value> {
-    use std::collections::BTreeSet;
-    let existing: Vec<Rule> = s.rules.of(person_id).into_iter().filter(|r| r.live() && r.effect() == Effect::Allow).collect();
-    let is_covered = |connector: &str, tool: &str, reversible: bool, dest: &str| {
-        existing.iter().any(|r| {
-            r.compiled.as_ref().is_some_and(|c| {
-                c.connector == connector
-                    && (c.tool == tool || (reversible && c.tool == REVERSIBLE_TOOLS_WILDCARD))
-                    && crate::rule_patterns::compiled_destinations_match(&c.destinations, c.effect, dest)
-            })
-        })
-    };
-    type SuggestionKey = (String, String, String);
-    type PatternStats = (usize, bool, BTreeSet<String>);
-    let mut counts: BTreeMap<SuggestionKey, (usize, bool)> = BTreeMap::new();
-    let mut pattern_counts: BTreeMap<SuggestionKey, PatternStats> = BTreeMap::new();
-    for ap in s.inbox.approvals().iter().filter(|a| a.person == person_id) {
-        if matches!(ap.risk.as_deref(), Some("financial" | "payment")) {
-            continue;
-        }
-        let reversible = ap.risk.as_deref() == Some("reversible_write");
-        let Some((connector, _)) = ap.tool.split_once("__") else { continue };
-        for d in ap.destinations.as_deref().unwrap_or(&[]) {
-            let norm = normalized(d);
-            if norm.is_empty() {
-                continue;
-            }
-            if !is_covered(connector, &ap.tool, reversible, &norm) {
-                let entry = counts.entry((connector.to_string(), ap.tool.clone(), norm.clone())).or_insert((0, true));
-                entry.0 += 1;
-                entry.1 = entry.1 && reversible;
-            }
-            if let Some(pat) = crate::rule_patterns::shared_narrow_pattern(std::slice::from_ref(&norm)) {
-                let pat_str = pat.canonical();
-                if !existing.iter().any(|r| {
-                    r.compiled.as_ref().is_some_and(|c| {
-                        c.connector == connector && (c.tool == ap.tool || (reversible && c.tool == REVERSIBLE_TOOLS_WILDCARD)) && c.destinations.contains(&pat_str)
-                    })
-                }) {
-                    let pe = pattern_counts.entry((connector.to_string(), ap.tool.clone(), pat_str)).or_insert_with(|| (0, true, BTreeSet::new()));
-                    pe.0 += 1;
-                    pe.1 = pe.1 && reversible;
-                    pe.2.insert(norm);
-                }
-            }
-        }
-    }
-    let mut out: Vec<((String, String, String), usize)> = counts
-        .into_iter()
-        .filter_map(|(k, (n, rev))| {
-            let min = if rev { TRUST_GRADUATION_MIN_REVERSIBLE_APPROVALS } else { TRUST_GRADUATION_MIN_APPROVALS };
-            (n >= min).then_some((k, n))
-        })
-        .collect();
-    for (k, (n, rev, distinct)) in pattern_counts {
-        let min = if rev { TRUST_GRADUATION_MIN_REVERSIBLE_APPROVALS } else { TRUST_GRADUATION_MIN_APPROVALS };
-        if distinct.len() >= 2 && n >= min {
-            out.push((k, n));
-        }
-    }
-    out.sort_by_key(|(_, n)| std::cmp::Reverse(*n));
-    out.into_iter()
-        .take(8)
-        .map(|((connector, tool, destination), count)| {
-            let words = format!("Allow {tool} to {destination} (approved {count} times)");
-            json!({ "connector": connector, "tool": tool, "destination": destination, "count": count, "words": words })
-        })
-        .collect()
-}
+pub(crate) use crate::rule_mandates::suggestions_for;
 
 /// Suggest graduating repeated identical non-financial approvals into a standing allow rule.
 async fn suggestions(State(k): State<Arc<Kernel>>, Caller(p): Caller) -> Response {

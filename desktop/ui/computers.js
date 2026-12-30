@@ -599,9 +599,13 @@ function computerFiles(body, id, base, hash) {
 function secureFormCard(i) {
   const d = i.details || {};
   if (!i.can_respond) return `<p class="small faint">Waiting for its person to sign in.</p>`;
+  const hasPassword = !!d.password_field;
+  const hasTotp = !!d.totp_field;
   return `<form class="secure-form" data-secure="${esc(i.id)}"><div class="what"><div class="field"><span>Site</span>${fieldValue(d.site)}</div></div>
     ${d.username_field ? `<label>Username<input data-username autocomplete="off"></label>` : ""}
-    <label>Password<input type="password" data-password autocomplete="off" required></label>
+    ${hasPassword ? `<label>Password<input type="password" data-password autocomplete="off" required></label>` : ""}
+    ${hasTotp ? `<label>One-time code<input data-totp-code inputmode="numeric" autocomplete="one-time-code" placeholder="6-digit code (or save authenticator secret below)"></label>` : ""}
+    <label>${hasTotp ? "Authenticator secret (optional, saved to vault)" : "Authenticator secret (optional, otpauth:// or Base32)"}<input type="password" data-totp-secret autocomplete="off" placeholder="otpauth://totp/... or Base32 key"></label>
     <label class="row small"><input type="checkbox" data-remember> Remember this sign-in in the vault</label>
     <div class="row" style="margin-top:12px"><button type="button" class="primary" data-fill>Sign in</button><button type="button" data-item="${esc(i.id)}" data-decision="decline">Decline</button></div></form>`;
 }
@@ -613,13 +617,39 @@ document.addEventListener("click", async e => {
   if (!button) return;
   const form = button.closest("[data-secure]"), item = App.inbox.find(i => i.id === form.dataset.secure), d = item?.details;
   if (!d) return;
-  const username = $("[data-username]", form)?.value.trim(), password = $("[data-password]", form).value, save = $("[data-remember]", form).checked;
-  if (!password) return toast("Enter the password.");
+  const username = $("[data-username]", form)?.value.trim();
+  const passwordEl = $("[data-password]", form), password = passwordEl ? passwordEl.value : "";
+  const totpCodeEl = $("[data-totp-code]", form), totpCode = totpCodeEl ? totpCodeEl.value.trim() : "";
+  const totpSecretEl = $("[data-totp-secret]", form), totpSecret = totpSecretEl ? totpSecretEl.value.trim() : "";
+  const save = $("[data-remember]", form).checked;
+  if (d.password_field && !password) return toast("Enter the password.");
+  if (!d.password_field && d.totp_field && !totpCode && !totpSecret) return toast("Enter the one-time code or authenticator secret.");
   button.disabled = true;
   try {
     if (d.username_field && username) await Server.computers.secureForm(d.identity, { target: d.username_field, value: username, submit: false, save: false });
-    await Server.computers.secureForm(d.identity, { target: d.password_field, value: password, submit: true, save, username: save && username ? username : undefined });
-    $("[data-password]", form).value = "";
+    if (d.password_field) {
+      await Server.computers.secureForm(d.identity, {
+        target: d.password_field,
+        value: password,
+        submit: !d.totp_field,
+        save,
+        username: save && username ? username : undefined,
+        totp_secret: totpSecret || undefined,
+      });
+    }
+    if (d.totp_field) {
+      await Server.computers.secureForm(d.identity, {
+        target: d.totp_field,
+        value: totpCode,
+        submit: true,
+        save: !d.password_field && save,
+        totp_secret: totpSecret || undefined,
+        is_totp: true,
+      });
+    }
+    if (passwordEl) passwordEl.value = "";
+    if (totpCodeEl) totpCodeEl.value = "";
+    if (totpSecretEl) totpSecretEl.value = "";
     toast("Signed in. The agent carries on.");
     await refresh();
   } catch (err) { toast(err.message); button.disabled = false; }

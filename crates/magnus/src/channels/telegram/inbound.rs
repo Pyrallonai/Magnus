@@ -189,10 +189,27 @@ fn attached(m: &Message) -> Option<(FileRef, String, String)> {
 /// and the ask still open; it is then decided as the app decides it.
 async fn button(k: &Arc<Kernel>, tg: &Telegram, q: &super::api::CallbackQuery) -> Result<()> {
     let data = q.data.as_deref().unwrap_or_default();
-    let (decision, item) = match (data.strip_prefix(APPROVE), data.strip_prefix(REJECT)) {
-        (Some(i), _) => ("approve", i),
-        (_, Some(i)) => ("reject", i),
-        _ => return tg.bot.answer(&q.id, "This button does nothing here.").await,
+    let parsed: Option<(String, &str)> = if let Some(i) = data.strip_prefix(APPROVE) {
+        Some(("approve".into(), i))
+    } else if let Some(i) = data.strip_prefix(REJECT) {
+        Some(("reject".into(), i))
+    } else if let Some(i) = data.strip_prefix("pw:") {
+        Some(("always".into(), i))
+    } else if let Some(i) = data.strip_prefix("pa:") {
+        Some(("answer".into(), i))
+    } else if let Some(i) = data.strip_prefix("pd:") {
+        Some(("decline".into(), i))
+    } else if let Some(rest) = data.strip_prefix("gc:") {
+        rest.split_once(':').map(|(rev, i)| (format!("grace_cancel:{rev}"), i))
+    } else if let Some(rest) = data.strip_prefix("gs:") {
+        rest.split_once(':').map(|(rev, i)| (format!("grace_send_now:{rev}"), i))
+    } else if let Some(rest) = data.strip_prefix("op:") {
+        rest.split_once(':').map(|(idx, i)| (format!("opt:{idx}"), i))
+    } else {
+        None
+    };
+    let Some((decision, item)) = parsed else {
+        return tg.bot.answer(&q.id, "This button does nothing here.").await;
     };
     let Some(b) = k.read(|s| s.channels.bound(CHANNEL, &q.from.id.to_string()).cloned()) else {
         return tg.bot.answer(&q.id, "This Telegram account is not linked to Magnus.").await;
@@ -201,7 +218,8 @@ async fn button(k: &Arc<Kernel>, tg: &Telegram, q: &super::api::CallbackQuery) -
     let Some(sent) = turn::may_decide(k, CHANNEL, &b, item, here.as_ref().map(|(c, m)| (c.as_str(), m.as_str()))) else {
         return tg.bot.answer(&q.id, "This is not an ask of yours.").await;
     };
-    let note = turn::decide(k, CHANNEL, &b, item, decision).await?;
+    let cmd_id = (!q.id.is_empty()).then(|| format!("telegram:{}", q.id));
+    let note = turn::decide_action(k, CHANNEL, &b, item, &decision, cmd_id).await?;
     tg.bot.answer(&q.id, &note).await?;
     // The message shows the outcome now, if there is one.
     let to = Binding { chat: sent.chat.clone(), ..b };

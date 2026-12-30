@@ -65,7 +65,7 @@ async function adminSpend(el, month) {
     ${o.by_person.map(p => `<tr><td>${esc(p.name)}</td><td class="num">${dollars(p.usd)}</td><td>${limitForm({ scope: "person", person: p.id }, p.override_usd, "")}${p.override_usd === null || p.override_usd === undefined ? `<span class="small muted">Default${p.extra_usd ? `, +${dollars(p.extra_usd)} approved` : ""}</span>` : p.extra_usd ? `<span class="small muted">+${dollars(p.extra_usd)} approved</span>` : ""}</td><td class="num">${dollars(p.left_usd)}</td></tr>`).join("")}
     </tbody></table>
     <h3>Breakdown</h3>
-    ${spendTable("By person", o.by_person.filter(p => p.usd > 0))}${spendTable("By agent", o.by_agent)}${spendTable("By model", o.by_model)}
+    ${spendTable("By person", o.by_person.filter(p => p.usd > 0))}${spendTable("By agent", o.by_agent)}${spendTable("By model", o.by_model)}${Array.isArray(o.by_reasoning_tier) ? spendTable("By reasoning tier", o.by_reasoning_tier) : ""}
     ${o.alerts.length ? `<h3>Alerts this month</h3><ul class="small">${o.alerts.map(a => `<li>${esc(a.limit)} reached ${a.percent}%</li>`).join("")}</ul>` : ""}
   </div>`);
   const again = () => adminSpend(el, o.month);

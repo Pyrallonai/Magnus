@@ -271,6 +271,7 @@ fn content_owner_resolves_a2a_staged_spend_and_coedited_artifacts() {
         run: None,
         label: crate::tools::Label::PRINCIPAL,
         sources: vec![],
+        verification: None,
         at: chrono::Utc::now(),
     });
     s.apply(&ev(4, "person:alice", serde_json::to_value(&made).unwrap()));
@@ -286,6 +287,7 @@ fn content_owner_resolves_a2a_staged_spend_and_coedited_artifacts() {
         run: None,
         label: crate::tools::Label::PRINCIPAL,
         sources: vec![],
+        verification: None,
         at: chrono::Utc::now(),
     });
     assert_eq!(s.content_owner(&edited, &empty_runs).as_deref(), Some("alice"));

@@ -85,15 +85,60 @@ const MAX_NETWORK_ENTRIES = 50;
 const MAX_NETWORK_BODY_BYTES = 16 * 1024;
 const MAX_DOWNLOAD_BYTES = 25 * 1024 * 1024;
 const WORKSPACE_ROOT = '/workspace';
-const DOWNLOAD_DIR = '/workspace/downloads';
+const FORBIDDEN_PROFILE_PREFIX = '/workspace/profile';
+let nextDownloadSeq = 0;
+let vmContextPromise = null;
+
+function downloadStageDir() {
+  return vmProfile ? '/tmp/magnus-browser-downloads' : path.join(work || '/tmp/magnus-browser-work', 'downloads');
+}
+
+function uploadStageDir() {
+  return vmProfile ? '/tmp/magnus-browser-uploads' : path.join(work || '/tmp/magnus-browser-work', 'uploads');
+}
+
+function redactSecrets(text) {
+  if (!text) return '';
+  return String(text)
+    .replace(/([?&#](?:code|token|access_token|id_token|refresh_token|api_key|apikey|client_secret|secret|password|sig|signature|session|session_id|auth)=)[^&#\s"']+/gi, '$1(redacted)')
+    .replace(/("(?:access_token|refresh_token|id_token|client_secret|api_key|apikey|secret|password|passwd|session_token|csrf_token|xsrf_token|authorization|cookie|set-cookie)"\s*:\s*)"(?:\\.|[^"\\])*"/gi, '$1"(redacted)"')
+    .replace(/\b(Bearer|Basic)\s+[A-Za-z0-9._~+/=-]{8,}/gi, '$1 (redacted)');
+}
+
+function originOf(rawUrl) {
+  try {
+    const u = new URL(rawUrl);
+    if (u.protocol === 'http:' || u.protocol === 'https:') return u.origin.toLowerCase();
+  } catch {}
+  return null;
+}
+
+function rememberAuthorizedUrl(entry, rawUrl) {
+  const orig = originOf(rawUrl);
+  if (orig) entry.authorizedOrigins.add(orig);
+}
+
+function isAuthorizedUrl(entry, rawUrl) {
+  const orig = originOf(rawUrl);
+  if (!orig) return false;
+  if (entry.authorizedOrigins.has(orig)) return true;
+  const cur = entry.page && !entry.page.isClosed() ? originOf(entry.page.url()) : null;
+  return !!cur && cur === orig;
+}
 
 function attachObservers(entry, page) {
   if (!page || page.__magnusObserved) return;
   page.__magnusObserved = true;
+  page.on('framenavigated', frame => {
+    try {
+      if (frame === page.mainFrame()) rememberAuthorizedUrl(entry, frame.url());
+    } catch {}
+  });
   page.on('response', async res => {
     try {
       const url = res.url();
       if (!url.startsWith('http://') && !url.startsWith('https://')) return;
+      if (!isAuthorizedUrl(entry, url)) return;
       const ct = (res.headers()['content-type'] || '').toLowerCase();
       const status = res.status();
       const method = res.request().method();
@@ -101,31 +146,42 @@ function attachObservers(entry, page) {
       if (ct.includes('json') || ct.includes('csv') || ct.includes('text/plain') || ct.includes('xml')) {
         const buf = await res.body().catch(() => null);
         if (buf && buf.length > 0) {
-          preview = hide(entry.filled, buf.subarray(0, MAX_NETWORK_BODY_BYTES).toString('utf8'));
+          preview = redactSecrets(hide(entry.filled, buf.subarray(0, MAX_NETWORK_BODY_BYTES).toString('utf8')));
         }
       }
-      entry.network.push({ url: hide(entry.filled, url), method, status, content_type: ct.slice(0, 80), preview });
+      const cleanUrl = redactSecrets(hide(entry.filled, url));
+      entry.network.push({ url: cleanUrl, method, status, content_type: ct.slice(0, 80), preview });
       if (entry.network.length > MAX_NETWORK_ENTRIES) entry.network.shift();
     } catch {}
   });
-  if (vmProfile) {
-    page.on('download', async dl => {
-      try {
-        fs.mkdirSync(DOWNLOAD_DIR, { recursive: true });
-        const rawName = path.basename(dl.suggestedFilename() || 'download.bin').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120) || 'download.bin';
-        const dest = path.join(DOWNLOAD_DIR, `${Date.now()}-${rawName}`);
-        await dl.saveAs(dest);
-        const st = fs.statSync(dest);
-        if (st.size > MAX_DOWNLOAD_BYTES) {
-          fs.unlinkSync(dest);
-          entry.downloads.push({ name: rawName, error: `download exceeded ${MAX_DOWNLOAD_BYTES} bytes` });
-        } else {
-          entry.downloads.push({ name: rawName, path: dest, bytes: st.size, url: hide(entry.filled, dl.url()) });
-        }
-        if (entry.downloads.length > MAX_NETWORK_ENTRIES) entry.downloads.shift();
-      } catch {}
-    });
-  }
+  page.on('download', async dl => {
+    try {
+      const stageRoot = downloadStageDir();
+      fs.mkdirSync(stageRoot, { recursive: true, mode: 0o700 });
+      const rawName = path.basename(dl.suggestedFilename() || 'download.bin').replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120) || 'download.bin';
+      const id = `dl_${++nextDownloadSeq}`;
+      const stagePath = path.join(stageRoot, `${id}-${rawName}`);
+      await dl.saveAs(stagePath);
+      const st = fs.statSync(stagePath);
+      if (st.size > MAX_DOWNLOAD_BYTES) {
+        fs.unlinkSync(stagePath);
+        entry.downloads.push({ id, name: rawName, error: `download exceeded ${MAX_DOWNLOAD_BYTES} bytes` });
+      } else {
+        entry.downloads.push({
+          id,
+          name: rawName,
+          path: `${WORKSPACE_ROOT}/downloads/${rawName}`,
+          stage_path: stagePath,
+          bytes: st.size,
+          url: redactSecrets(hide(entry.filled, dl.url())),
+        });
+      }
+      if (entry.downloads.length > MAX_NETWORK_ENTRIES) {
+        const evicted = entry.downloads.shift();
+        if (evicted && evicted.stage_path) { try { fs.unlinkSync(evicted.stage_path); } catch {} }
+      }
+    } catch {}
+  });
 }
 
 function trackPages(entry) {
@@ -158,25 +214,44 @@ function keepSessionCookies() {
   try { prefs = JSON.parse(fs.readFileSync(file, 'utf8')); } catch {}
   fs.writeFileSync(file, JSON.stringify({ ...prefs, session: { ...prefs.session, restore_on_startup: 1 } }));
 }
-async function vmEntry(run) {
-  let r = runs.get(run);
-  if (!r) {
+
+async function sharedVmContext() {
+  if (!vmContextPromise) {
     keepSessionCookies();
-    const context = await chromium.launchPersistentContext(vmProfile, {
+    const launching = chromium.launchPersistentContext(vmProfile, {
       executablePath, chromiumSandbox: false, ignoreHTTPSErrors: true,
       userAgent: DEFAULT_USER_AGENT,
       args: ['--disable-dev-shm-usage', '--force-webrtc-ip-handling-policy=disable_non_proxied_udp', '--disable-gpu', ...STEALTH_ARGS],
       proxy: { server: vmProxy },
       viewport: { width: 1280, height: 860 }, acceptDownloads: true,
+    }).then(async ctx => {
+      await ctx.addInitScript(STEALTH_INIT_SCRIPT);
+      return ctx;
     });
-    await context.addInitScript(STEALTH_INIT_SCRIPT);
-    r = { context, page: context.pages()[0] || await context.newPage(), filled: new Set(), frames: [], rendering: 0, network: [], downloads: [] };
+    vmContextPromise = launching;
+    launching.catch(() => { if (vmContextPromise === launching) vmContextPromise = null; });
+  }
+  return vmContextPromise;
+}
+
+async function vmEntry(run) {
+  let r = runs.get(run);
+  if (!r) {
+    const context = await sharedVmContext();
+    const existing = runs.size === 0 ? context.pages().find(pg => !pg.isClosed()) : null;
+    const page = existing || await context.newPage();
+    r = {
+      context, page, sharedContext: true, filled: new Set(), frames: [], rendering: 0,
+      network: [], downloads: [], authorizedOrigins: new Set(), webauthn: null,
+    };
+    if (process.env.MAGNUS_IDENTITY_ORIGIN) rememberAuthorizedUrl(r, process.env.MAGNUS_IDENTITY_ORIGIN);
     trackPages(r);
     runs.set(run, r);
   }
   activePage(r);
   return r;
 }
+
 async function runEntry(run) {
   if (vmProfile) return vmEntry(run);
   const at = epoch;
@@ -205,11 +280,14 @@ async function runEntry(run) {
   const b = await browser;
   let r = runs.get(run);
   if (!r) {
-    const context = await b.newContext({ viewport: { width: 1280, height: 860 }, userAgent: DEFAULT_USER_AGENT, acceptDownloads: false });
+    const context = await b.newContext({ viewport: { width: 1280, height: 860 }, userAgent: DEFAULT_USER_AGENT, acceptDownloads: true });
     if (at !== epoch) { await context.close().catch(() => {}); throw new Error('The browser was closed.'); }
     await context.addInitScript(STEALTH_INIT_SCRIPT);
     const p = await context.newPage();
-    r = { context, page: p, filled: new Set(), frames: [], rendering: 0, network: [], downloads: [] };
+    r = {
+      context, page: p, sharedContext: false, filled: new Set(), frames: [], rendering: 0,
+      network: [], downloads: [], authorizedOrigins: new Set(), webauthn: null,
+    };
     trackPages(r);
     runs.set(run, r);
   }
@@ -326,14 +404,66 @@ function locate(p, target, frames) {
   return p.getByText(target, { exact: false }).first();
 }
 
+async function ensureWebAuthn(entry, page) {
+  if (entry.webauthn && entry.webauthn.page === page) return entry.webauthn;
+  const cdp = await entry.context.newCDPSession(page);
+  await cdp.send('WebAuthn.enable', { enableUI: false });
+  const { authenticatorId } = await cdp.send('WebAuthn.addVirtualAuthenticator', {
+    options: {
+      protocol: 'ctap2',
+      transport: 'internal',
+      hasResidentKey: true,
+      hasUserVerification: true,
+      isUserVerified: true,
+      automaticPresenceSimulation: true,
+    },
+  });
+  entry.webauthn = { cdp, authenticatorId, page };
+  return entry.webauthn;
+}
+
+function assertNotProfilePath(candidate) {
+  const norm = path.resolve(candidate);
+  if (norm === FORBIDDEN_PROFILE_PREFIX || norm.startsWith(`${FORBIDDEN_PROFILE_PREFIX}/`)) {
+    throw new Error('Browser profile files may never be uploaded.');
+  }
+  if (vmProfile) {
+    const prof = path.resolve(vmProfile);
+    if (norm === prof || norm.startsWith(`${prof}/`)) {
+      throw new Error('Browser profile files may never be uploaded.');
+    }
+    if (fs.existsSync(prof) && fs.existsSync(norm)) {
+      const realProf = fs.realpathSync(prof);
+      const realNorm = fs.realpathSync(norm);
+      if (realNorm === realProf || realNorm.startsWith(`${realProf}/`)) {
+        throw new Error('Browser profile files may never be uploaded.');
+      }
+    }
+  }
+}
+
+function cleanEntryStaging(r) {
+  r.filled.clear();
+  for (const dl of (r.downloads || [])) {
+    if (dl && dl.stage_path) { try { fs.unlinkSync(dl.stage_path); } catch {} }
+  }
+  r.downloads = [];
+}
+
 async function handle(req) {
   const { op, run } = req;
   if (op === 'close') {
     const r = runs.get(run);
     if (r) {
-      r.filled.clear();
-      await r.context.close();
+      cleanEntryStaging(r);
       runs.delete(run);
+      if (r.sharedContext) {
+        if (runs.size > 0 && r.page && !r.page.isClosed()) {
+          await r.page.close().catch(() => {});
+        }
+      } else {
+        await r.context.close().catch(() => {});
+      }
     }
     return { ok: true };
   }
@@ -343,18 +473,21 @@ async function handle(req) {
     epoch++;
     const b = browser;
     browser = undefined;
+    const vmCtx = vmContextPromise;
+    vmContextPromise = null;
     const open = [...runs.values()];
     runs.clear();
     // Closing a profile's context is what writes its cookies out.
-    await Promise.all(open.map(r => { r.filled.clear(); return r.context.close().catch(() => {}); }));
+    await Promise.all(open.map(r => {
+      cleanEntryStaging(r);
+      return r.sharedContext ? Promise.resolve() : r.context.close().catch(() => {});
+    }));
+    if (vmCtx) await vmCtx.then(ctx => ctx.close()).catch(() => {});
     if (b) await b.then(x => x.close()).catch(() => {});
     return { ok: true };
   }
   // HTML the agent wrote or an artifact's page, drawn with no network of any
-  // kind: photographed so the agent can check it, or printed as a PDF. A
-  // page that sets its own paper (a presentation, a page per slide) is
-  // printed on it, edge to edge; `full_page` photographs all of a page, and
-  // `width` draws it that wide.
+  // kind: photographed so the agent can check it, or printed as a PDF.
   if (op === 'render_html') {
     const entry = await runEntry(run);
     entry.rendering++;
@@ -383,9 +516,11 @@ async function handle(req) {
   const p = activePage(entry);
   switch (op) {
     case 'navigate': {
+      rememberAuthorizedUrl(entry, req.url);
       const resp = await p.goto(req.url, { waitUntil: 'domcontentloaded', timeout: ACTION_MS });
       // A redirect the proxy refused ends on its refusal.
       if (resp && resp.headers()['x-magnus-refused']) throw new Error(await resp.text());
+      rememberAuthorizedUrl(entry, p.url());
       await p.waitForLoadState('networkidle', { timeout: 5000 }).catch(() => {});
       return { status: resp ? resp.status() : null, text: await snapshotEntry(entry) };
     }
@@ -454,14 +589,39 @@ async function handle(req) {
       return { entries: items, text: JSON.stringify(items) };
     }
     case 'downloads': {
-      const items = entry.downloads || [];
+      const items = (entry.downloads || []).map(({ stage_path: _sp, ...pub }) => pub);
       return { downloads: items, text: JSON.stringify(items) };
     }
+    case 'read_download': {
+      const dlId = typeof req.download_id === 'string' ? req.download_id.trim() : '';
+      const found = (entry.downloads || []).find(d => d && d.id === dlId && d.stage_path);
+      if (!found || !fs.existsSync(found.stage_path)) throw new Error(`Download ${dlId || '(missing)'} is unavailable.`);
+      assertNotProfilePath(found.stage_path);
+      const buf = fs.readFileSync(found.stage_path);
+      return { id: found.id, name: found.name, bytes: buf.length, content_b64: buf.toString('base64') };
+    }
     case 'upload': {
-      if (!vmProfile) throw new Error('File uploads are supported only inside a computer browser session.');
+      if (typeof req.content_b64 === 'string') {
+        const buf = Buffer.from(req.content_b64, 'base64');
+        if (buf.length > MAX_DOWNLOAD_BYTES) throw new Error(`Upload exceeds ${MAX_DOWNLOAD_BYTES} bytes.`);
+        const stageRoot = uploadStageDir();
+        fs.mkdirSync(stageRoot, { recursive: true, mode: 0o700 });
+        const safeName = path.basename(String(req.file_name || req.path || 'upload.bin')).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 120) || 'upload.bin';
+        const nonceDir = fs.mkdtempSync(path.join(stageRoot, 'up-'));
+        const stagedFile = path.join(nonceDir, safeName);
+        try {
+          fs.writeFileSync(stagedFile, buf, { mode: 0o600 });
+          await locate(p, req.target, entry.frames).setInputFiles(stagedFile, { timeout: ACTION_MS });
+        } finally {
+          try { fs.rmSync(nonceDir, { recursive: true, force: true }); } catch {}
+        }
+        const shownPath = typeof req.path === 'string' && req.path.trim() ? req.path.trim() : `${WORKSPACE_ROOT}/${safeName}`;
+        return { uploaded: shownPath, text: await snapshotEntry(entry) };
+      }
       const rawPath = typeof req.path === 'string' ? req.path.trim() : '';
       if (!rawPath) throw new Error('path is required');
       const resolved = path.resolve(rawPath);
+      assertNotProfilePath(resolved);
       if (resolved !== WORKSPACE_ROOT && !resolved.startsWith(`${WORKSPACE_ROOT}/`)) {
         throw new Error('Uploads must come from /workspace.');
       }
@@ -470,6 +630,7 @@ async function handle(req) {
       }
       const realWorkspace = fs.existsSync(WORKSPACE_ROOT) ? fs.realpathSync(WORKSPACE_ROOT) : WORKSPACE_ROOT;
       const realResolved = fs.realpathSync(resolved);
+      assertNotProfilePath(realResolved);
       if (realResolved !== realWorkspace && !realResolved.startsWith(`${realWorkspace}/`)) {
         throw new Error('Uploads must stay inside /workspace.');
       }
@@ -478,6 +639,33 @@ async function handle(req) {
       }
       await locate(p, req.target, entry.frames).setInputFiles(realResolved, { timeout: ACTION_MS });
       return { uploaded: realResolved, text: await snapshotEntry(entry) };
+    }
+    case 'configure_passkeys': {
+      const wa = await ensureWebAuthn(entry, p);
+      const creds = Array.isArray(req.credentials) ? req.credentials : [];
+      for (const c of creds) {
+        if (c && c.credentialId && c.rpId && c.privateKey) {
+          await wa.cdp.send('WebAuthn.addCredential', {
+            authenticatorId: wa.authenticatorId,
+            credential: {
+              credentialId: String(c.credentialId),
+              isResidentCredential: c.isResidentCredential !== false,
+              rpId: String(c.rpId),
+              privateKey: String(c.privateKey),
+              userHandle: c.userHandle ? String(c.userHandle) : undefined,
+              signCount: Number.isFinite(Number(c.signCount)) ? Number(c.signCount) : 0,
+            },
+          }).catch(() => {});
+        }
+      }
+      return { ok: true };
+    }
+    case 'export_passkeys': {
+      if (!entry.webauthn) return { credentials: [] };
+      const res = await entry.webauthn.cdp.send('WebAuthn.getCredentials', {
+        authenticatorId: entry.webauthn.authenticatorId,
+      }).catch(() => ({ credentials: [] }));
+      return { credentials: Array.isArray(res.credentials) ? res.credentials : [] };
     }
     default: return { error: `unknown op ${op}` };
   }
@@ -548,4 +736,4 @@ if (require.main === module) {
   }));
 }
 
-module.exports = { hide, createServer, MAX_REQ_BYTES, formatError, parseTarget, collectSnapshot };
+module.exports = { hide, redactSecrets, assertNotProfilePath, createServer, MAX_REQ_BYTES, formatError, parseTarget, collectSnapshot };

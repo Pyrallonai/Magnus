@@ -96,7 +96,7 @@ pub struct Inbox {
 impl crate::forget::Forget for Inbox {
     fn forget(&mut self, who: &Erased) {
         let p = who.person.as_str();
-        self.items.retain(|_, i| i.person != p && i.run.as_ref().is_none_or(|r| !who.runs.contains(r)));
+        self.items.retain(|_, i| i.person != p && i.run.as_ref().is_none_or(|r| !who.runs.contains(r)) && !(i.kind == "peer_ask" && i.details["asked_by"].as_str() == Some(p)));
         let items = &self.items;
         self.open_by_run.retain(|r, ids| {
             if who.runs.contains(r) {

@@ -173,7 +173,7 @@ impl State {
             Ev::SubAgent(c) => self.sub_agents.apply(c),
             Ev::Compartment(c) => self.compartments.apply(c),
             Ev::Envelope(c) => self.envelopes.apply(c),
-            Ev::Staged(c) => self.staged.apply(c),
+            Ev::Staged(c) => self.staged.apply_at(e.at, c),
             Ev::LocalComputer(c) => self.local.apply(c),
             Ev::LocalFile(c) => self.local.files.apply(c),
             Ev::Artifact(c) => self.artifacts.apply(c, e.seq),

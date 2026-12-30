@@ -66,7 +66,7 @@ pub(crate) fn consequence(i: &Item) -> Option<&'static str> {
 /// An item blocks when a run is paused waiting on it; the app interrupts
 /// only for those and batches the rest (U3).
 pub fn blocking(s: &State, i: &Item) -> bool {
-    i.resolution.is_none() && i.run.as_ref().and_then(|r| s.runs.get(r)).is_some_and(|r| r.status == Status::Suspended && r.waiting_item.as_deref() == Some(&i.id))
+    i.resolution.is_none() && waits_on(s, i)
 }
 
 /// Whether the card's run is stopped waiting on it: the card it stopped on
@@ -333,11 +333,6 @@ impl Kernel {
                 evs.push((&actor, resolve(None)));
                 evs.push(("kernel", Ev::Notice { run: run.clone(), step: steps, text: said.to_string() }));
                 evs.extend(self.resume_on(&run, &item));
-                let clear_evs: Vec<Ev> =
-                    self.read(|s| s.open_work.open_of(&item.person).filter_map(|w| Kernel::clear_work_blocker_event(s, &item.person, &w.id, &item.id).map(|(_, ev)| ev)).collect());
-                for clear_ev in clear_evs {
-                    evs.push(("kernel", clear_ev));
-                }
             }
             // Don't allow: that action stops, and the agent carries on with
             // what does not depend on it.
@@ -400,11 +395,6 @@ impl Kernel {
                 } else {
                     evs.extend(reply(&run, &call_id, answer_text, false, Label::PRINCIPAL));
                     evs.extend(self.resume_on(&run, &item));
-                }
-                if let Some(work_id) = item.details["work_id"].as_str().filter(|s| !s.is_empty()) {
-                    if let Some((_, clear_ev)) = self.read(|s| Kernel::clear_work_blocker_event(s, &item.person, work_id, &item.id)) {
-                        evs.push(("kernel", clear_ev));
-                    }
                 }
             }
             ("policy_proposal", "accept") => {
@@ -646,6 +636,9 @@ impl Kernel {
             None
         };
         drop(decide);
+        if matches!(item.kind.as_str(), "approval" | "question" | "takeover_request" | "secure_form" | "monitor" | "review") {
+            self.clear_work_blockers_and_wake(&item.person, &item.id, &run, resumed || ended, &format!("{}:{decision}", item.kind)).await;
+        }
         if let Some(runs) = cancelled_runs {
             self.stop_cancelled(runs).await;
         }

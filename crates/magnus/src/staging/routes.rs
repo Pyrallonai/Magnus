@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 /// Snapshot of a staged message's effective recipient and content fields
 /// (`shown.recipients` + `shown.content` overlaid with `input`).
-fn effective_fields(item: &StagedItem) -> Map<String, Value> {
+pub(super) fn effective_fields(item: &StagedItem) -> Map<String, Value> {
     let mut out = Map::new();
     if let Some(shown) = &item.shown {
         if let Some(rec) = shown.get("recipients").and_then(Value::as_object) {
@@ -37,7 +37,7 @@ fn effective_fields(item: &StagedItem) -> Map<String, Value> {
     out
 }
 
-fn addr_list(v: Option<&Value>) -> Vec<String> {
+pub(super) fn addr_list(v: Option<&Value>) -> Vec<String> {
     match v {
         Some(Value::Array(arr)) => arr.iter().filter_map(Value::as_str).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect(),
         Some(Value::String(s)) => s.split([',', ';']).map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect(),
@@ -84,11 +84,12 @@ impl Kernel {
         scope: Option<GrantScope>,
         edited_input: Option<Value>,
     ) -> Result<ResolveOutcome> {
-        self.resolve_staged_checked_with_grace(id, outcome, by, scope, edited_input, None).await
+        self.resolve_staged_checked_with_grace(id, outcome, by, scope, edited_input, None, None).await
     }
 
     /// Same as [`Self::resolve_staged_checked`] with an optional `grace_window_secs`
-    /// undo window attached when creating a standing allow rule.
+    /// undo window and explicit `graduated_destination` attached when creating a standing allow rule.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn resolve_staged_checked_with_grace(
         self: &Arc<Self>,
         id: &str,
@@ -97,6 +98,7 @@ impl Kernel {
         scope: Option<GrantScope>,
         edited_input: Option<Value>,
         grace_window_secs: Option<u64>,
+        graduated_destination: Option<String>,
     ) -> Result<ResolveOutcome> {
         let Some(_one) = send::Claim::take(id) else {
             return Ok(ResolveOutcome::Conflict(json!({ "id": id, "outcome": Value::Null, "sent": false, "executed": false, "why": "it is being resolved already" })));
@@ -199,21 +201,40 @@ impl Kernel {
                 Sent::NotDone(why) => return Ok(ResolveOutcome::Ok(json!({ "id": id, "outcome": Value::Null, "sent": false, "executed": false, "why": why }))),
             }
             if let Some(sc) = scope.filter(|s| *s != GrantScope::Once) {
-                let target_dests: Vec<String> = item
-                    .provenance
-                    .iter()
-                    .filter_map(|p| {
-                        let parsed = Destination::parse_for_app(&item.app, &p.destination)?;
-                        match sc {
-                            GrantScope::Recipient => Some(parsed.display()),
-                            GrantScope::Domain => match parsed {
-                                Destination::Email { domain, .. } => Some(format!("@{domain}")),
-                                _ => None,
-                            },
-                            GrantScope::Once => None,
-                        }
-                    })
-                    .collect();
+                let valid_item_targets = super::streaks::item_targets(&item);
+                let target_dests: Vec<String> = if let Some(explicit) = graduated_destination.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    valid_item_targets.iter().find(|(_, t)| t.eq_ignore_ascii_case(explicit)).map(|(_, t)| vec![t.clone()]).unwrap_or_default()
+                } else {
+                    let mut raw: Vec<String> = item
+                        .provenance
+                        .iter()
+                        .filter_map(|p| {
+                            let parsed = Destination::parse_for_app(&item.app, &p.destination)?;
+                            match sc {
+                                GrantScope::Recipient => Some(parsed.display()),
+                                GrantScope::Domain => match parsed {
+                                    Destination::Email { domain, .. } => Some(format!("@{domain}")),
+                                    _ => None,
+                                },
+                                GrantScope::Once => None,
+                            }
+                        })
+                        .collect();
+                    raw.sort();
+                    raw.dedup();
+                    if grace_window_secs.is_some() {
+                        self.read(|s| {
+                            raw.into_iter()
+                                .filter(|t| {
+                                    let norm = if t.starts_with('@') { t.to_ascii_lowercase() } else { crate::rules::normalized(t) };
+                                    s.staged.streaks.streak(&item.person, &item.app, &item.tool, &norm) >= super::streaks::TRUST_STREAK_THRESHOLD
+                                })
+                                .collect()
+                        })
+                    } else {
+                        raw
+                    }
+                };
                 if !target_dests.is_empty() {
                     if let Ok(mut compiled) = crate::asks::always_rule(&item.person, &item.app, &item.tool, &target_dests) {
                         if let Some(secs) = grace_window_secs.filter(|s| *s > 0 && *s <= crate::rules::MAX_GRACE_WINDOW_SECS) {
@@ -422,6 +443,8 @@ pub struct ResolveBody {
     pub edited_input: Option<Value>,
     #[serde(default)]
     pub grace_window_secs: Option<u64>,
+    #[serde(default)]
+    pub graduated_destination: Option<String>,
 }
 
 /// `GET /v1/staged`: open staged drafts/actions for the signed-in person,
@@ -486,7 +509,10 @@ pub async fn resolve_route(
         Some((_, true)) => return (StatusCode::CONFLICT, axum::Json(json!({ "error": "staged item already resolved" }))).into_response(),
         Some((_, false)) => {}
     }
-    match k.resolve_staged_checked_with_grace(&id, body.outcome, &format!("person:{}", p.id), body.scope, body.edited_input, body.grace_window_secs).await {
+    match k
+        .resolve_staged_checked_with_grace(&id, body.outcome, &format!("person:{}", p.id), body.scope, body.edited_input, body.grace_window_secs, body.graduated_destination)
+        .await
+    {
         Ok(ResolveOutcome::Ok(v)) => axum::Json(v).into_response(),
         Ok(ResolveOutcome::Conflict(v)) => (StatusCode::CONFLICT, axum::Json(v)).into_response(),
         Err(e) => (StatusCode::INTERNAL_SERVER_ERROR, axum::Json(json!({ "error": e.to_string() }))).into_response(),

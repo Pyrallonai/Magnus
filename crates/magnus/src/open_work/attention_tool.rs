@@ -47,6 +47,7 @@ impl Kernel {
             }
             "register" | "amend" => {
                 let work_id = a.input["work_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
+                let explicit_branch_id = a.input["branch_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
                 let explicit_wait_id = a.input["wait_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
                 if action == "amend" && explicit_wait_id.is_none() {
                     return no("wait_id is required for amend".into());
@@ -80,8 +81,18 @@ impl Kernel {
                 let wait_id = explicit_wait_id.unwrap_or_else(|| crate::chat::derived("wait", key));
                 let objective_id = work_id.clone().unwrap_or_else(|| wait_id.clone());
                 let cmd_id = format!("call:{key}");
-                let digest =
-                    digest_command(action, &json!({ "wait_id": wait_id, "work_id": work_id, "app": waiting_app, "thread": waiting_thread, "from": waiting_from, "by": by_str }));
+                let digest = digest_command(
+                    action,
+                    &json!({
+                        "wait_id": wait_id,
+                        "work_id": work_id,
+                        "branch_id": explicit_branch_id,
+                        "app": waiting_app,
+                        "thread": waiting_thread,
+                        "from": waiting_from,
+                        "by": by_str
+                    }),
+                );
                 let person = run.person.clone();
                 let run_id = run.id.clone();
                 let wait_id_c = wait_id.clone();
@@ -104,7 +115,7 @@ impl Kernel {
                         let (next_rev, mut evs) = if let Some(ref wid) = work_id {
                             let item = s.open_work.get(wid).cloned();
                             let cur_rev = item.as_ref().map_or(0, |i| i.revision);
-                            let nr = cur_rev.saturating_add(1);
+                            let mut nr = cur_rev.saturating_add(1);
                             let active_count = s.attention.active_waits_for_objective(wid).iter().filter(|w| w.wait_id != wait_id_c).count() as u32 + 1;
                             let work_ev = Ev::OpenWork(Change::CommandApplied(Box::new(CommandApplied {
                                 v: 1,
@@ -127,7 +138,37 @@ impl Kernel {
                                 reason: String::new(),
                                 blocker_summary: String::new(),
                             })));
-                            (nr, vec![("kernel".into(), work_ev)])
+                            let mut work_evs = vec![("kernel".into(), work_ev)];
+                            let target_branch = explicit_branch_id.clone().or_else(|| {
+                                item.as_ref()
+                                    .and_then(|it| it.branches.iter().find(|b| b.status.open() && b.run_id.as_deref() == Some(run_id.as_str())).map(|b| b.branch_id.clone()))
+                            });
+                            if let Some(bid) = target_branch {
+                                if item.as_ref().is_some_and(|it| it.branches.iter().any(|b| b.branch_id == bid && b.status.open())) {
+                                    let prev_rev = nr;
+                                    nr = nr.saturating_add(1);
+                                    work_evs.push((
+                                        "kernel".into(),
+                                        Ev::OpenWork(Change::CommandApplied(Box::new(CommandApplied {
+                                            v: 1,
+                                            id: wid.clone(),
+                                            person: person.clone(),
+                                            run: Some(run_id.clone()),
+                                            command_id: format!("{cmd_id}:branch_wait"),
+                                            command_digest: digest.clone(),
+                                            expected_revision: prev_rev,
+                                            resulting_revision: nr,
+                                            operation: WorkOp::SetBranchWaiting { branch_id: bid, waiting: true },
+                                            what: String::new(),
+                                            waiting_from: String::new(),
+                                            note: String::new(),
+                                            reason: String::new(),
+                                            blocker_summary: String::new(),
+                                        }))),
+                                    ));
+                                }
+                            }
+                            (nr, work_evs)
                         } else {
                             let nr = existing_wait.map_or(1, |w| w.objective_revision.saturating_add(1));
                             (nr, Vec::new())
@@ -164,10 +205,11 @@ impl Kernel {
                 let Some(wait_id) = a.input["wait_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from) else {
                     return no("wait_id is required for cancel".into());
                 };
+                let explicit_branch_id = a.input["branch_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(String::from);
                 let person = run.person.clone();
                 let run_id = run.id.clone();
                 let cmd_id = format!("call:{key}");
-                let digest = digest_command("cancel_wait", &json!({ "wait_id": wait_id }));
+                let digest = digest_command("cancel_wait", &json!({ "wait_id": wait_id, "branch_id": explicit_branch_id }));
                 let wait_id_c = wait_id.clone();
                 let out = self
                     .try_emit_all::<u64, CommandConflict>(move |s| {
@@ -181,7 +223,7 @@ impl Kernel {
                         let mut evs = Vec::new();
                         let next_rev = if let Some(item) = s.open_work.get(&w.objective_id).filter(|i| i.person == person) {
                             let remaining = s.attention.active_waits_for_objective(&w.objective_id).iter().filter(|aw| aw.wait_id != wait_id_c).count() as u32;
-                            let nr = item.revision.saturating_add(1);
+                            let mut nr = item.revision.saturating_add(1);
                             evs.push((
                                 "kernel".into(),
                                 Ev::OpenWork(Change::CommandApplied(Box::new(CommandApplied {
@@ -206,6 +248,36 @@ impl Kernel {
                                     blocker_summary: String::new(),
                                 }))),
                             ));
+                            let clear_branches: Vec<String> = if let Some(ref bid) = explicit_branch_id {
+                                item.branches.iter().filter(|b| b.branch_id == *bid && b.status == super::BranchStatus::Waiting).map(|b| b.branch_id.clone()).collect()
+                            } else if remaining == 0 {
+                                item.branches.iter().filter(|b| b.status == super::BranchStatus::Waiting).map(|b| b.branch_id.clone()).collect()
+                            } else {
+                                Vec::new()
+                            };
+                            for bid in clear_branches {
+                                let prev_rev = nr;
+                                nr = nr.saturating_add(1);
+                                evs.push((
+                                    "kernel".into(),
+                                    Ev::OpenWork(Change::CommandApplied(Box::new(CommandApplied {
+                                        v: 1,
+                                        id: item.id.clone(),
+                                        person: person.clone(),
+                                        run: Some(run_id.clone()),
+                                        command_id: format!("{cmd_id}:clear_wait:{bid}"),
+                                        command_digest: digest.clone(),
+                                        expected_revision: prev_rev,
+                                        resulting_revision: nr,
+                                        operation: WorkOp::SetBranchWaiting { branch_id: bid, waiting: false },
+                                        what: String::new(),
+                                        waiting_from: String::new(),
+                                        note: String::new(),
+                                        reason: String::new(),
+                                        blocker_summary: String::new(),
+                                    }))),
+                                ));
+                            }
                             nr
                         } else {
                             w.objective_revision.saturating_add(1)

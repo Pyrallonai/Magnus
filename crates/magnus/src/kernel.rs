@@ -620,8 +620,18 @@ impl Kernel {
     /// rather than spamming the person with a blocking approval card per child.
     pub async fn suspend_with_notice(&self, run: &str, reason: &str, summary: String, details: serde_json::Value) -> Result<()> {
         if reason == "budget" && self.read(|s| s.sub_agents.get(run).is_some()) {
-            let ended = Ev::Failed { run: run.into(), reason: summary, by: "kernel".into() };
-            self.emit("kernel", ended).await?;
+            let rid = run.to_string();
+            let why = summary;
+            let _ = self
+                .try_emit_all::<(), ()>(move |s| {
+                    if s.runs.get(&rid).is_none_or(|r| r.status.terminal()) {
+                        return CheckedPlan::Replay(());
+                    }
+                    let mut evs = vec![("kernel".into(), Ev::Failed { run: rid.clone(), reason: why.clone(), by: "kernel".into() })];
+                    evs.extend(crate::run::disposition::build_atomic_settlement_events(s, &rid, false));
+                    CheckedPlan::Emit(evs, ())
+                })
+                .await?;
             self.on_stop(run, true).await;
             return Ok(());
         }

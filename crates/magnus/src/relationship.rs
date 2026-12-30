@@ -227,19 +227,20 @@ impl Kernel {
     }
 
     /// Scoped personal context for a run: explicit user-controlled notes,
-    /// remembered facts, active grants (in chat), open commitments, open work,
-    /// and file deletions. Unrelated assistant answers (`recent_to`), reactions,
-    /// disagreements, and suggestion ledgers are no longer replayed automatically
-    /// into every run (Revision 2 §1, §6).
+    /// remembered facts, active grants (in chat), open commitments, and file
+    /// deletions — all strictly pinned to `run.created_at` / `task.seq` so the
+    /// request prefix stays byte-identical across steps. Live `open_work`
+    /// records are surfaced in the mutable tail (`harness_state_context`).
+    /// Unrelated assistant answers (`recent_to`), reactions, disagreements, and
+    /// suggestion ledgers are no longer replayed automatically (Revision 2 §1, §6).
     pub(crate) async fn person_context(&self, run: &Run) -> anyhow::Result<(String, Option<u32>)> {
         let (notes, version) = self.relationship_at(&run.person, run.created_at).await?;
         let chat = self.run_kind(&run.id).is_chat_turn();
         let grants = if chat { self.grant_section(run).await? } else { String::new() };
         let commitments = self.commitment_section(run).await?;
-        let open_work = self.open_work_section(run).await?;
         let deleted = self.read(|s| format!("{}{}", s.computers.deletion_section(&run.person, run.created_at), s.local.files.deletion_section(&run.person, run.created_at)));
         let memory = self.memory_section(run).await?;
-        let sections = format!("{}{memory}{grants}{commitments}{open_work}{deleted}", section(&notes, &[]));
+        let sections = format!("{}{memory}{grants}{commitments}{deleted}", section(&notes, &[]));
         Ok((sections, (!notes.is_empty()).then_some(version)))
     }
 

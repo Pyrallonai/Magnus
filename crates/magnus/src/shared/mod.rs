@@ -147,12 +147,14 @@ pub struct Channel {
 }
 
 /// Durable metadata linking a collaborator's Magnus task back to the requesting
-/// person's objective and approved `disclosure_scope`.
+/// person's objective/branch, optional deadline, and approved `disclosure_scope`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct PeerHandoffMeta {
     pub requester: String,
     pub work_id: Option<String>,
+    pub branch_id: Option<String>,
     pub disclosure_scope: String,
+    pub deadline: Option<chrono::DateTime<chrono::Utc>>,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -244,8 +246,17 @@ impl Ledger {
             }
             return;
         }
-        if let Change::PeerHandoffBound { task, requester, work_id, disclosure_scope, .. } = c {
-            self.peer_handoffs.insert(task.clone(), PeerHandoffMeta { requester: requester.clone(), work_id: work_id.clone(), disclosure_scope: disclosure_scope.clone() });
+        if let Change::PeerHandoffBound { task, requester, work_id, branch_id, disclosure_scope, deadline, .. } = c {
+            self.peer_handoffs.insert(
+                task.clone(),
+                PeerHandoffMeta {
+                    requester: requester.clone(),
+                    work_id: work_id.clone(),
+                    branch_id: branch_id.clone(),
+                    disclosure_scope: disclosure_scope.clone(),
+                    deadline: *deadline,
+                },
+            );
             return;
         }
         if let Change::Deleted { workspace } = c {

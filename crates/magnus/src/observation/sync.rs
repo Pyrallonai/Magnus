@@ -107,7 +107,7 @@ impl Ledger {
         entry.last_round_id = Some(p.round_id.clone());
         entry.last_read_start = Some(p.observed_start);
         entry.last_read_finish = Some(p.observed_finish);
-        let strict_ok = p.strict_absence_ok.unwrap_or(p.complete && p.gaps.is_empty());
+        let strict_ok = p.strict_absence_ok.unwrap_or(false);
         entry.latest_page_strict_ok = strict_ok;
         entry.matching_high_water_seq = entry.matching_high_water_seq.max(seq);
         // Preserve gaps across cursor resets; deduplicate gap labels.

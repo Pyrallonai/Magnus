@@ -297,119 +297,8 @@ fn collect_slide_strings(v: &Value, out: &mut String) {
     }
 }
 
-/// Bounded pure-Rust PDF text extractor: reads Magnus-authored PDFs via
-/// `artifact::pdf::read` first, and falls back to extracting PDF literal text
-/// strings from uncompressed and FlateDecode content streams.
 fn extract_pdf_text(bytes: &[u8]) -> std::result::Result<String, String> {
-    if !bytes.starts_with(b"%PDF-") {
-        return Err("invalid PDF header".into());
-    }
-    if let Some(doc) = crate::artifact::pdf::read(bytes) {
-        if let Ok(val) = serde_json::to_value(&doc) {
-            let mut out = String::new();
-            collect_slide_strings(&val, &mut out);
-            if !out.trim().is_empty() {
-                return Ok(out.trim().to_string());
-            }
-        }
-    }
-    let mut out = String::new();
-    extract_pdf_literals(bytes, &mut out);
-    // Also inspect FlateDecode streams up to MAX_DOCX_UNCOMPRESSED_BYTES total.
-    let mut pos = 0usize;
-    let mut budget = MAX_DOCX_UNCOMPRESSED_BYTES;
-    while pos < bytes.len() && budget > 0 {
-        let Some(rel) = bytes[pos..].windows(6).position(|w| w == b"stream") else { break };
-        let mut s_start = pos + rel + 6;
-        if bytes.get(s_start) == Some(&b'\r') {
-            s_start += 1;
-        }
-        if bytes.get(s_start) == Some(&b'\n') {
-            s_start += 1;
-        }
-        let Some(end_rel) = bytes[s_start..].windows(9).position(|w| w == b"endstream") else { break };
-        let stream_bytes = &bytes[s_start..s_start + end_rel];
-        let dec = flate2::read::ZlibDecoder::new(stream_bytes);
-        let mut buf = Vec::new();
-        use std::io::Read;
-        if dec.take(budget as u64).read_to_end(&mut buf).is_ok() && !buf.is_empty() {
-            budget = budget.saturating_sub(buf.len());
-            extract_pdf_literals(&buf, &mut out);
-        }
-        pos = s_start + end_rel + 9;
-    }
-    let trimmed = out.trim().to_string();
-    if trimmed.is_empty() {
-        Err("PDF contains no extractable text layer (may be scanned image)".into())
-    } else {
-        Ok(trimmed)
-    }
-}
-
-fn extract_pdf_literals(stream: &[u8], out: &mut String) {
-    let mut i = 0usize;
-    let mut in_bt = false;
-    while i < stream.len() {
-        if !in_bt {
-            if stream[i..].starts_with(b"BT") && (i == 0 || stream[i - 1].is_ascii_whitespace()) {
-                in_bt = true;
-                i += 2;
-                continue;
-            }
-            i += 1;
-            continue;
-        }
-        if stream[i..].starts_with(b"ET") && (i == 0 || stream[i - 1].is_ascii_whitespace()) {
-            in_bt = false;
-            if !out.ends_with('\n') && !out.is_empty() {
-                out.push('\n');
-            }
-            i += 2;
-            continue;
-        }
-        if stream[i] == b'(' {
-            i += 1;
-            let mut depth = 1usize;
-            let mut chunk = String::new();
-            while i < stream.len() && depth > 0 {
-                let b = stream[i];
-                if b == b'\\' && i + 1 < stream.len() {
-                    i += 1;
-                    match stream[i] {
-                        b'n' => chunk.push('\n'),
-                        b'r' => chunk.push('\r'),
-                        b't' => chunk.push('\t'),
-                        other if other.is_ascii_graphic() || other == b' ' => chunk.push(other as char),
-                        _ => {}
-                    }
-                    i += 1;
-                    continue;
-                }
-                if b == b'(' {
-                    depth += 1;
-                } else if b == b')' {
-                    depth -= 1;
-                    if depth == 0 {
-                        i += 1;
-                        break;
-                    }
-                }
-                if (0x20..=0x7e).contains(&b) {
-                    chunk.push(b as char);
-                }
-                i += 1;
-            }
-            let t = chunk.trim();
-            if !t.is_empty() {
-                if !out.is_empty() && !out.ends_with('\n') && !out.ends_with(' ') {
-                    out.push(' ');
-                }
-                out.push_str(t);
-            }
-            continue;
-        }
-        i += 1;
-    }
+    crate::pdf_text::extract_pdf_text(bytes)
 }
 
 fn decode_bytes_to_text(name: &str, media: &str, bytes: &[u8]) -> std::result::Result<String, String> {
@@ -545,6 +434,32 @@ impl Kernel {
         call_ids.sort();
         for cid in call_ids {
             let Some(rec) = run.results.get(cid) else { continue };
+            let recalled_data = match rec.data.clone() {
+                Some(d) => Some(d),
+                None => self.recall.fields(&run.person, &[rec.seq], &["data"]).await.ok().and_then(|mut m| m.remove(&rec.seq)).and_then(|v| v.get("data").cloned()),
+            };
+            if let Some(dls) = recalled_data.as_ref().and_then(|d| d.get("downloads")).and_then(Value::as_array) {
+                for (d_idx, dl) in dls.iter().enumerate() {
+                    let dl_name = dl["filename"].as_str().unwrap_or("download");
+                    if !matches_query(dl_name) && !matches_query(cid) {
+                        continue;
+                    }
+                    let b64 = dl["content_b64"].as_str().unwrap_or_default();
+                    let (rev, blen, st) = match base64::engine::general_purpose::STANDARD.decode(b64) {
+                        Ok(bytes) if !bytes.is_empty() => (sha256_revision(&bytes), bytes.len(), EvidenceState::Located),
+                        _ => ("unavailable".into(), 0, EvidenceState::Unavailable),
+                    };
+                    handles.push(json!({
+                        "handle": format!("dl:{cid}:{d_idx}:{dl_name}"),
+                        "source_kind": "browser_download",
+                        "name": dl_name,
+                        "media_type": dl["media_type"].as_str().unwrap_or("application/octet-stream"),
+                        "revision": rev,
+                        "byte_len": blen,
+                        "state": st,
+                    }));
+                }
+            }
             if !matches_query(cid) && !matches_query(&rec.status) {
                 continue;
             }
@@ -555,6 +470,44 @@ impl Kernel {
                 "media_type": "text/plain",
                 "revision": format!("seq:{}", rec.seq),
                 "byte_len": rec.text.len(),
+                "state": EvidenceState::Located,
+            }));
+        }
+
+        let shared_msgs: Vec<(String, String, String, String, usize)> = self.read(|s| {
+            let mut out = Vec::new();
+            for w in s.shared.all() {
+                if !w.members.contains_key(&run.person) {
+                    continue;
+                }
+                let ws_id = &w.id;
+                for (ch_id, ch) in &w.channels {
+                    if !w.sees(ch_id, &run.person) {
+                        continue;
+                    }
+                    for m in ch.messages.iter().rev().take(16) {
+                        if m.id.is_empty() || w.chat.unsent.contains(&m.id) {
+                            continue;
+                        }
+                        let h = format!("shared:{ws_id}:{ch_id}:{}", m.id);
+                        if !matches_query(&h) && !matches_query(&m.sender) && !matches_query(&ch.name) {
+                            continue;
+                        }
+                        let seq = s.shared.message_seqs(&m.id).last().copied().unwrap_or(0);
+                        out.push((h, format!("{} in #{}", m.sender, ch.name), format!("seq:{seq}"), m.id.clone(), m.text.len()));
+                    }
+                }
+            }
+            out
+        });
+        for (h, label_name, rev, _mid, blen) in shared_msgs {
+            handles.push(json!({
+                "handle": h,
+                "source_kind": "shared_message",
+                "name": label_name,
+                "media_type": "text/plain",
+                "revision": rev,
+                "byte_len": blen,
                 "state": EvidenceState::Located,
             }));
         }
@@ -628,13 +581,81 @@ impl Kernel {
                 Ok(t) => (rev, t),
                 Err(why) => return unavailable(why),
             }
+        } else if let Some(rest) = handle.strip_prefix("dl:") {
+            let parts: Vec<&str> = rest.splitn(3, ':').collect();
+            if parts.len() < 2 {
+                return unavailable("malformed download handle".into());
+            }
+            let cid = parts[0];
+            let Ok(d_idx) = parts[1].parse::<usize>() else {
+                return unavailable("malformed download index".into());
+            };
+            let rec_opt = self.read(|s| s.runs.values().filter(|r| r.person == run.person).find_map(|r| r.results.get(cid).cloned()));
+            let Some(rec) = rec_opt else {
+                return unavailable("browser download record not found".into());
+            };
+            let recalled_data = match rec.data {
+                Some(d) => Some(d),
+                None => self.recall.fields(&run.person, &[rec.seq], &["data"]).await.ok().and_then(|mut m| m.remove(&rec.seq)).and_then(|v| v.get("data").cloned()),
+            };
+            let Some(dl) = recalled_data.as_ref().and_then(|d| d.get("downloads")).and_then(Value::as_array).and_then(|a| a.get(d_idx)) else {
+                return unavailable("browser download content is unavailable or erased".into());
+            };
+            let dl_name = dl["filename"].as_str().unwrap_or("download");
+            let dl_media = dl["media_type"].as_str().unwrap_or("application/octet-stream");
+            let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(dl["content_b64"].as_str().unwrap_or_default()) else {
+                return unavailable("browser download bytes could not be decoded".into());
+            };
+            let rev = sha256_revision(&bytes);
+            match decode_bytes_to_text(dl_name, dl_media, &bytes) {
+                Ok(t) => (rev, t),
+                Err(why) => return unavailable(why),
+            }
+        } else if let Some(rest) = handle.strip_prefix("shared:") {
+            let parts: Vec<&str> = rest.splitn(3, ':').collect();
+            if parts.len() != 3 || parts.iter().any(|p| p.is_empty()) {
+                return unavailable("malformed shared message handle".into());
+            }
+            let (ws_id, ch_id, msg_id) = (parts[0], parts[1], parts[2]);
+            let lookup = self.read(|s| {
+                let w = s.shared.workspace(ws_id)?;
+                if !w.members.contains_key(&run.person) || !w.sees(ch_id, &run.person) || w.chat.unsent.contains(msg_id) {
+                    return None;
+                }
+                let ch = w.channels.get(ch_id)?;
+                let msg = ch.messages.iter().find(|m| m.id == msg_id)?;
+                let seqs = s.shared.message_seqs(msg_id).to_vec();
+                Some((msg.sender.clone(), msg.text.clone(), seqs))
+            });
+            let Some((sender, mem_text, seqs)) = lookup else {
+                return unavailable("shared message is unavailable, unsent, or access was revoked".into());
+            };
+            let body_text = if !mem_text.is_empty() {
+                mem_text
+            } else if !seqs.is_empty() {
+                let contents = self.log.contents(&seqs).await?;
+                seqs.iter()
+                    .rev()
+                    .find_map(|sq| {
+                        let b = contents.get(sq)?;
+                        b["chat"]["text"].as_str().or_else(|| b["message"]["text"].as_str()).filter(|t| !t.is_empty()).map(String::from)
+                    })
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            if body_text.is_empty() {
+                return unavailable("shared message content has been erased".into());
+            }
+            let last_seq = seqs.last().copied().unwrap_or(0);
+            (format!("seq:{last_seq}"), format!("[{sender}]\n{body_text}"))
         } else if let Some(cid) = handle.strip_prefix("call:") {
             let Some(rec) = run.results.get(cid) else {
                 return unavailable("recorded tool result not found in this run".into());
             };
             (format!("seq:{}", rec.seq), rec.text.clone())
         } else {
-            return unavailable("handle must start with att:, file:, proj:, or call:".into());
+            return unavailable("handle must start with att:, file:, proj:, dl:, shared:, or call:".into());
         };
 
         let (content, total_chars, truncated) = slice_chars(&text, offset, limit);

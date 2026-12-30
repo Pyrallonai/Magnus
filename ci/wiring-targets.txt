@@ -1,0 +1,13 @@
+# Targets for ci/wiring-check.sh beyond `Ev` enums and `pub Kernel` methods.
+#   constructed <file> <Enum>   every variant has a non-test production constructor
+#   wire <file> <Enum>          every variant is handled in Rust and sent (snake_case) by UI or channels
+#   struct <file> <Struct>      every field is read outside its definition (non-test Rust or desktop/ui)
+constructed crates/magnus/src/open_work/branches.rs BranchStatus
+constructed crates/magnus/src/shared/peer_handoff.rs PeerRuleVerdict
+constructed crates/magnus/src/open_work.rs WorkOp
+wire crates/magnus/src/staging/grace.rs GraceOp
+wire crates/magnus/src/staging/condition.rs ConditionOp
+struct crates/magnus/src/policy/templates.rs PolicyTemplate
+struct crates/magnus/src/open_work/branches.rs ChannelOrigin
+struct crates/magnus/src/rules.rs Compiled
+struct crates/magnus/src/artifact/verify.rs ArtifactVerification

@@ -144,6 +144,10 @@ impl Kernel {
     pub(crate) async fn tell_ideas(&self, run: &str) -> anyhow::Result<()> {
         let Some((person, n)) = self.read(|s| {
             let r = s.runs.get(run).filter(|_| crate::run::kind::RunKind::of(s, run) == crate::run::kind::RunKind::Review)?;
+            let discovery_active = s.runs.values().any(|dr| dr.person == r.person && !dr.status.terminal() && crate::onboarding::is_discovery(dr));
+            if discovery_active {
+                return None;
+            }
             let told = s.inbox.items().values().any(|i| i.person == r.person && i.details["reason"] == IDEAS && i.details["run"] == run);
             let n = s.inbox.items().values().filter(|i| i.kind == "suggestion" && i.resolution.is_none() && i.run.as_deref() == Some(run)).count();
             (!told && n > 0).then(|| (r.person.clone(), n))

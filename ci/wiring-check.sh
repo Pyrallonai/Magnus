@@ -1,6 +1,7 @@
 #!/bin/sh
-# Production-wiring ratchet: prevents new event variants and `pub Kernel`
-# methods from passing CI with only unit-test callers.
+# Production-wiring ratchet: prevents new event variants, domain/command enums,
+# wire/rule struct fields, and `pub Kernel` methods from passing CI with only
+# unit-test callers or write-only serialization.
 #
 # Checks (strictly outside test files and #[cfg(test)] blocks):
 #   1. Every variant of `Ev` (crates/magnus/src/events.rs) and every
@@ -8,8 +9,15 @@
 #      non-test production construction site across crates/.
 #   2. Every `pub fn` / `pub async fn` on `impl Kernel` in crates/magnus/src/
 #      has at least one non-test call site across crates/.
+#   3. Key non-`Ev` domain enums (`BranchStatus`, `PeerRuleVerdict`, `WorkOp`)
+#      have >= 1 non-test production construction site per variant, and wire
+#      command enums (`GraceOp`, `ConditionOp`) have >= 1 non-test Rust handler
+#      branch AND >= 1 snake_case wire sender across Rust channels or desktop UI.
+#   4. Key domain/wire structs (`PolicyTemplate`, `ChannelOrigin`, `Compiled`,
+#      `ArtifactVerification`) have >= 1 non-definition read/access site per
+#      field across non-test Rust or desktop/ui/*.js.
 #
-# Retired replay-only event kinds and known gaps are listed in
+# Retired replay-only event kinds and known test-API helpers are listed in
 # ci/wiring-allowlist.txt. Adding a new unwired symbol fails CI; wiring a
 # previously allowlisted symbol requires removing it from the allowlist.
 set -eu
@@ -107,7 +115,7 @@ def is_pattern_occurrence(text: str, start: int, end: int) -> bool:
 
 
 def parse_enum_variants(text: str, enum_name: str):
-    m = re.search(rf"pub(?:\(crate\))?\s+enum\s+{enum_name}\s*\{{", text)
+    m = re.search(rf"pub(?:\([^)]*\))?\s+enum\s+{enum_name}\s*\{{", text)
     if not m:
         return [], None
     i = m.end()
@@ -123,7 +131,6 @@ def parse_enum_variants(text: str, enum_name: str):
                 break
         body.append(ch)
         i += 1
-    # Split enum body by top-level commas (outside nested {}, (), [])
     items = []
     cur = []
     bd = pd = sd = 0
@@ -149,13 +156,43 @@ def parse_enum_variants(text: str, enum_name: str):
         items.append("".join(cur))
     variants = []
     for item in items:
-        # Strip attributes #[...] and whitespace/comments
         s = re.sub(r"/\*.*?\*/", "", item, flags=re.S)
         s = re.sub(r"#\[[^\]]*\]", "", s).strip()
         m2 = re.match(r"^([A-Z][A-Za-z0-9_]*)\b", s)
         if m2:
             variants.append(m2.group(1))
     return variants, (m.start(), i + 1)
+
+
+def parse_struct_fields(text: str, struct_name: str):
+    m = re.search(rf"pub(?:\([^)]*\))?\s+struct\s+{struct_name}\s*(?:<[^>]*>)?\s*\{{", text)
+    if not m:
+        return [], None
+    i = m.end()
+    depth = 1
+    body = []
+    while i < len(text) and depth > 0:
+        ch = text[i]
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                break
+        body.append(ch)
+        i += 1
+    raw_body = "".join(body)
+    fields = []
+    for line in raw_body.splitlines():
+        s = re.sub(r"#\[[^\]]*\]", "", line).strip()
+        fm = re.match(r"^(?:pub(?:\([^)]*\))?\s+)?([a-z][a-z0-9_]*)\s*:", s)
+        if fm:
+            fields.append(fm.group(1))
+    return fields, (m.start(), i + 1)
+
+
+def camel_to_snake(name: str) -> str:
+    return re.sub(r"(?<!^)(?=[A-Z])", "_", name).lower()
 
 
 allow_events = set()
@@ -173,12 +210,35 @@ for raw in allowlist_path.read_text().splitlines():
     else:
         allow_kernels.add(parts[1])
 
+# Domain enums, wire command enums and structs whose wiring is checked.
+targets_path = root / "ci/wiring-targets.txt"
+if not targets_path.is_file():
+    print(f"missing {targets_path}", file=sys.stderr)
+    sys.exit(1)
+CONSTRUCTED_ENUMS, WIRE_COMMAND_ENUMS, CHECKED_STRUCTS = [], [], []
+for raw in targets_path.read_text().splitlines():
+    line = raw.split("#", 1)[0].strip()
+    if not line:
+        continue
+    parts = line.split()
+    kinds = {"constructed": CONSTRUCTED_ENUMS, "wire": WIRE_COMMAND_ENUMS, "struct": CHECKED_STRUCTS}
+    if len(parts) != 3 or parts[0] not in kinds:
+        print(f"malformed line in {targets_path}: {raw}", file=sys.stderr)
+        sys.exit(1)
+    kinds[parts[0]].append((parts[1], parts[2]))
+
 crates_dir = root / "crates"
 prod_sources = {}
 for p in sorted(crates_dir.rglob("*.rs")):
     rel = str(p.relative_to(root))
     if not is_test_file(rel):
         prod_sources[rel] = strip_comments_and_cfg_test(p.read_text())
+
+ui_sources = {}
+ui_dir = root / "desktop/ui"
+if ui_dir.is_dir():
+    for p in sorted(ui_dir.rglob("*.js")):
+        ui_sources[str(p.relative_to(root))] = p.read_text()
 
 ev_rel = "crates/magnus/src/events.rs"
 if ev_rel not in prod_sources:
@@ -254,6 +314,7 @@ for path_s, label, enum_name, mod_dir in targets:
 
 # Check pub fn / pub async fn on impl Kernel in crates/magnus/src/
 all_prod = "\n".join(prod_sources.values())
+all_ui = "\n".join(ui_sources.values())
 kernel_pub_fns = set()
 for rel, text in prod_sources.items():
     if not rel.startswith("crates/magnus/src/"):
@@ -291,11 +352,95 @@ for sym in sorted(allow_kernels - unwired_kernels):
     print(f"stale allowlist entry (now wired or removed): kernel {sym} — remove from ci/wiring-allowlist.txt", file=sys.stderr)
     bad = True
 
+# 3. Non-Ev domain enums requiring non-test production construction per variant
+domain_enum_count = 0
+for rel_path, enum_name in CONSTRUCTED_ENUMS:
+    src = prod_sources.get(rel_path)
+    if src is None:
+        print(f"missing domain enum file {rel_path}", file=sys.stderr)
+        bad = True
+        continue
+    variants, span = parse_enum_variants(src, enum_name)
+    if not variants:
+        print(f"missing enum {enum_name} in {rel_path}", file=sys.stderr)
+        bad = True
+        continue
+    domain_enum_count += len(variants)
+    pat = re.compile(rf"\b{re.escape(enum_name)}::([A-Z][A-Za-z0-9_]*)\b")
+    constructed = set()
+    for r, t in prod_sources.items():
+        if r == rel_path and span:
+            t = t[: span[0]] + (" " * (span[1] - span[0])) + t[span[1] :]
+        for m in pat.finditer(t):
+            v = m.group(1)
+            if v in variants and not is_pattern_occurrence(t, m.start(), m.end()):
+                constructed.add(v)
+    for v in variants:
+        if v not in constructed:
+            print(f"unwired domain enum variant (zero non-test constructors): {enum_name}::{v}", file=sys.stderr)
+            bad = True
+
+# Wire command enums: every variant must be handled in Rust AND emitted on wire (UI or channels)
+for rel_path, enum_name in WIRE_COMMAND_ENUMS:
+    src = prod_sources.get(rel_path)
+    if src is None:
+        print(f"missing wire enum file {rel_path}", file=sys.stderr)
+        bad = True
+        continue
+    variants, _ = parse_enum_variants(src, enum_name)
+    if not variants:
+        print(f"missing enum {enum_name} in {rel_path}", file=sys.stderr)
+        bad = True
+        continue
+    domain_enum_count += len(variants)
+    for v in variants:
+        if not re.search(rf"\b{re.escape(enum_name)}::{re.escape(v)}\b", all_prod):
+            print(f"unhandled wire enum variant in Rust: {enum_name}::{v}", file=sys.stderr)
+            bad = True
+        snake = camel_to_snake(v)
+        if not (re.search(rf'["\']{re.escape(snake)}["\']', all_ui) or re.search(rf'"{re.escape(snake)}"', all_prod)):
+            print(f"unwired wire command variant (never sent by UI or channels): {enum_name}::{v} ({snake})", file=sys.stderr)
+            bad = True
+
+# 4. Key domain/wire structs: every field must be read/accessed outside its struct definition
+checked_field_count = 0
+for rel_path, struct_name in CHECKED_STRUCTS:
+    src = prod_sources.get(rel_path)
+    if src is None:
+        print(f"missing struct file {rel_path}", file=sys.stderr)
+        bad = True
+        continue
+    fields, span = parse_struct_fields(src, struct_name)
+    if not fields:
+        print(f"missing struct {struct_name} in {rel_path}", file=sys.stderr)
+        bad = True
+        continue
+    checked_field_count += len(fields)
+    # Build corpus excluding the struct definition itself
+    other_rust = []
+    for r, t in prod_sources.items():
+        if r == rel_path and span:
+            t = t[: span[0]] + (" " * (span[1] - span[0])) + t[span[1] :]
+        other_rust.append(t)
+    rust_corpus = "\n".join(other_rust)
+    for f_name in fields:
+        rust_read = bool(
+            re.search(rf"\.{re.escape(f_name)}\b", rust_corpus)
+            or re.search(rf"\b{re.escape(struct_name)}\s*\{{[^}}]*\b{re.escape(f_name)}\b[^}}]*\}}\s*(?:=>|=)", rust_corpus)
+        )
+        ui_read = bool(
+            re.search(rf"(?:\.|\[['\"]){re.escape(f_name)}\b", all_ui)
+        )
+        if not (rust_read or ui_read):
+            print(f"unwired struct field (zero non-test readers in Rust or desktop/ui): {struct_name}.{f_name}", file=sys.stderr)
+            bad = True
+
 if bad:
     sys.exit(1)
 
 print(
     f"wiring: ok ({len(targets)} event enums / {total_variants} variants, {len(unwired_events)} allowlisted; "
-    f"{len(kernel_pub_fns)} pub Kernel methods, {len(unwired_kernels)} allowlisted)"
+    f"{len(kernel_pub_fns)} pub Kernel methods, {len(unwired_kernels)} allowlisted; "
+    f"{domain_enum_count} domain/wire enum variants; {checked_field_count} struct fields)"
 )
 PY

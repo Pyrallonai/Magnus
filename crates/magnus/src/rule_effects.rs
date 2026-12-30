@@ -159,7 +159,7 @@ mod tests {
     fn rule(id: &str, effect: Effect, tool: &str, to: &[&str], accepted: bool) -> Rule {
         let to: Vec<String> = to.iter().map(|s| s.to_string()).collect();
         let compiled = crate::rules::compile("alice", "slack", tool, &to, false, effect).unwrap();
-        Rule { id: id.into(), person: "alice".into(), compiled: Some(compiled), words: None, accepted, used: 0 }
+        Rule { id: id.into(), person: "alice".into(), compiled: Some(compiled), words: None, accepted, used: 0, uses: Vec::new() }
     }
 
     /// Block over ask, ask over allow; an unaccepted rule or one that does

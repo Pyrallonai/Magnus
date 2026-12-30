@@ -181,6 +181,10 @@ pub(crate) fn classify_model_reply(kind: RunKind, stop_raw: &str, has_call: bool
 /// Build atomic `DeliverySettled` events for any active delivery leases bound
 /// to `run_id` inside the same checked terminal commit.
 pub(crate) fn build_atomic_settlement_events(s: &crate::state::State, run_id: &str, mark_covered: bool) -> Vec<(String, Ev)> {
+    build_atomic_settlement_events_with_outputs(s, run_id, mark_covered, &[])
+}
+
+pub(crate) fn build_atomic_settlement_events_with_outputs(s: &crate::state::State, run_id: &str, mark_covered: bool, output_refs: &[String]) -> Vec<(String, Ev)> {
     let mut evs = Vec::new();
     let Some(run) = s.runs.get(run_id) else { return evs };
     let mut grouped: BTreeMap<(String, String, u64), Vec<String>> = BTreeMap::new();
@@ -201,7 +205,7 @@ pub(crate) fn build_atomic_settlement_events(s: &crate::state::State, run_id: &s
             Ev::Attention(crate::attention::Change::DeliverySettled { v: 1, owner, claim_id, generation, covered_link_ids, uncovered_link_ids, receipt_kind }),
         ));
     }
-    evs.extend(crate::open_work::branches::branch_completion_events(s, run_id, mark_covered, &[]));
+    evs.extend(crate::open_work::branches::branch_completion_events(s, run_id, mark_covered, output_refs));
     evs
 }
 
@@ -320,7 +324,7 @@ impl Kernel {
                             "kernel".into(),
                             Ev::Completed { run: rid_c.clone(), summary: env.summary.clone(), view: Some(env.deliverable.clone()), spoken: env.spoken.clone() },
                         ));
-                        evs.extend(build_atomic_settlement_events(s, &rid_c, true));
+                        evs.extend(build_atomic_settlement_events_with_outputs(s, &rid_c, true, &env.output_refs));
                         CheckedPlan::Emit(evs, true)
                     })
                     .await?;

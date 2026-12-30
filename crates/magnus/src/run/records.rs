@@ -138,6 +138,8 @@ impl Kernel {
                             blocks_all_branches: !has_sibling_calls,
                         })
                         .await;
+                } else {
+                    self.bind_work_blockers_for_run(&run.person, rid, &item, op_id.clone(), "question", &q, !has_sibling_calls).await;
                 }
                 if has_sibling_calls {
                     // Sibling independent calls exist in this reply: record the question card

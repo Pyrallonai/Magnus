@@ -44,7 +44,7 @@ fn blast_radius_rule_expiration_and_financial_extraction() {
     let mut compiled = compile("alice", "stripe", "stripe__refund", &["customer@acme.example".into()], false, Effect::Allow).unwrap();
     compiled.max_financial_usd = Some(50.0);
     compiled.grace_window_secs = Some(300);
-    compiled.tier = Some(3);
+    compiled.tier = Some(2);
     compiled.expires_at = Some(now + Duration::hours(1));
 
     let mut ledger = crate::rules::Ledger::default();
@@ -222,7 +222,7 @@ async fn grace_window_cancel_is_idempotent_and_revoked_mandate_blocks_dispatch()
     s.k.dispatch_grace_due(now).await;
     let st2 = s.k.read(|st| st.staged.get("st_g2").cloned()).unwrap();
     assert_eq!(st2.resolution, Some(Resolution::Discarded), "revoked mandate must cancel grace item instead of sending");
-    assert_eq!(st2.reservation.as_ref().and_then(|r| r.cancel_reason.as_deref()), Some("mandate_revoked"));
+    assert_eq!(st2.reservation.as_ref().and_then(|r| r.cancel_reason.as_deref()), Some("mandate_narrowed_or_revoked"));
 
     s.done().await;
 }

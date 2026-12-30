@@ -37,12 +37,21 @@ impl Kernel {
     pub fn spend_overview(&self, month: Option<&str>) -> Result<Value, Refusal> {
         let now = Utc::now();
         let m = month.map(String::from).unwrap_or_else(|| month::key(now));
-        if month::bounds(&m).is_none() {
+        let Some((m_start, m_end)) = month::bounds(&m) else {
             return Err((StatusCode::BAD_REQUEST, "a month is YYYY-MM".into()));
-        }
+        };
         // Shared projects' names are their members' (the owner, 2026-11-11),
         // but an older release's spend in one names its project's agent.
-        let (spent, l, names) = self.read(|s| (month::spent(s, &m), s.spend.clone(), s.shared.all().map(|w| (w.id.clone(), w.name.clone())).collect::<BTreeMap<_, _>>()));
+        let (spent, l, names, by_tier_map) = self.read(|s| {
+            let mut tiers: BTreeMap<String, f64> = BTreeMap::new();
+            for r in s.runs.values() {
+                if r.created_at >= m_start && r.created_at < m_end && r.usd > 0.0 {
+                    let tier = r.reasoning().unwrap_or("default");
+                    *tiers.entry(tier.to_string()).or_default() += r.usd;
+                }
+            }
+            (month::spent(s, &m), s.spend.clone(), s.shared.all().map(|w| (w.id.clone(), w.name.clone())).collect::<BTreeMap<_, _>>(), tiers)
+        });
         let mut people = self.people().ids();
         people.extend(spent.by_person.keys().cloned());
         people.extend(l.people_usd.keys().cloned());
@@ -75,6 +84,7 @@ impl Kernel {
             json!({ "id": k, "name": name, "usd": usd })
         });
         let by_model = rows(&spent.by_model, |k, usd| json!({ "id": k, "name": k, "usd": usd }));
+        let by_reasoning_tier = rows(&by_tier_map, |k, usd| json!({ "id": k, "name": format!("Tier: {k}"), "usd": usd }));
         let mut requests: Vec<Value> = l
             .requests
             .values()
@@ -87,7 +97,7 @@ impl Kernel {
             "month": m,
             "limits": { "server_usd": l.server_usd, "default_usd": l.default_usd },
             "total_usd": spent.total_usd, "server_left_usd": server_left,
-            "by_person": by_person, "by_agent": by_agent, "by_model": by_model,
+            "by_person": by_person, "by_agent": by_agent, "by_model": by_model, "by_reasoning_tier": by_reasoning_tier,
             "requests": requests, "alerts": alerts,
         }))
     }

@@ -392,7 +392,21 @@ impl Log {
         if !self.store {
             return Ok(vec![]);
         }
-        let rows = self.readers.get().await?.query("SELECT seq FROM public.content WHERE person = $1 ORDER BY seq", &[&person]).await.context("find a person's content")?;
+        let actor = format!("person:{person}");
+        let rows = self
+            .readers
+            .get()
+            .await?
+            .query(
+                "SELECT c.seq FROM public.content c
+                 LEFT JOIN public.events e USING (seq)
+                 WHERE c.person = $1
+                    OR (e.kind = 'item' AND e.body->>'item_kind' = 'peer_ask' AND (e.actor = $2 OR c.body->'details'->>'asked_by' = $1))
+                 ORDER BY c.seq",
+                &[&person, &actor],
+            )
+            .await
+            .context("find a person's content")?;
         Ok(rows.iter().map(|r| r.get(0)).collect())
     }
 

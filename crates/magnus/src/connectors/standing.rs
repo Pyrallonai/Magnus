@@ -98,6 +98,39 @@ impl Kernel {
         }
     }
 
+    /// Resolve connected people on `app` whose OAuth account email (or primary account email)
+    /// matches `email`, used exclusively to route authenticated Pub/Sub push hints.
+    pub(crate) fn connected_owners_for_email(&self, app: &str, email: &str) -> Vec<String> {
+        let norm = email.trim();
+        if norm.is_empty() {
+            return Vec::new();
+        }
+        let Some(c) = self.connector(app) else {
+            return Vec::new();
+        };
+        let mut owners = Vec::new();
+        for person_id in self.people().ids() {
+            if !self.connected(&c, &person_id) || self.lapsed(&c, &person_id) {
+                continue;
+            }
+            let matches_oauth = self
+                .accounts_of(app, &person_id)
+                .into_iter()
+                .any(|acc| self.stored_sign_in(app, &acc).and_then(|t| t.account).is_some_and(|a| a.trim().eq_ignore_ascii_case(norm)));
+            if matches_oauth {
+                owners.push(person_id);
+            }
+        }
+        if owners.is_empty() {
+            if let Some(pid) = crate::channels::driver::by_email(self, norm) {
+                if self.connected(&c, &pid) && !self.lapsed(&c, &pid) {
+                    owners.push(pid);
+                }
+            }
+        }
+        owners
+    }
+
     /// The bearer token for an app, through exactly this account: none
     /// when it is not signed in, never another account's.
     pub(crate) async fn connector_secret(&self, c: &Connector, account: &AccountRef) -> Result<Option<Secret>> {

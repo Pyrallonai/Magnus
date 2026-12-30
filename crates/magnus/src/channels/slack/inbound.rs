@@ -172,15 +172,22 @@ async fn on_interaction(k: &Arc<Kernel>, v: &Value) -> Result<()> {
 /// as the app decides it.
 async fn press(k: &Arc<Kernel>, slack: &Slack, install: &Install, v: &Value) -> Result<()> {
     let Some(a) = v["actions"].as_array().and_then(|a| a.first()) else { return Ok(()) };
-    let decision = match s(a, "/action_id") {
-        APPROVE_ACTION => "approve",
-        REJECT_ACTION => "reject",
+    let action_id = s(a, "/action_id");
+    let raw_val = s(a, "/value");
+    let (item, decision): (&str, &str) = match action_id {
+        APPROVE_ACTION => (raw_val, "approve"),
+        REJECT_ACTION => (raw_val, "reject"),
+        other if other.starts_with("magnus_act_") => {
+            let Some((it, act)) = raw_val.split_once('|') else { return Ok(()) };
+            (it, act)
+        }
         _ => return Ok(()),
     };
-    let item = s(a, "/value");
     let user = s(v, "/user/id");
     let channel = [s(v, "/container/channel_id"), s(v, "/channel/id")].into_iter().find(|c| !c.is_empty()).unwrap_or_default();
     let message = [s(v, "/container/message_ts"), s(v, "/message/ts")].into_iter().find(|m| !m.is_empty()).unwrap_or_default();
+    let trigger_id = s(v, "/trigger_id");
+    let cmd_id = (!trigger_id.is_empty()).then(|| format!("slack:{trigger_id}"));
     let token = install.bot_token.as_str();
     let Some(b) = k.read(|s| s.channels.bound(CHANNEL, &account(&install.workspace, user)).cloned()) else {
         return slack.web.whisper(token, channel, user, "This Slack account is not linked to Magnus.", None).await;
@@ -188,11 +195,11 @@ async fn press(k: &Arc<Kernel>, slack: &Slack, install: &Install, v: &Value) -> 
     let Some(sent) = turn::may_decide(k, CHANNEL, &b, item, Some((channel, message))) else {
         return slack.web.whisper(token, channel, user, "This is not an ask of yours.", None).await;
     };
-    let note = turn::decide(k, CHANNEL, &b, item, decision).await?;
+    let note = turn::decide_action(k, CHANNEL, &b, item, decision, cmd_id).await?;
     let to = Binding { chat: sent.chat.clone(), ..b };
     deliver::settle_one(k, slack, &to, item, &sent.message).await?;
     // The edited message shows a decision; anything else is said beside it.
-    if !matches!(note.as_str(), "Approved." | "Rejected.") {
+    if !matches!(note.as_str(), "Approved." | "Rejected." | "Answered." | "Allowed and saved as standing rule." | "Cancelled scheduled send." | "Sent now.") {
         slack.web.whisper(token, channel, user, &note, None).await?;
     }
     Ok(())

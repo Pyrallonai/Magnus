@@ -371,6 +371,12 @@ impl Kernel {
                     consider(p.at);
                 }
             }
+            if let Some(t) = s.staged.next_grace_due() {
+                consider(t);
+            }
+            if let Some(t) = crate::shared::peer_handoff::next_peer_ask_deadline(s) {
+                consider(t);
+            }
             next
         });
         match earliest {

@@ -178,10 +178,18 @@ const BriefingCard = (() => {
       const stId = gradBtn.dataset.id || "";
       const scope = gradBtn.dataset.scope || "recipient";
       const graceSecs = Number(gradBtn.dataset.graceSecs || "300");
+      const graduatedDestination = gradBtn.dataset.destination || "";
       gradBtn.disabled = true;
       try {
-        await Server.staged.resolve(stId, { outcome: "sent", scope, grace_window_secs: graceSecs });
-        if (typeof toast === "function") toast("Sent and saved standing rule with undo window.");
+        const res = await Server.staged.resolve(stId, {
+          outcome: "sent",
+          scope,
+          grace_window_secs: graceSecs,
+          ...(graduatedDestination ? { graduated_destination: graduatedDestination } : {}),
+        });
+        if (typeof toast === "function") {
+          toast(res?.grant_id ? "Sent and saved standing rule with undo window." : (res?.executed ? "Draft sent." : "Draft resolved."));
+        }
         if (typeof refresh === "function") await refresh();
         if (after) await after();
       } catch (err) {

@@ -19,6 +19,10 @@ pub struct ArtifactVerification {
     pub formula_errors: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub formula_error_cells: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub page_render_ok: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_readback_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub checks: Vec<String>,
 }
@@ -44,6 +48,7 @@ pub fn verify_body(body: &Body) -> ArtifactVerification {
     let mut formula_errors = 0usize;
     let mut formula_error_cells = Vec::new();
     let mut item_count = 0usize;
+    let mut page_render_ok: Option<bool> = None;
     let mut ok = byte_len > 0;
 
     if byte_len == 0 {
@@ -55,6 +60,12 @@ pub fn verify_body(body: &Body) -> ArtifactVerification {
             if let Some(book) = xlsx::read(bytes) {
                 item_count = book.sheets.len();
                 checks.push(format!("sheets:{item_count}"));
+                let non_empty_cells = book.sheets.iter().any(|s| s.rows.iter().any(|r| r.iter().any(|c| !c.v.is_empty() || !c.shown.is_empty())));
+                page_render_ok = Some(item_count > 0 && non_empty_cells);
+                if page_render_ok == Some(false) {
+                    ok = false;
+                    checks.push("empty_workbook".into());
+                }
                 match xlsx::computed(&book) {
                     Ok(eval) => {
                         for sheet in &eval.sheets {
@@ -83,6 +94,7 @@ pub fn verify_body(body: &Body) -> ArtifactVerification {
                 }
             } else {
                 ok = false;
+                page_render_ok = Some(false);
                 checks.push("xlsx_parse_failed".into());
             }
         }
@@ -92,9 +104,22 @@ pub fn verify_body(body: &Body) -> ArtifactVerification {
                 if let Some(doc) = super::ooxml::word::read(bytes) {
                     item_count = doc.blocks.len();
                     checks.push(format!("blocks:{item_count}"));
+                    let renderable = item_count > 0;
+                    page_render_ok = Some(renderable);
+                    if !renderable {
+                        ok = false;
+                        checks.push("empty_docx_blocks".into());
+                    } else {
+                        checks.push("page_render_ok".into());
+                    }
+                } else {
+                    ok = false;
+                    page_render_ok = Some(false);
+                    checks.push("docx_parse_failed".into());
                 }
             } else {
                 ok = false;
+                page_render_ok = Some(false);
                 checks.push("invalid_docx_zip".into());
             }
         }
@@ -104,19 +129,44 @@ pub fn verify_body(body: &Body) -> ArtifactVerification {
                 if let Some(deck) = super::ooxml::pptx_read::read(bytes) {
                     item_count = deck.slides.len();
                     checks.push(format!("slides:{item_count}"));
+                    let renderable = item_count > 0;
+                    page_render_ok = Some(renderable);
+                    if !renderable {
+                        ok = false;
+                        checks.push("empty_pptx_slides".into());
+                    } else {
+                        checks.push("page_render_ok".into());
+                    }
+                } else {
+                    ok = false;
+                    page_render_ok = Some(false);
+                    checks.push("pptx_parse_failed".into());
                 }
             } else {
                 ok = false;
+                page_render_ok = Some(false);
                 checks.push("invalid_pptx_zip".into());
             }
         }
         Format::Pdf => {
             if bytes.starts_with(b"%PDF-") {
                 checks.push("pdf_header_ok".into());
-                item_count = bytes.windows(6).filter(|w| *w == b"/Page\n" || *w == b"/Page ").count().max(1);
-                checks.push(format!("pages:{item_count}"));
+                let page_tags = bytes.windows(6).filter(|w| *w == b"/Page\n" || *w == b"/Page " || *w == b"/Page/" || *w == b"/Page>").count();
+                let has_eof = bytes.windows(5).any(|w| w == b"%%EOF");
+                let structured_ok = super::pdf::read(bytes).is_some_and(|d| !d.blocks.is_empty());
+                let renderable = structured_ok || (page_tags > 0 && has_eof);
+                item_count = if renderable { page_tags.max(1) } else { 0 };
+                page_render_ok = Some(renderable);
+                if renderable {
+                    checks.push(format!("pages:{item_count}"));
+                    checks.push("page_render_ok".into());
+                } else {
+                    ok = false;
+                    checks.push("unrenderable_pdf_pages".into());
+                }
             } else {
                 ok = false;
+                page_render_ok = Some(false);
                 checks.push("invalid_pdf_header".into());
             }
         }
@@ -124,14 +174,16 @@ pub fn verify_body(body: &Body) -> ArtifactVerification {
             if let Ok(text) = std::str::from_utf8(bytes) {
                 item_count = text.lines().count();
                 checks.push("utf8_ok".into());
+                page_render_ok = Some(!text.trim().is_empty());
             } else if format.is_text() {
                 ok = false;
+                page_render_ok = Some(false);
                 checks.push("invalid_utf8".into());
             }
         }
     }
 
-    ArtifactVerification { ok, format: format.ext().to_string(), byte_len, item_count, formula_errors, formula_error_cells, checks }
+    ArtifactVerification { ok, format: format.ext().to_string(), byte_len, item_count, formula_errors, formula_error_cells, page_render_ok, provider_readback_id: None, checks }
 }
 
 impl ArtifactVerification {
@@ -159,11 +211,20 @@ mod tests {
         assert!(vc.ok, "{vc:?}");
         assert_eq!(vc.formula_errors, 0);
         assert_eq!(vc.item_count, 1);
+        assert_eq!(vc.page_render_ok, Some(true));
 
         let broken = written(Format::Xlsx, "Broken", &json!({ "sheets": [{ "name": "S1", "rows": [["Val"], ["=1/0"]] }] })).expect("broken xlsx");
         let vb = verify_body(&broken);
         assert!(!vb.ok, "{vb:?}");
         assert_eq!(vb.formula_errors, 1);
         assert!(!vb.formula_error_cells.is_empty());
+
+        let pdf = written(Format::Pdf, "Report", &json!({ "blocks": [{ "type": "para", "runs": [{ "text": "Hello" }] }] })).expect("clean pdf");
+        let vp = verify_body(&pdf);
+        assert!(vp.ok && vp.page_render_ok == Some(true), "{vp:?}");
+
+        let stub_pdf = Body::of_file(Format::Pdf, b"%PDF-1.4\nbinary-body".to_vec());
+        let vs = verify_body(&stub_pdf);
+        assert!(!vs.ok && vs.page_render_ok == Some(false), "{vs:?}");
     }
 }

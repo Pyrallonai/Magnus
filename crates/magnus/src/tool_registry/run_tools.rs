@@ -267,9 +267,12 @@ pub(super) static DECLS: &[Decl] = &[
                 "branch_id": { "type": "string" },
                 "label": { "type": "string" },
                 "prompt": { "type": "string" },
+                "task_id": { "type": "string" },
+                "run_id": { "type": "string" },
                 "tools": { "type": "array", "items": { "type": "string" } },
                 "budget_usd": { "type": "number" },
                 "max_lineage_usd": { "type": "number" },
+                "quiet": { "type": "boolean" },
                 "reason": { "type": "string" }
             }),
             &["action"],
@@ -281,6 +284,7 @@ pub(super) static DECLS: &[Decl] = &[
             json!({
                 "action": { "type": "string", "enum": ["read", "register", "amend", "cancel"] },
                 "work_id": { "type": "string" },
+                "branch_id": { "type": "string" },
                 "wait_id": { "type": "string" },
                 "source": {
                     "type": "object",
@@ -424,6 +428,10 @@ pub(super) static DECLS: &[Decl] = &[
     .doing(BROWSING)
     .web(WebRead::OpenPage),
     Decl::tool("browser_downloads", BROWSE, Exec::Core(Op::Browser), BROWSER, |_| obj(json!({}), &[])).doing(BROWSING).web(WebRead::OpenPage),
+    Decl::tool("browser_upload", BROWSE_ACT, Exec::Core(Op::Browser), BROWSER, |_| {
+        obj(json!({ "target": target(), "path": { "type": "string" } }), &["target", "path"])
+    })
+    .doing(BROWSING),
     // As a person's signed-in identity: never a shared thread's.
     Decl::tool("browser_as_navigate", AS_READ, Exec::Core(Op::Browser), COMPUTER, |_| as_identity(json!({ "url": { "type": "string" } }), &["url"])).doing(BROWSING),
     Decl::tool("browser_as_snapshot", AS_READ, Exec::Core(Op::Browser), COMPUTER, |_| as_identity(json!({}), &[])).doing(BROWSING),
@@ -450,11 +458,20 @@ pub(super) static DECLS: &[Decl] = &[
     })
     .doing(BROWSING),
     Decl::tool("browser_sign_in", mine("browser", Risk::ReversibleWrite), Exec::Core(Op::Browser), COMPUTER, |_| {
-        obj(json!({ "identity": { "type": "string", "description": "the identity's id" }, "username_field": target(), "password_field": target() }), &["identity", "password_field"])
+        obj(
+            json!({
+                "identity": { "type": "string", "description": "the identity's id" },
+                "username_field": target(),
+                "password_field": target(),
+                "totp_field": target()
+            }),
+            &["identity"],
+        )
     })
     .doing("Signing in"),
     Decl::tool(crate::computer::REQUEST_TOOL, mine("computer", Risk::Read), Exec::Core(Op::Computer), COMPUTER, crate::computer::request_schema).doing(COMPUTER_WORDS),
     Decl::tool(crate::computer::EXEC_TOOL, Class::new("computer", Risk::Sandbox, Label::UNTRUSTED, Audience::Private), Exec::Core(Op::Computer), COMPUTER, crate::computer::exec_schema).doing(COMPUTER_WORDS),
+    Decl::tool(crate::computer::SKILL_TOOL, Class::new("computer", Risk::Sandbox, Label::UNTRUSTED, Audience::Private), Exec::Core(Op::Computer), SCREEN, crate::computer::skill_schema).doing(COMPUTER_WORDS),
     Decl::tool(crate::computer::INSTALL_TOOL, mine("computer", Risk::ReversibleWrite), Exec::Core(Op::Computer), COMPUTER, crate::computer::install_schema).doing(COMPUTER_WORDS),
     Decl::tool("add_computer_destination", Class::new("computer", Risk::ReversibleWrite, Label::PRINCIPAL, Audience::Public), Exec::Core(Op::Side), COMPUTER, |_| {
         obj(json!({ "host": { "type": "string" } }), &["host"])

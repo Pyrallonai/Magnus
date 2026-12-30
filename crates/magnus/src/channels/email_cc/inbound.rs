@@ -56,6 +56,15 @@ fn extract_body_text(mail: &InboundEmail) -> String {
     combined.chars().take(auth::MAX_TEXT_CHARS).collect()
 }
 
+fn is_forwarded_mail(mail: &InboundEmail, extracted_text: &str) -> bool {
+    let sub = mail.subject.trim().to_ascii_lowercase();
+    if sub.starts_with("fwd:") || sub.starts_with("fw:") || sub.starts_with("[fwd:") || sub.starts_with("[fw:") {
+        return true;
+    }
+    let low = extracted_text.to_ascii_lowercase();
+    low.contains("---------- forwarded message") || low.contains("begin forwarded message:") || low.contains("-----original message-----")
+}
+
 fn decode_uploads(mail: &InboundEmail) -> Result<Vec<Upload>, String> {
     let mut out = Vec::new();
     for att in mail.attachments.iter().take(auth::MAX_ATTACHMENTS) {
@@ -132,7 +141,8 @@ async fn inbound_webhook(State(k): K, headers: HeaderMap, body: Bytes) -> Respon
     }
 
     if verified.other_recipients.is_empty() {
-        match intake::take(&k, CHANNEL, &person, Incoming { text, from_others: false, uploads }).await {
+        let from_others = is_forwarded_mail(&mail, &text);
+        match intake::take(&k, CHANNEL, &person, Incoming { text, from_others, uploads }).await {
             Ok(Ok(_)) => {}
             Ok(Err(refused)) => tracing::info!("email_cc: direct email from {} refused: {}", person.id, refused.words()),
             Err(e) => tracing::warn!("email_cc: failed taking direct email from {}: {e:#}", person.id),
@@ -157,12 +167,23 @@ async fn inbound_webhook(State(k): K, headers: HeaderMap, body: Bytes) -> Respon
             return StatusCode::OK.into_response();
         }
     };
+    let root_thread = mail
+        .headers
+        .iter()
+        .find(|(hk, _)| hk.eq_ignore_ascii_case("in-reply-to"))
+        .map(|(_, hv)| hv.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| verified.message_id.clone());
+    let task_id = ready.task.clone();
+    let chat_addr = binding.chat.clone();
     let asked =
-        Change::Asked { person: person.id.clone(), channel: CHANNEL.into(), task: ready.task.clone(), workspace: "mail".into(), chat: binding.chat, thread: verified.message_id };
+        Change::Asked { person: person.id.clone(), channel: CHANNEL.into(), task: task_id.clone(), workspace: "mail".into(), chat: binding.chat, thread: root_thread.clone() };
     let by = ready.by().to_string();
     ready.after(&by, Ev::Channel(asked));
     if let Err(e) = k.go(ready).await {
         tracing::warn!("email_cc: failed starting CC task: {e:#}");
+    } else if !root_thread.is_empty() {
+        let _ = k.bind_channel_origin_to_work(&person.id, CHANNEL, Some("mail"), Some(&chat_addr), &root_thread, &task_id).await;
     }
     StatusCode::OK.into_response()
 }

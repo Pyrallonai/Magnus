@@ -66,11 +66,15 @@ pub fn step(want: bool, have: Option<&Sub>, failed: Option<DateTime<Utc>>, base:
 /// catalog app as the catalog has it (an app of the same name pointing
 /// elsewhere holds some other token), with something watched.
 pub fn kinds_of(c: &Connector) -> Vec<(Option<&'static str>, Kind)> {
+    kinds_of_with_gmail(c, None)
+}
+
+pub fn kinds_of_with_gmail(c: &Connector, gmail_topic: Option<&str>) -> Vec<(Option<&'static str>, Kind)> {
     let from_catalog = crate::catalog::manifests().iter().any(|m| m.id == c.name && m.endpoint == c.url);
     if !from_catalog || c.watch.is_empty() {
         return vec![];
     }
-    provider::kinds(&c.name)
+    provider::kinds_with_gmail_topic(&c.name, gmail_topic)
 }
 
 fn http() -> anyhow::Result<reqwest::Client> {
@@ -110,7 +114,7 @@ impl PushSubsGate {
 impl Kernel {
     /// Whether Magnus subscribes to the app's notifications by itself here.
     pub fn push_automatic(&self, c: &Connector) -> bool {
-        self.cfg.server.public_url.is_some() && !kinds_of(c).is_empty()
+        self.cfg.server.public_url.is_some() && !kinds_of_with_gmail(c, self.cfg.server.gmail_watch_topic.as_deref()).is_empty()
     }
 
     /// How an app's instant updates come, for its page: `automatic`
@@ -145,8 +149,9 @@ impl Kernel {
     /// Everyone's subscriptions, one step each.
     pub async fn reconcile_push_subs(&self, ep: &Endpoints, now: DateTime<Utc>) {
         let base = self.cfg.server.public_url.as_ref().map(|u| u.as_str().to_string());
+        let gmail_topic = self.cfg.server.gmail_watch_topic.clone();
         let apps: Vec<(Connector, Option<&'static str>, Kind)> =
-            self.connectors().into_iter().flat_map(|c| kinds_of(&c).into_iter().map(move |(ch, k)| (c.clone(), ch, k))).collect();
+            self.connectors().into_iter().flat_map(|c| kinds_of_with_gmail(&c, gmail_topic.as_deref()).into_iter().map(move |(ch, k)| (c.clone(), ch, k))).collect();
         let people = self.people().ids();
         for (c, ch, kind) in &apps {
             for person in &people {
@@ -246,7 +251,7 @@ impl Kernel {
     pub(crate) async fn unsubscribe_push(&self, app: &str, account: &AccountRef) {
         let Some(c) = self.connector(app) else { return };
         let Some(person) = account.person() else { return };
-        for (ch, kind) in kinds_of(&c) {
+        for (ch, kind) in kinds_of_with_gmail(&c, self.cfg.server.gmail_watch_topic.as_deref()) {
             if let Some(have) = self.read(|s| s.push.sub(person, app, ch)) {
                 self.push_sub_step(&Endpoints::default(), &c, ch, &kind, account, Step::Remove, Some(have), "", chrono::Utc::now()).await;
             }

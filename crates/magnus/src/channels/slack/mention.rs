@@ -102,11 +102,19 @@ pub async fn asked(k: &Arc<Kernel>, slack: &Slack, install: &Install, e: &Value)
             return slack.web.whisper(token, channel, user, intake::NOT_TAKEN, None).await;
         }
     };
-    let asked =
-        Change::Asked { person: b.person.clone(), channel: CHANNEL.into(), task: ready.task.clone(), workspace: install.workspace.clone(), chat: channel.into(), thread: root };
+    let task_id = ready.task.clone();
+    let asked = Change::Asked {
+        person: b.person.clone(),
+        channel: CHANNEL.into(),
+        task: task_id.clone(),
+        workspace: install.workspace.clone(),
+        chat: channel.into(),
+        thread: root.clone(),
+    };
     let by = ready.by().to_string();
     ready.after(&by, Ev::Channel(asked));
     k.go(ready).await?;
+    let _ = k.bind_channel_origin_to_work(&b.person, CHANNEL, Some(&install.workspace), Some(channel), &root, &task_id).await;
     Ok(())
 }
 

@@ -5,6 +5,7 @@
 mod access;
 mod agent_tools;
 mod apps;
+pub(crate) mod browser_files;
 mod change;
 mod client;
 mod deliver;
@@ -25,6 +26,7 @@ mod leftovers;
 mod lifecycle;
 mod made;
 mod one;
+pub(crate) mod totp;
 pub(crate) use made::{make_for_person, tell_server};
 mod routes;
 mod service;
@@ -54,6 +56,7 @@ pub(crate) use halt::Reach;
 pub(crate) use identity::identity_secret_names;
 pub use routes::router;
 pub use service::schedule;
+pub(crate) use skills::{skill_schema, SKILL_TOOL};
 
 use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
@@ -223,21 +226,31 @@ pub struct Ledger {
     next_in_queue: u64,
     /// Each time a person took control: its cause and the runs it stopped.
     takeovers: Vec<(Option<String>, Vec<String>)>,
+    /// Timed takeover sessions `(computer_id, runs, started_at, ended_at)`.
+    takeover_windows: Vec<TakeoverWindow>,
     /// Every computer the log deleted: computerd must keep none of them.
     deleted: BTreeSet<String>,
 }
+
+pub type TakeoverWindow = (String, Vec<String>, DateTime<Utc>, Option<DateTime<Utc>>);
 
 /// A person's computer is not forgotten with them here: the erasure
 /// deleted it before, by the usual deletion, whose `Killed` forgets it
 /// (`one.rs`, `delete_computers_of`), and the takeovers name runs, not
 /// people.
 impl crate::forget::Forget for Ledger {
-    fn forget(&mut self, _: &crate::forget::Erased) {}
+    fn forget(&mut self, who: &crate::forget::Erased) {
+        self.takeover_windows.retain(|(_, runs, _, _)| !runs.iter().any(|r| who.runs.contains(r)));
+    }
 }
 
 impl Ledger {
     pub fn takeovers(&self) -> &[(Option<String>, Vec<String>)] {
         &self.takeovers
+    }
+
+    pub fn takeover_windows(&self) -> &[TakeoverWindow] {
+        &self.takeover_windows
     }
 
     pub fn get(&self, id: &str) -> Option<&Computer> {

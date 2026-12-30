@@ -529,16 +529,27 @@ fn handle(req: GuestRequest) -> Value {
 }
 
 /// Starts the desktop (the image's `magnus-desktop`, sandbox/desktop) and
-/// its VNC server, listening on loopback only, once.
+/// its VNC server on the requested takeover display (`:0` by default, or an
+/// active virtual display `:10..:25` written to `/tmp/magnus-takeover-display`),
+/// listening on loopback only.
 fn start_display() {
-    let _ = std::process::Command::new("sh").arg("-c").arg(DISPLAY_SCRIPT).status();
+    let target_num =
+        std::fs::read_to_string("/tmp/magnus-takeover-display").ok().and_then(|s| display_pool::parse_display(s.trim()).ok()).unwrap_or(display_pool::FOREGROUND_DISPLAY_NUM);
+    let script = if target_num == display_pool::FOREGROUND_DISPLAY_NUM {
+        DISPLAY_SCRIPT.to_string()
+    } else {
+        format!(
+            "magnus-desktop virtual-start :{target_num} >/dev/null 2>&1; pgrep -f 'x11vnc -display :{target_num} ' >/dev/null || (pkill -x x11vnc >/dev/null 2>&1 || true; x11vnc -display :{target_num} -rfbport 5901 -localhost -nopw -forever -shared -bg -o /tmp/x11vnc.log >/dev/null 2>&1)"
+        )
+    };
+    let _ = std::process::Command::new("sh").arg("-c").arg(script).status();
 }
 
 /// The X server's damage reports tell x11vnc at once what changed; without
 /// them it finds changes by scanning the screen a few lines at a time. The
 /// desktop has no compositor (sandbox/desktop/xfconf/xfwm4.xml), so the
 /// reports are exact.
-const DISPLAY_SCRIPT: &str = "export DISPLAY=:0; magnus-desktop start >/dev/null 2>&1; pgrep -x x11vnc >/dev/null || x11vnc -display :0 -rfbport 5901 -localhost -nopw -forever -shared -bg -o /tmp/x11vnc.log >/dev/null 2>&1";
+const DISPLAY_SCRIPT: &str = "export DISPLAY=:0; magnus-desktop start >/dev/null 2>&1; pgrep -f 'x11vnc -display :0 ' >/dev/null || (pkill -x x11vnc >/dev/null 2>&1 || true; x11vnc -display :0 -rfbport 5901 -localhost -nopw -forever -shared -bg -o /tmp/x11vnc.log >/dev/null 2>&1)";
 
 fn connect_vnc() -> Option<std::net::TcpStream> {
     (0..VNC_CONNECT_TRIES).find_map(|_| {

@@ -15,6 +15,7 @@ pub(crate) mod ooxml;
 mod page;
 pub(crate) mod pdf;
 mod pictures;
+mod readback;
 mod redo;
 mod routes;
 mod store;
@@ -293,6 +294,8 @@ pub enum Change {
         /// Where private data in it came from (a run's `private_from`).
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sources: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verification: Option<verify::ArtifactVerification>,
         at: DateTime<Utc>,
     },
     /// Version `version`, made on `base`. A title is set only when it changed.
@@ -315,6 +318,8 @@ pub enum Change {
         label: Label,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         sources: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        verification: Option<verify::ArtifactVerification>,
         at: DateTime<Utc>,
     },
     Deleted {
@@ -328,6 +333,14 @@ pub enum Change {
         id: String,
         workspace: String,
         person: String,
+        at: DateTime<Utc>,
+    },
+    /// The provider was read back after an action that delivered it and
+    /// holds it under `provider_readback_id` (`readback`).
+    ProviderConfirmed {
+        id: String,
+        person: String,
+        provider_readback_id: String,
         at: DateTime<Utc>,
     },
 }
@@ -344,6 +357,8 @@ pub struct Mark {
     pub by: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<verify::ArtifactVerification>,
     pub at: DateTime<Utc>,
 }
 
@@ -360,6 +375,8 @@ pub struct Artifact {
     pub body: Body,
     /// The head: the last version's number. The first is 1.
     pub version: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub verification: Option<verify::ArtifactVerification>,
     pub made: DateTime<Utc>,
     pub changed: DateTime<Utc>,
     #[serde(skip)]
@@ -390,9 +407,10 @@ pub struct Ledger {
 impl Ledger {
     pub fn apply(&mut self, c: &Change, seq: i64) {
         match c {
-            Change::Made { id, person, kind, title, text, format, file, run, label, sources, at } => {
+            Change::Made { id, person, kind, title, text, format, file, run, label, sources, verification, at } => {
                 let body = Body::of_change(*format, file, text, title);
-                let mark = Mark { number: 1, base: 0, seq, by: person.clone(), run: run.clone(), at: *at };
+                let verif = verification.clone().or_else(|| (!body.bytes().is_empty()).then(|| verify::verify_body(&body)));
+                let mark = Mark { number: 1, base: 0, seq, by: person.clone(), run: run.clone(), verification: verif.clone(), at: *at };
                 let a = Artifact {
                     id: id.clone(),
                     person: person.clone(),
@@ -401,6 +419,7 @@ impl Ledger {
                     format: body.format(),
                     body,
                     version: 1,
+                    verification: verif,
                     made: *at,
                     changed: *at,
                     versions: vec![mark],
@@ -410,12 +429,15 @@ impl Ledger {
                 };
                 self.by_id.insert(id.clone(), a);
             }
-            Change::Edited { id, person, version, base, title, text, format, file, run, label, sources, at } => {
+            Change::Edited { id, person, version, base, title, text, format, file, run, label, sources, verification, at } => {
                 let Some(a) = self.by_id.get_mut(id) else { return };
                 a.label = a.label.join(*label);
                 a.sources.extend(sources.iter().cloned());
-                a.versions.push(Mark { number: *version, base: *base, seq, by: person.clone(), run: run.clone(), at: *at });
+                a.versions.push(Mark { number: *version, base: *base, seq, by: person.clone(), run: run.clone(), verification: verification.clone(), at: *at });
                 a.version = *version;
+                if verification.is_some() {
+                    a.verification = verification.clone();
+                }
                 a.changed = *at;
                 if let Some(t) = title {
                     a.title = t.clone();
@@ -424,6 +446,9 @@ impl Ledger {
                     return;
                 }
                 let body = Body::of_change(*format, file, text, title.as_deref().unwrap_or(&a.title));
+                if a.verification.is_none() && !body.bytes().is_empty() {
+                    a.verification = Some(verify::verify_body(&body));
+                }
                 a.format = body.format();
                 a.body = body;
             }
@@ -433,6 +458,16 @@ impl Ledger {
             Change::Shared { id, workspace, .. } => {
                 if let Some(a) = self.by_id.get_mut(id) {
                     a.shared.insert(workspace.clone());
+                }
+            }
+            Change::ProviderConfirmed { id, provider_readback_id, .. } => {
+                let Some(a) = self.by_id.get_mut(id) else { return };
+                let confirm = |v: &mut Option<verify::ArtifactVerification>, body: &Body| {
+                    v.get_or_insert_with(|| verify::verify_body(body)).provider_readback_id = Some(provider_readback_id.clone());
+                };
+                confirm(&mut a.verification, &a.body);
+                if let Some(m) = a.versions.last_mut() {
+                    confirm(&mut m.verification, &a.body);
                 }
             }
         }

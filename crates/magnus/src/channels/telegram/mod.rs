@@ -140,7 +140,25 @@ impl Outbound for Telegram {
 
     async fn ask(&self, to: &Binding, ask: &Ask) -> anyhow::Result<String> {
         let mut buttons = vec![];
-        if ask.decide {
+        if !ask.actions.is_empty() {
+            for act in &ask.actions {
+                let cb = match act.action.as_str() {
+                    "approve" => Some(format!("{}{}", inbound::APPROVE, ask.item)),
+                    "reject" => Some(format!("{}{}", inbound::REJECT, ask.item)),
+                    "always" => Some(format!("pw:{}", ask.item)),
+                    "answer" => Some(format!("pa:{}", ask.item)),
+                    "decline" => Some(format!("pd:{}", ask.item)),
+                    other => other
+                        .strip_prefix("grace_cancel:")
+                        .map(|r| format!("gc:{r}:{}", ask.item))
+                        .or_else(|| other.strip_prefix("grace_send_now:").map(|r| format!("gs:{r}:{}", ask.item)))
+                        .or_else(|| other.strip_prefix("opt:").map(|idx| format!("op:{idx}:{}", ask.item))),
+                };
+                if let Some(callback_data) = cb.filter(|c| c.len() <= 64) {
+                    buttons.push(Button { text: act.label.clone(), callback_data: Some(callback_data), url: None });
+                }
+            }
+        } else if ask.decide {
             buttons.push(Button { text: "Approve".into(), callback_data: Some(format!("{}{}", inbound::APPROVE, ask.item)), url: None });
             buttons.push(Button { text: "Reject".into(), callback_data: Some(format!("{}{}", inbound::REJECT, ask.item)), url: None });
         }

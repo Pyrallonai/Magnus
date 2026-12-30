@@ -197,7 +197,7 @@ pub fn handshake(query: &HashMap<String, String>, body: &[u8]) -> Option<String>
 
 impl Kernel {
     /// The key every push address is signed with, made on first use.
-    fn push_key(&self) -> anyhow::Result<Vec<u8>> {
+    pub(crate) fn push_key(&self) -> anyhow::Result<Vec<u8>> {
         static MAKING: std::sync::Mutex<()> = std::sync::Mutex::new(());
         let _g = MAKING.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = self.vault.get(PUSH_KEY_SECRET)? {
@@ -265,12 +265,50 @@ impl Kernel {
         let enc = |s: &str| url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>();
         Ok(format!("/v1/push/{}/{}/{}", enc(app), enc(person), token(&self.push_key()?, person, app)))
     }
+
+    /// The server's authenticated Google Cloud Pub/Sub push path for Gmail `users.watch`.
+    pub(crate) fn google_pubsub_path(&self) -> anyhow::Result<String> {
+        Ok(format!("/v1/push/google-pubsub/{}", pubsub_token(&self.push_key()?)))
+    }
+}
+
+/// HMAC token authenticating the Google Cloud Pub/Sub push subscription endpoint.
+pub fn pubsub_token(key: &[u8]) -> String {
+    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    hex::encode(ring::hmac::sign(&k, b"magnus push\ngoogle-pubsub").as_ref())
+}
+
+/// Constant-time verification of the Google Cloud Pub/Sub push endpoint token.
+pub fn verify_pubsub(key: &[u8], given: &str) -> bool {
+    let Ok(tag) = hex::decode(given) else { return false };
+    let k = ring::hmac::Key::new(ring::hmac::HMAC_SHA256, key);
+    ring::hmac::verify(&k, b"magnus push\ngoogle-pubsub", &tag).is_ok()
+}
+
+/// Extract `emailAddress` from a Google Cloud Pub/Sub Gmail push envelope
+/// (`{"message":{"data":"<base64 json>"}}`). Nothing in the payload reaches a
+/// model; only the account email hint is used to wake that owner's Google watch.
+pub fn parse_google_pubsub_email(body: &[u8]) -> Option<String> {
+    use base64::Engine as _;
+    let outer: Value = serde_json::from_slice(body).ok()?;
+    let data_b64 = outer.get("message")?.get("data")?.as_str()?.trim();
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(data_b64)
+        .or_else(|_| base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(data_b64))
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(data_b64))
+        .ok()?;
+    let inner: Value = serde_json::from_slice(&decoded).ok()?;
+    let email = inner.get("emailAddress")?.as_str()?.trim();
+    (!email.is_empty() && email.contains('@') && email.len() <= 320).then(|| email.to_string())
 }
 
 type K = State<Arc<Kernel>>;
 
 pub fn router() -> Router<Arc<Kernel>> {
-    Router::new().route("/v1/push/{app}/{person}/{token}", post(receive).layer(DefaultBodyLimit::max(PUSH_BODY_MAX_BYTES))).route("/v1/connectors/{name}/push", get(address))
+    Router::new()
+        .route("/v1/push/{app}/{person}/{token}", post(receive).layer(DefaultBodyLimit::max(PUSH_BODY_MAX_BYTES)))
+        .route("/v1/push/google-pubsub/{token}", post(receive_google_pubsub).layer(DefaultBodyLimit::max(PUSH_BODY_MAX_BYTES)))
+        .route("/v1/connectors/{name}/push", get(address))
 }
 
 /// An app's push. No session: the address is the credential. A wrong
@@ -294,6 +332,28 @@ async fn receive(State(k): K, Path((app, person, given)): Path<(String, String, 
     }
 }
 
+/// Google Cloud Pub/Sub push delivery for Gmail `users.watch`. Authenticated by
+/// HMAC token; resolves `emailAddress` strictly as a non-model hint to trigger
+/// an authenticated native Google sync for matching connected owner(s).
+async fn receive_google_pubsub(State(k): K, Path(given): Path<String>, body: Bytes) -> Response {
+    let key = match k.push_key() {
+        Ok(key) => key,
+        Err(_) => return err(StatusCode::SERVICE_UNAVAILABLE, "the server cannot take pushes now"),
+    };
+    if !verify_pubsub(&key, &given) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Some(email) = parse_google_pubsub_email(&body) else {
+        // Acknowledge malformed/non-Gmail Pub/Sub messages with 204 so Pub/Sub does not infinitely redeliver noise.
+        return StatusCode::NO_CONTENT.into_response();
+    };
+    let now = Utc::now();
+    for owner in k.connected_owners_for_email("google", &email) {
+        let _ = k.pushed(&owner, "google", now).await;
+    }
+    StatusCode::ACCEPTED.into_response()
+}
+
 /// The person's push address for an app they use, to give the app as its
 /// notification address. Only apps with something watched have one. `url`
 /// is the whole address on the server's public address, and null when it
@@ -307,8 +367,11 @@ async fn address(State(k): K, Caller(p): Caller, Path(name): Path<String>) -> Re
     match k.push_path(&p.id, &c.name) {
         Ok(path) => {
             let url = k.cfg.server.public_url.as_ref().map(|u| u.join(&path));
+            let pubsub_url = (c.name == "google" && k.cfg.server.gmail_watch_topic.is_some())
+                .then(|| k.google_pubsub_path().ok().and_then(|pp| k.cfg.server.public_url.as_ref().map(|u| u.join(&pp))))
+                .flatten();
             let watches: Vec<String> = c.watch.iter().map(|w| w.tool.clone()).collect();
-            Json(json!({ "path": path, "url": url, "automatic": k.push_automatic(&c), "watches": watches })).into_response()
+            Json(json!({ "path": path, "url": url, "google_pubsub_url": pubsub_url, "automatic": k.push_automatic(&c), "watches": watches })).into_response()
         }
         Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, "the server cannot make push addresses now"),
     }
@@ -399,5 +462,20 @@ mod tests {
         crate::forget::Forget::forget(&mut l, &crate::forget::Erased { person: "sam".into(), ..Default::default() });
         assert_eq!(l.get("sam", "mail"), None);
         assert_eq!(l.all().len(), 1);
+    }
+
+    #[test]
+    fn google_pubsub_token_and_envelope_parsing() {
+        use base64::Engine as _;
+        let key = [11u8; PUSH_KEY_BYTES];
+        let tok = pubsub_token(&key);
+        assert!(verify_pubsub(&key, &tok));
+        assert!(!verify_pubsub(&[12u8; PUSH_KEY_BYTES], &tok));
+        assert!(!verify(&key, "google-pubsub", "google", &tok));
+
+        let data = base64::engine::general_purpose::STANDARD.encode(r#"{"emailAddress":"alice@acme.com","historyId":42100}"#);
+        let body = serde_json::to_vec(&json!({ "message": { "data": data, "messageId": "m1" } })).unwrap();
+        assert_eq!(parse_google_pubsub_email(&body).as_deref(), Some("alice@acme.com"));
+        assert_eq!(parse_google_pubsub_email(br#"{"message":{"data":"not-base64!!!"}}"#), None);
     }
 }

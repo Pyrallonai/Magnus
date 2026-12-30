@@ -196,6 +196,34 @@ pub(super) fn apply_branch_op(item: &mut Item, seq: i64, op: &WorkOp, what: &str
             recompute_status_with_branches(item);
             true
         }
+        WorkOp::SetBranchWaiting { branch_id, waiting } => {
+            if let Some(b) = item.branches.iter_mut().find(|b| b.branch_id == *branch_id) {
+                if b.status.open() {
+                    b.status = if *waiting {
+                        BranchStatus::Waiting
+                    } else if b.blocker_request_id.is_some() {
+                        BranchStatus::Blocked
+                    } else {
+                        BranchStatus::Active
+                    };
+                }
+            }
+            recompute_status_with_branches(item);
+            true
+        }
+        WorkOp::AmendConfig { max_lineage_usd, quiet } => {
+            if let Some(cap) = max_lineage_usd {
+                item.max_lineage_usd = (*cap > 0.0 && cap.is_finite()).then_some(*cap);
+            }
+            if let Some(q) = quiet {
+                if let Some(ref mut origin) = item.channel_origin {
+                    origin.quiet = *q;
+                } else {
+                    item.channel_origin = Some(ChannelOrigin { channel: "app".into(), workspace: None, chat: None, thread: item.thread.clone(), quiet: *q });
+                }
+            }
+            true
+        }
         WorkOp::BindChannel { origin } => {
             item.channel_origin = Some(origin.clone());
             if item.thread.is_none() {
@@ -276,53 +304,78 @@ pub(crate) fn branch_completion_events(s: &State, run_id: &str, completed: bool,
     evs
 }
 
-/// Total USD spent across an objective's primary run, woken runs, and all branches.
-pub(crate) fn objective_lineage_spent_usd(s: &State, item: &Item) -> f64 {
-    let mut seen = BTreeSet::new();
-    let mut total = 0.0f64;
-    let mut add = |rid: &str| {
-        if !rid.is_empty() && seen.insert(rid.to_string()) {
-            if let Some(r) = s.runs.get(rid) {
-                total += r.spent_usd();
-            }
-        }
-    };
-    add(&item.run);
+/// Complete transitive set of runs belonging to `item`'s objective lineage
+/// (primary run, woken runs, branch runs, and every descendant sub-agent).
+pub(crate) fn objective_lineage_runs(s: &State, item: &Item) -> BTreeSet<String> {
+    let mut roots = BTreeSet::new();
+    if !item.run.is_empty() {
+        roots.insert(item.run.clone());
+    }
     for r in &item.woken_runs {
-        add(r);
+        if !r.is_empty() {
+            roots.insert(r.clone());
+        }
     }
     for b in &item.branches {
         if let Some(ref rid) = b.run_id {
-            add(rid);
+            if !rid.is_empty() {
+                roots.insert(rid.clone());
+            }
+        }
+    }
+    let mut all = roots.clone();
+    for rid in &roots {
+        for (_, sub) in s.sub_agents.below(rid) {
+            all.insert(sub.child);
+        }
+    }
+    all
+}
+
+/// Total USD spent across an objective's primary run, woken runs, branches, and
+/// sub-agents without double-counting `sub_usd` already rolled into parent runs.
+pub(crate) fn objective_lineage_spent_usd(s: &State, item: &Item) -> f64 {
+    let all = objective_lineage_runs(s, item);
+    let mut total = 0.0f64;
+    for rid in &all {
+        if let Some(r) = s.runs.get(rid) {
+            let has_known_child = s.sub_agents.below(rid).iter().any(|(_, sub)| all.contains(&sub.child));
+            total += if has_known_child { r.usd } else { r.spent_usd() };
         }
     }
     total
 }
 
-/// Enforce branch-level and objective-level lineage spend caps so concurrent
-/// autonomous branches cannot outspend their parent objective.
-pub(crate) fn objective_lineage_budget_stop(s: &State, run: &Run) -> Option<Box<Stop>> {
+/// Enforce branch-level and objective-level lineage spend caps across `runs`
+/// (`runs[0]` and its ancestors) so neither a branch nor any sub-agent below it
+/// can outspend its branch budget or parent objective's `max_lineage_usd`.
+pub(crate) fn objective_lineage_budget_stop_for_runs(s: &State, runs: &[String]) -> Option<Box<Stop>> {
+    let asker = runs.first()?.as_str();
+    let run = s.runs.get(asker)?;
     for item in s.open_work.open_of(&run.person) {
-        let branch = item.branches.iter().find(|b| b.run_id.as_deref() == Some(run.id.as_str()));
-        let belongs = branch.is_some() || item.run == run.id || item.woken_runs.iter().any(|r| r == &run.id);
-        if !belongs {
+        let lineage = objective_lineage_runs(s, item);
+        let branch = item.branches.iter().find(|b| b.run_id.as_ref().is_some_and(|brid| runs.iter().any(|r| r == brid)));
+        if branch.is_none() && !runs.iter().any(|r| lineage.contains(r)) {
             continue;
         }
-        if let Some(cap) = branch.and_then(|b| b.budget_usd) {
-            if run.spent_usd() >= cap {
-                let why = format!("branch budget used: ${:.2} of ${:.2}", run.spent_usd(), cap);
-                return Some(Box::new(Stop {
-                    reason: "budget",
-                    notice: format!("Stopped: {why}."),
-                    why,
-                    details: json!({ "work_id": item.id, "usd": run.spent_usd(), "branch_cap_usd": cap }),
-                }));
+        if let Some(b) = branch {
+            if let Some(cap) = b.budget_usd {
+                let b_spent = b.run_id.as_deref().and_then(|brid| s.runs.get(brid)).map_or_else(|| run.spent_usd(), Run::spent_usd);
+                if b_spent >= cap {
+                    let why = format!("branch budget used: ${b_spent:.2} of ${cap:.2}");
+                    return Some(Box::new(Stop {
+                        reason: "budget",
+                        notice: format!("Stopped: {why}."),
+                        why,
+                        details: json!({ "work_id": item.id, "branch_id": b.branch_id, "usd": b_spent, "branch_cap_usd": cap }),
+                    }));
+                }
             }
         }
         if let Some(cap) = item.max_lineage_usd {
             let total = objective_lineage_spent_usd(s, item);
             if total >= cap {
-                let why = format!("objective {} lineage budget used: ${:.2} of ${:.2}", item.id, total, cap);
+                let why = format!("objective {} lineage budget used: ${total:.2} of ${cap:.2}", item.id);
                 return Some(Box::new(Stop {
                     reason: "budget",
                     notice: format!("Stopped: {why}."),
@@ -335,25 +388,81 @@ pub(crate) fn objective_lineage_budget_stop(s: &State, run: &Run) -> Option<Box<
     None
 }
 
+#[cfg(test)]
+pub(crate) fn objective_lineage_budget_stop(s: &State, run: &Run) -> Option<Box<Stop>> {
+    let scope = crate::spend::allowance::scope_of_run(s, &run.id);
+    objective_lineage_budget_stop_for_runs(s, &scope.runs)
+}
+
+/// Clamp remaining pre-call dollar allowance (`Left`) against branch `budget_usd`
+/// and objective `max_lineage_usd`, subtracting in-flight `Hold`s across all
+/// sibling branches in the objective lineage so concurrent branches cannot overshoot.
+pub(crate) fn objective_lineage_left(s: &State, runs: &[String], held: &[crate::spend::holds::Hold], mut left: crate::spend::allowance::Left) -> crate::spend::allowance::Left {
+    let Some(asker) = runs.first().and_then(|id| s.runs.get(id)) else {
+        return left;
+    };
+    for item in s.open_work.open_of(&asker.person) {
+        let lineage = objective_lineage_runs(s, item);
+        let branch = item.branches.iter().find(|b| b.run_id.as_ref().is_some_and(|brid| runs.iter().any(|r| r == brid)));
+        if branch.is_none() && !runs.iter().any(|r| lineage.contains(r)) {
+            continue;
+        }
+        if let Some(b) = branch {
+            if let (Some(cap), Some(brid)) = (b.budget_usd, b.run_id.as_deref()) {
+                let b_spent = s.runs.get(brid).map_or(0.0, Run::spent_usd);
+                let b_held: f64 = held.iter().filter(|h| h.runs.iter().any(|r| r == brid)).map(|h| h.usd).sum();
+                left = left.under(Some(cap - b_spent - b_held), "branch");
+            }
+        }
+        if let Some(cap) = item.max_lineage_usd {
+            let l_spent = objective_lineage_spent_usd(s, item);
+            let l_held: f64 = held.iter().filter(|h| h.runs.iter().any(|r| lineage.contains(r))).map(|h| h.usd).sum();
+            left = left.under(Some(cap - l_spent - l_held), "objective");
+        }
+    }
+    left
+}
+
 impl Kernel {
     /// Bind an originating channel (`slack`, `telegram`, `email`, etc.) to an open
     /// work item and emit an attention wake when an inbound channel message arrives
     /// on that thread.
     pub(crate) async fn bind_channel_to_thread_work(&self, person: &str, channel: &str, thread: &str, task: &str) -> anyhow::Result<()> {
-        let targets: Vec<(String, u64, bool)> = self.read(|s| {
+        self.bind_channel_origin_to_work(person, channel, None, None, thread, task).await
+    }
+
+    /// Wake or bind open work items originating from a multi-party channel thread
+    /// (such as a Slack `@mention` in `(workspace, chat, thread)` or an Email CC thread).
+    pub(crate) async fn bind_channel_origin_to_work(
+        &self,
+        person: &str,
+        channel: &str,
+        workspace: Option<&str>,
+        chat: Option<&str>,
+        thread: &str,
+        task: &str,
+    ) -> anyhow::Result<()> {
+        let targets: Vec<(String, bool)> = self.read(|s| {
             s.open_work
                 .open_of(person)
-                .filter(|i| i.thread.as_deref() == Some(thread) || i.channel_origin.as_ref().is_some_and(|o| o.channel == channel && o.thread.as_deref() == Some(thread)))
-                .map(|i| (i.id.clone(), i.revision, i.channel_origin.is_none()))
+                .filter(|i| {
+                    i.thread.as_deref() == Some(thread)
+                        || i.channel_origin
+                            .as_ref()
+                            .is_some_and(|o| o.channel == channel && o.thread.as_deref() == Some(thread) && (chat.is_none() || o.chat.is_none() || o.chat.as_deref() == chat))
+                })
+                .map(|i| (i.id.clone(), i.channel_origin.is_none()))
                 .collect()
         });
         if targets.is_empty() {
             return Ok(());
         }
-        for (work_id, _rev, needs_bind) in targets {
+        for (work_id, needs_bind) in targets {
             let wid = work_id.clone();
             let owner = person.to_string();
             let chan = channel.to_string();
+            let ws = workspace.map(String::from);
+            let ch = chat.map(String::from);
             let thr = thread.to_string();
             let tsk = task.to_string();
             let _ = self
@@ -381,7 +490,7 @@ impl Kernel {
                                 expected_revision: item.revision,
                                 resulting_revision: next_rev,
                                 operation: WorkOp::BindChannel {
-                                    origin: ChannelOrigin { channel: chan.clone(), workspace: None, chat: None, thread: Some(thr.clone()), quiet: false },
+                                    origin: ChannelOrigin { channel: chan.clone(), workspace: ws.clone(), chat: ch.clone(), thread: Some(thr.clone()), quiet: false },
                                 },
                                 what: String::new(),
                                 waiting_from: String::new(),
@@ -419,6 +528,224 @@ impl Kernel {
                 .await?;
         }
         Ok(())
+    }
+
+    /// Bind a concrete principal blocker (e.g. `ask_principal`, `approval`, `secure_form`, or
+    /// `takeover_request`) to a continuing work item under `try_emit_all`.
+    pub(crate) async fn bind_work_blocker(&self, spec: super::WorkBlockerSpec<'_>) -> anyhow::Result<Option<u64>> {
+        let wid = spec.work_id.to_string();
+        let owner = spec.person.to_string();
+        let rid = spec.run_id.to_string();
+        let req_id = spec.request_id.to_string();
+        let kind_s = spec.kind.to_string();
+        let summary_s = spec.summary.trim().chars().take(super::command::MAX_TEXT_CHARS).collect::<String>();
+        let cmd_id = format!("blocker:{}", spec.request_id);
+        let operation_id = spec.operation_id;
+        let blocks_all_branches = spec.blocks_all_branches;
+        let digest =
+            super::command::digest_command("set_blocker", &json!({ "request_id": spec.request_id, "operation_id": operation_id, "blocks_all_branches": blocks_all_branches }));
+        let out = self
+            .try_emit_all::<u64, super::command::CommandConflict>(move |s| {
+                let Some(item) = s.open_work.get(&wid) else {
+                    return CheckedPlan::Conflict(super::command::CommandConflict::NotFound);
+                };
+                if item.person != owner || !item.status.open() {
+                    return CheckedPlan::Conflict(super::command::CommandConflict::NotFound);
+                };
+                let next_rev = item.revision.saturating_add(1);
+                let matching_branch = item.branches.iter().find(|b| b.run_id.as_deref() == Some(rid.as_str())).map(|b| b.branch_id.clone());
+                let operation = if let Some(branch_id) = matching_branch {
+                    WorkOp::SetBranchBlocker { branch_id, request_id: Some(req_id.clone()) }
+                } else {
+                    WorkOp::SetBlocker { request_id: req_id.clone(), operation_id: operation_id.clone(), generation: next_rev, kind: kind_s.clone(), blocks_all_branches }
+                };
+                let ev = Ev::OpenWork(Change::CommandApplied(Box::new(CommandApplied {
+                    v: 1,
+                    id: wid.clone(),
+                    person: owner.clone(),
+                    run: Some(rid.clone()),
+                    command_id: cmd_id.clone(),
+                    command_digest: digest.clone(),
+                    expected_revision: item.revision,
+                    resulting_revision: next_rev,
+                    operation,
+                    what: String::new(),
+                    waiting_from: String::new(),
+                    note: String::new(),
+                    reason: String::new(),
+                    blocker_summary: summary_s.clone(),
+                })));
+                CheckedPlan::Emit(vec![("kernel".into(), ev)], next_rev)
+            })
+            .await?;
+        Ok(match out {
+            crate::commit::WriteOutcome::Committed { receipt, .. } | crate::commit::WriteOutcome::Replayed(receipt) => Some(receipt),
+            crate::commit::WriteOutcome::Conflict(_) => None,
+        })
+    }
+
+    /// Bind a principal blocker across every open continuing work item matching `run_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn bind_work_blockers_for_run(
+        &self,
+        person: &str,
+        run_id: &str,
+        request_id: &str,
+        operation_id: Option<String>,
+        kind: &str,
+        summary: &str,
+        blocks_all_branches: bool,
+    ) {
+        let linked_work: Vec<String> = self.read(|s| {
+            let Some(r) = s.runs.get(run_id) else {
+                return Vec::new();
+            };
+            let thread = s.tasks.get(&r.task).and_then(|t| t.chat.as_ref()).map(|c| c.thread.clone());
+            s.open_work.open_of(person).filter(|w| w.concerns(&r.id, &r.task, thread.as_deref())).map(|w| w.id.clone()).collect()
+        });
+        for work_id in linked_work {
+            let _ = self
+                .bind_work_blocker(super::WorkBlockerSpec { person, work_id: &work_id, run_id, request_id, operation_id: operation_id.clone(), kind, summary, blocks_all_branches })
+                .await;
+        }
+    }
+
+    /// Atomically clear any bound principal blocker for `request_id` on `person`'s open work,
+    /// and if the blocked run has already terminated (`!run_resumed` and terminal in state),
+    /// emit a durable `DeliveryBatch` continuation wake so the objective resumes seamlessly.
+    pub(crate) async fn clear_work_blockers_and_wake(&self, person: &str, request_id: &str, run_id: &str, run_resumed: bool, cause: &str) {
+        let candidate_ids: Vec<String> = self.read(|s| {
+            s.open_work
+                .open_of(person)
+                .filter(|item| {
+                    item.blocker.as_ref().is_some_and(|b| b.request_id == request_id) || item.branches.iter().any(|b| b.blocker_request_id.as_deref() == Some(request_id))
+                })
+                .map(|i| i.id.clone())
+                .collect()
+        });
+        let mut emitted_wake = false;
+        for wid in candidate_ids {
+            let owner = person.to_string();
+            let req = request_id.to_string();
+            let rid = run_id.to_string();
+            let cause_s = cause.to_string();
+            let res = self
+                .try_emit_all::<bool, ()>(move |s| {
+                    let Some(item) = s.open_work.get(&wid) else {
+                        return CheckedPlan::Replay(false);
+                    };
+                    if item.person != owner {
+                        return CheckedPlan::Replay(false);
+                    };
+                    let branch_match = item.branches.iter().find(|b| b.blocker_request_id.as_deref() == Some(req.as_str())).cloned();
+                    let operation = if let Some(ref b) = branch_match {
+                        WorkOp::SetBranchBlocker { branch_id: b.branch_id.clone(), request_id: None }
+                    } else if item.blocker.as_ref().is_some_and(|b| b.request_id == req) {
+                        WorkOp::ClearBlocker { request_id: req.clone() }
+                    } else {
+                        return CheckedPlan::Replay(false);
+                    };
+                    let next_rev = item.revision.saturating_add(1);
+                    let cmd_id = format!("clear_blocker:{req}");
+                    let digest = super::command::digest_command("clear_blocker", &json!({ "request_id": req }));
+                    let mut evs = vec![(
+                        "kernel".into(),
+                        Ev::OpenWork(Change::CommandApplied(Box::new(CommandApplied {
+                            v: 1,
+                            id: wid.clone(),
+                            person: owner.clone(),
+                            run: None,
+                            command_id: cmd_id,
+                            command_digest: digest,
+                            expected_revision: item.revision,
+                            resulting_revision: next_rev,
+                            operation,
+                            what: String::new(),
+                            waiting_from: String::new(),
+                            note: String::new(),
+                            reason: String::new(),
+                            blocker_summary: String::new(),
+                        }))),
+                    )];
+                    let blocked_run_id = branch_match
+                        .as_ref()
+                        .and_then(|b| b.run_id.as_deref())
+                        .or_else(|| (!rid.is_empty()).then_some(rid.as_str()))
+                        .or_else(|| (!item.run.is_empty()).then_some(item.run.as_str()));
+                    let run_already_terminal = !run_resumed && blocked_run_id.is_none_or(|r| s.runs.get(r).is_none_or(|st| st.status.terminal()));
+                    if item.status.open() && run_already_terminal {
+                        let link = crate::attention::DeliveryLink {
+                            link_id: new_id("lnk"),
+                            source_id: req.clone(),
+                            source_revision: format!("{cause_s}:{req}"),
+                            target_id: wid.clone(),
+                            wait_generation: 0,
+                            target: None,
+                        };
+                        evs.push((
+                            "kernel".into(),
+                            Ev::Attention(crate::attention::Change::DeliveryBatch {
+                                v: 1,
+                                batch_id: new_id("batch"),
+                                owner: owner.clone(),
+                                audience: "private".into(),
+                                binding_id: format!("blocker_resolved:{wid}:{req}"),
+                                cause: cause_s.clone(),
+                                eligible_at: Utc::now(),
+                                links: vec![link],
+                                ambient_count: 0,
+                                source_refs: vec![req.clone()],
+                            }),
+                        ));
+                        return CheckedPlan::Emit(evs, true);
+                    }
+                    CheckedPlan::Emit(evs, false)
+                })
+                .await;
+            if matches!(res, Ok(crate::commit::WriteOutcome::Committed { receipt: true, .. })) {
+                emitted_wake = true;
+            }
+        }
+        if emitted_wake {
+            self.due_notify.notify_one();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn clear_work_blocker_event(s: &State, person: &str, work_id: &str, request_id: &str) -> Option<(String, Ev)> {
+        let item = s.open_work.get(work_id)?;
+        if item.person != person {
+            return None;
+        }
+        let operation = if let Some(b) = item.branches.iter().find(|b| b.blocker_request_id.as_deref() == Some(request_id)) {
+            WorkOp::SetBranchBlocker { branch_id: b.branch_id.clone(), request_id: None }
+        } else if item.blocker.as_ref().is_some_and(|b| b.request_id == request_id) {
+            WorkOp::ClearBlocker { request_id: request_id.to_string() }
+        } else {
+            return None;
+        };
+        let next_rev = item.revision.saturating_add(1);
+        let cmd_id = format!("clear_blocker:{request_id}");
+        let digest = super::command::digest_command("clear_blocker", &json!({ "request_id": request_id }));
+        Some((
+            "kernel".into(),
+            Ev::OpenWork(Change::CommandApplied(Box::new(CommandApplied {
+                v: 1,
+                id: work_id.to_string(),
+                person: person.to_string(),
+                run: None,
+                command_id: cmd_id,
+                command_digest: digest,
+                expected_revision: item.revision,
+                resulting_revision: next_rev,
+                operation,
+                what: String::new(),
+                waiting_from: String::new(),
+                note: String::new(),
+                reason: String::new(),
+                blocker_summary: String::new(),
+            }))),
+        ))
     }
 }
 

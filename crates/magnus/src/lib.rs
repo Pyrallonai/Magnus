@@ -129,6 +129,7 @@ pub mod outcomes;
 pub mod password_check;
 pub mod passwords;
 pub mod payments;
+pub(crate) mod pdf_text;
 pub mod people;
 pub mod person_admin;
 pub mod person_stores;
@@ -151,6 +152,7 @@ pub mod retrieval;
 pub mod review_news;
 pub mod routines;
 pub mod rule_effects;
+pub(crate) mod rule_mandates;
 pub mod rule_patterns;
 #[cfg(test)]
 mod rule_patterns_tests;

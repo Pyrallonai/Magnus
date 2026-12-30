@@ -117,21 +117,33 @@ pub(crate) async fn queue_peer_asks(k: &Arc<Kernel>, sender: &Person, ws: &str, 
 }
 
 impl Kernel {
-    /// Handle `"answer"` / `"approve"` or `"decline"` / `"dismiss"` on a `peer_ask` Inbox card.
+    /// Handle `"answer"` / `"approve"` / `"always"` or `"decline"` / `"dismiss"` on a `peer_ask` Inbox card.
     pub(crate) async fn peer_ask_respond(self: &Arc<Self>, p: &Person, item: &Item, decision: &str) -> Result<Answer> {
         let actor = format!("person:{}", p.id);
         let resolved = Ev::ItemResolved { id: item.id.clone(), decision: decision.into(), scope: None, text: None };
         let asked_by = item.details["asked_by"].as_str().filter(|s| !s.is_empty());
         let work_id = item.details["work_id"].as_str().filter(|s| !s.is_empty());
+        let branch_id = item.details["branch_id"].as_str().filter(|s| !s.is_empty());
         match decision {
             "decline" | "dismiss" | "reject" => {
                 self.emit(&actor, resolved).await?;
                 if let (Some(req), Some(wid)) = (asked_by, work_id) {
-                    self.record_peer_handoff_wake(req, wid, &p.id, &item.id, "peer_declined").await;
+                    self.record_peer_handoff_wake_with_branch(req, wid, branch_id, &p.id, &item.id, "peer_declined").await;
                 }
                 Ok(Answer::Ok)
             }
-            "answer" | "approve" => {
+            "answer" | "approve" | "always" => {
+                let parsed_deadline = item.details["deadline"].as_str().and_then(|d| chrono::DateTime::parse_from_rfc3339(d).ok()).map(|d| d.with_timezone(&chrono::Utc));
+                if let Some(dl) = parsed_deadline {
+                    if dl <= chrono::Utc::now() {
+                        let expired_ev = Ev::ItemResolved { id: item.id.clone(), decision: "expired".into(), scope: None, text: Some("peer request deadline elapsed".into()) };
+                        self.emit(&actor, expired_ev).await?;
+                        if let (Some(req), Some(wid)) = (asked_by, work_id) {
+                            self.record_peer_handoff_wake_with_branch(req, wid, branch_id, &p.id, &item.id, "peer_expired").await;
+                        }
+                        return Ok(Answer::Conflict("that peer request's deadline has passed"));
+                    }
+                }
                 let ws = item.details["workspace"].as_str().unwrap_or_default();
                 let channel = item.details["channel"].as_str().unwrap_or_default();
                 let message = item.details["message"].as_str().unwrap_or_default();
@@ -144,10 +156,28 @@ impl Kernel {
                 if !has_channel(self, ws, channel, &p.id) {
                     return Ok(Answer::Conflict("that shared conversation is no longer open to you"));
                 }
+                if decision == "always" {
+                    if let Some(req) = asked_by {
+                        if let Ok(compiled) = crate::rules::compile(&p.id, "peer", "peer_request", &[req.to_string()], false, crate::rules::Effect::Allow) {
+                            let rid = crate::kernel::new_id("rule");
+                            let words = Some(format!("Allow peer requests from {asked_by_name}"));
+                            self.emit_all(vec![
+                                (&actor as &str, Ev::Rule(crate::rules::Change::Proposed { id: rid.clone(), person: p.id.clone(), compiled: Some(compiled), words })),
+                                (&actor, Ev::Rule(crate::rules::Change::Accepted { id: rid })),
+                            ])
+                            .await?;
+                        }
+                    }
+                }
                 let objective = peer_objective(asked_by_name, raw_text);
                 let disclosure_scope = item.details["disclosure_scope"].as_str().filter(|s| !s.is_empty()).unwrap_or("workspace_only");
-                let meta =
-                    asked_by.map(|req| super::PeerHandoffMeta { requester: req.to_string(), work_id: work_id.map(String::from), disclosure_scope: disclosure_scope.to_string() });
+                let meta = asked_by.map(|req| super::PeerHandoffMeta {
+                    requester: req.to_string(),
+                    work_id: work_id.map(String::from),
+                    branch_id: branch_id.map(String::from),
+                    disclosure_scope: disclosure_scope.to_string(),
+                    deadline: parsed_deadline,
+                });
                 let (task, _run) = match self.reply_in_room_peer(ws, channel, &p.id, &objective, thread, meta).await {
                     Ok(started) => started,
                     Err(e) => return Ok(Answer::Invalid(format!("{e:#}"))),

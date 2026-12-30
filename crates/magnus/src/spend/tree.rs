@@ -37,10 +37,8 @@ pub fn used(s: &State, run: &str) -> Used {
 /// run's batch holds there (`holds::Holds::reserve`).
 pub(super) fn stop(s: &State, spender: Spender, runs: &[String], held: &[Hold]) -> Option<Box<Stop>> {
     let asker = runs.first().map(String::as_str).unwrap_or_default();
-    if let Some(run) = s.runs.get(asker) {
-        if let Some(cap_stop) = crate::open_work::branches::objective_lineage_budget_stop(s, run) {
-            return Some(cap_stop);
-        }
+    if let Some(cap_stop) = crate::open_work::branches::objective_lineage_budget_stop_for_runs(s, runs) {
+        return Some(cap_stop);
     }
     runs.iter().enumerate().find_map(|(i, id)| {
         let run = s.runs.get(id)?;
@@ -113,10 +111,11 @@ fn stop_for(run: &Run, used: Used, spender: Spender, above: bool) -> Option<Box<
 /// The dollars left of each run's budget in `runs`, less what the calls in
 /// flight below it hold.
 pub(super) fn left(s: &State, runs: &[String], held: &[Hold], left: Left) -> Left {
-    runs.iter().filter_map(|id| s.runs.get(id)).fold(left, |left, run| {
+    let left = runs.iter().filter_map(|id| s.runs.get(id)).fold(left, |left, run| {
         let held: f64 = held.iter().filter(|h| h.runs.contains(&run.id)).map(|h| h.usd).sum();
         left.under(Some(run.config.budget.max_usd - run.spent_usd() - held), "task")
-    })
+    });
+    crate::open_work::branches::objective_lineage_left(s, runs, held, left)
 }
 
 #[cfg(test)]

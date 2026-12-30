@@ -13,6 +13,10 @@ const RULE_EFFECTS = [["ask", "Ask me first"], ["block", "Block it"], ["allow", 
 /** @param {?RuleMatch} m */
 function ruleMatchText(m) {
   if (!m) return "Words only: Auto Review reads them, and nothing is matched by them alone.";
+  if (m.connector === "peer") {
+    const who = m.destinations.length ? ` from ${m.destinations.join(", ")}` : "";
+    return `peer Magnus requests${who}${m.once ? ", once" : ""}`;
+  }
   const what = m.tool === "*:reversible" ? "reversible writes" : (m.tool ? m.tool.replace(/^[^_]+__/, "").replace(/_/g, " ") : "anything");
   const where = m.destinations.length ? ` to ${m.destinations.join(", ")}` : "";
   return `${what} in ${m.connector}${where}${m.once ? ", once" : ""}`;
@@ -29,6 +33,7 @@ const RULE_ACTION_PRESETS = [
   ["github__comment", "Comment on PR/issue (GitHub)"],
   ["notion__create_page", "Create page (Notion)"],
   ["linear__create_issue", "Create issue (Linear)"],
+  ["peer_request", "Peer Magnus request (Shared project)"],
 ];
 
 /** @param {?PersonRule} r */
@@ -38,9 +43,7 @@ function ruleForm(r) {
   const apps = typeof App !== "undefined" && Array.isArray(App.connectors)
     ? App.connectors.filter(c => (typeof stateOf === "function" ? stateOf(c) : c.state) === "connected")
     : [];
-  const datalist = apps.length
-    ? `<datalist id="rule-apps-list">${apps.map(a => `<option value="${esc(a.name)}">${esc(a.title || a.name)}</option>`).join("")}</datalist>`
-    : "";
+  const datalist = `<datalist id="rule-apps-list">${apps.map(a => `<option value="${esc(a.name)}">${esc(a.title || a.name)}</option>`).join("")}<option value="peer">Collaborator Magnus (peer)</option></datalist>`;
   const actionList = `<datalist id="rule-actions-list">${RULE_ACTION_PRESETS.map(([id, lbl]) => `<option value="${esc(id)}">${esc(lbl)}</option>`).join("")}</datalist>`;
   return `<form data-rule-form="${esc(r?.id || "")}" class="stack">
     <label>In your words <textarea name="words" rows="2" maxlength="2000" placeholder="Ask me before anything is posted in Slack">${esc(r?.words || "")}</textarea></label>

@@ -65,6 +65,7 @@ pub(super) static DECLS: &[Decl] = &[
                     "to_person": { "type": "string" },
                     "request": { "type": "string" },
                     "work_id": { "type": "string" },
+                    "branch_id": { "type": "string" },
                     "channel": { "type": "string" },
                     "disclosure_scope": { "type": "string", "enum": ["workspace_only", "summary_only"] },
                     "deadline": { "type": "string" }

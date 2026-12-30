@@ -63,6 +63,7 @@ pub fn router() -> Router<Arc<Kernel>> {
         .route("/v1/channels/telegram/link", post(link))
         .route("/v1/channels/telegram", delete(unlink))
         .merge(super::slack::router())
+        .merge(super::decide_link::router())
         .merge(super::email_cc::router())
         .merge(super::msteams::router())
         .merge(super::whatsapp::router())
