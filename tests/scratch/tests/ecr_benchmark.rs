@@ -293,10 +293,9 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
             }
 
             // Woken turns on continuing objectives (W1 email reply wake, W5 peer handoff wake)
-            if (text.contains("The continuing work item that woke this")
-                || text.contains("continuing work in this conversation woke")
-                || text.contains("Peer handoff")
-                || text.contains("peer_handoff"))
+            if (text.contains("Changed source references:")
+                || text.contains("This turn is not a message from the person")
+                || (!text.contains("ECR-W") && text.contains("continuing work")))
                 && extract_any_work_id(&text).is_some()
             {
                 if (text.contains("peer_started") || text.contains("Coordinate Q4 infra") || text.contains("Bob infra")) && !text.contains("shared:") {
