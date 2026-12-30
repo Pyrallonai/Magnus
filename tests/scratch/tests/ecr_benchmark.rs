@@ -233,12 +233,14 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
                 { "id": "m_seed", "thread_id": "th_seed", "from": "ops@acme.example", "subject": "Seed", "body": "Initial seed." }
             ]),
         )
-        .tool("list_inbox", "List inbox messages.", json!({ "type": "object", "properties": { "query": str_prop } }), |w, _, _| mcp::ok(json!({ "messages": w["inbox"] })))
+        .tool("list_inbox", "List inbox messages.", json!({ "type": "object", "properties": { "query": str_prop } }), |w, _, _| {
+            mcp::ok(json!({ "messages": w.get("inbox").cloned().unwrap_or_else(|| json!([])) }))
+        })
         .tool(
             "send",
             "Send an email.",
             json!({ "type": "object", "required": ["to", "subject", "body"], "properties": { "to": str_prop, "subject": str_prop, "body": str_prop, "thread_id": str_prop } }),
-            |_, _, input| mcp::ok(json!({ "sent": true, "to": input["to"], "thread_id": input["thread_id"] })),
+            |_, _, input| mcp::ok(json!({ "sent": true, "to": input.get("to").cloned().unwrap_or_default(), "thread_id": input.get("thread_id").cloned().unwrap_or_default() })),
         )
         .start()
         .await;
@@ -253,9 +255,6 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
             let sys = c.body["system"].to_string();
             if sys.contains("You keep the person's long-term memory") {
                 return Reply::Text(String::new());
-            }
-            if c.offered_tools().iter().any(|t| t == "observe") {
-                return Reply::Text("Reviewed quietly.".into());
             }
             let text = c.text();
 
@@ -293,7 +292,10 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
             }
 
             // Woken turns on continuing objectives (W1 email reply wake, W5 peer handoff wake)
-            if (text.contains("continuing work") || text.contains("Peer handoff") || text.contains("peer_handoff")) && extract_any_work_id(&text).is_some() {
+            if !text.contains("ECR-W")
+                && (text.contains("continuing work") || text.contains("Peer handoff") || text.contains("peer_handoff"))
+                && extract_any_work_id(&text).is_some()
+            {
                 if text.contains("shared:") && !text.contains("99.98% availability") && c.turn() == 0 {
                     if let Some(sh) = extract_prefixed_token(&text, "shared:") {
                         return tool("evidence_read", json!({ "handle": sh }));
@@ -427,13 +429,13 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
                 return match c.turn() {
                     0 => tool("work", json!({ "action": "create", "what": "Extract Q4 ARR CSV from authenticated ERP portal" })),
                     1 => tool("browser_navigate", json!({ "url": format!("{portal_url}/login") })),
-                    2 => tool("browser_type", json!({ "target": "Username", "text": "portal_alice" })),
-                    3 => tool("browser_type", json!({ "target": "Password", "text": "s3cr3t_q4", "submit": true })),
+                    2 => tool("browser_type", json!({ "target": "e1", "text": "portal_alice" })),
+                    3 => tool("browser_type", json!({ "target": "e2", "text": "s3cr3t_q4", "submit": true })),
                     4 => tool("browser_click", json!({ "target": "Open Q4 Exports" })),
                     5 => tool("browser_click", json!({ "target": "Download Q4 CSV" })),
                     6 => tool("browser_downloads", json!({})),
                     7 => {
-                        let dl_handle = extract_prefixed_token(&text, "dl:").expect("browser_downloads must expose dl: handle");
+                        let dl_handle = extract_prefixed_token(&text, "dl:").unwrap_or_else(|| panic!("browser_downloads must expose dl: handle: {text}"));
                         tool("evidence_read", json!({ "handle": dl_handle }))
                     }
                     8 => {
@@ -591,14 +593,14 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
 
     let alice = app.api("alice");
 
-    // Standing rules allowing Alice's routine vendor email & local portal login without prompts.
-    for rule in [
-        json!({ "connector": "mail", "tool": "mail__send", "destinations": ["@vendor.example"], "effect": "allow", "tier": 2, "words": "Allow vendor renewal emails" }),
-        json!({ "connector": "browser", "tool": "", "destinations": ["127.0.0.1"], "effect": "allow", "tier": 1, "words": "Allow internal ERP portal" }),
-    ] {
-        let (rst, rv) = alice.post("/v1/rules", rule).await;
-        assert!(rst.is_success(), "{rv}");
-    }
+    // Standing rule allowing Alice's routine vendor email without prompts (browser.allow already permits 127.0.0.1).
+    let (rst, rv) = alice
+        .post(
+            "/v1/rules",
+            json!({ "connector": "mail", "tool": "mail__send", "destinations": ["@vendor.example"], "effect": "allow", "tier": 2, "words": "Allow vendor renewal emails" }),
+        )
+        .await;
+    assert!(rst.is_success(), "{rv}");
 
     // -------------------------------------------------------------------------
     // Workload 1: Multi-day email follow-up & planned send across server restart
@@ -793,6 +795,8 @@ fn build_real_xlsx_bytes() -> Vec<u8> {
   <Default Extension="xml" ContentType="application/xml"/>
   <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
   <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+  <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+  <Override PartName="/xl/sharedStrings.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sharedStrings+xml"/>
 </Types>"#;
     let rels = br#"<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
@@ -805,12 +809,29 @@ fn build_real_xlsx_bytes() -> Vec<u8> {
     let wb_rels = br#"<?xml version="1.0" encoding="UTF-8"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+  <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/sharedStrings" Target="sharedStrings.xml"/>
 </Relationships>"#;
+    let styles_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+  <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+  <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+  <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+  <cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>
+  <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/></cellXfs>
+  <cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles>
+</styleSheet>"#;
+    let ss_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
+<sst xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" count="3" uniqueCount="3">
+  <si><t>Category</t></si>
+  <si><t>Amount</t></si>
+  <si><t>Operating Costs</t></si>
+</sst>"#;
     let sheet_xml = br#"<?xml version="1.0" encoding="UTF-8"?>
 <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
   <sheetData>
-    <row r="1"><c r="A1" t="inlineStr"><is><t>Category</t></is></c><c r="B1" t="inlineStr"><is><t>Amount</t></is></c></row>
-    <row r="2"><c r="A2" t="inlineStr"><is><t>Operating Costs</t></is></c><c r="B2"><v>185000</v></c></row>
+    <row r="1"><c r="A1" t="s"><v>0</v></c><c r="B1" t="s"><v>1</v></c></row>
+    <row r="2"><c r="A2" t="s"><v>2</v></c><c r="B2"><v>185000</v></c></row>
   </sheetData>
 </worksheet>"#;
     build_stored_zip(&[
@@ -818,6 +839,8 @@ fn build_real_xlsx_bytes() -> Vec<u8> {
         ("_rels/.rels", rels),
         ("xl/workbook.xml", wb_xml),
         ("xl/_rels/workbook.xml.rels", wb_rels),
+        ("xl/styles.xml", styles_xml),
+        ("xl/sharedStrings.xml", ss_xml),
         ("xl/worksheets/sheet1.xml", sheet_xml),
     ])
 }
@@ -871,14 +894,14 @@ fn extract_all_artifact_ids(text: &str) -> Vec<String> {
 
 fn extract_file_handles(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    let v_str = text;
-    for prefix in ["file:", "att:"] {
-        let mut rest = v_str;
+    for prefix in ["file:file_", "att:"] {
+        let mut rest = text;
         while let Some(pos) = rest.find(prefix) {
             let sub = &rest[pos..];
-            let end = sub.find(['"', '\\', ' ', '\n', '\r', '}']).unwrap_or(sub.len());
+            let end = sub.find(['"', '\\', ' ', '\n', '\r', '}', ',', '`']).unwrap_or(sub.len());
             let tok = &sub[..end];
-            if !tok.is_empty() && !out.contains(&tok.to_string()) {
+            let valid = if tok.starts_with("att:") { tok.as_bytes().get(4).is_some_and(u8::is_ascii_digit) } else { tok.len() > "file:file_".len() };
+            if valid && !out.contains(&tok.to_string()) {
                 out.push(tok.to_string());
             }
             rest = &sub[end..];

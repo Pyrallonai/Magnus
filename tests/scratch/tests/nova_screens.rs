@@ -42,9 +42,6 @@ async fn outcome_cockpit_renders_all_sections_and_resolves_decisions() {
             if sys.contains("You keep the person's long-term memory") {
                 return Reply::Text(String::new());
             }
-            if c.offered_tools().iter().any(|t| t == "observe") {
-                return Reply::Text("Reviewed quietly.".into());
-            }
             let first =
                 c.messages().first().cloned().unwrap_or_default()["content"].as_array().into_iter().flatten().filter_map(|b| b["text"].as_str()).collect::<Vec<_>>().join("\n");
             if first.contains("Seed cockpit state") {

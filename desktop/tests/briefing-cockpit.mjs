@@ -67,23 +67,25 @@ try {
   assert.equal(snapshot.hasOptionBtn, true, `expected option button Net 30 on #/briefing: ${JSON.stringify(snapshot)}`);
 
   // 1. Cancel the grace-window send directly from Done for you.
-  await page.locator('[data-brief-completed] [data-brief-grace] button[data-grace-op="cancel"]').click();
-  await page.waitForFunction(
-    () => !document.querySelector('[data-brief-completed] [data-brief-grace] button[data-grace-op="cancel"]'),
-    null,
-    { timeout: 10000 },
-  );
+  const cancelBtn = page.locator('[data-brief-completed] [data-brief-grace] button[data-grace-op="cancel"]');
+  await cancelBtn.click();
+  await cancelBtn.waitFor({ state: "detached", timeout: 10000 });
 
   // 2. Answer the blocking question with 1 click directly from Needs 1 decision.
-  await page.locator('[data-brief-approvals] button[data-decision="answer"][data-text="Net 30"]').click();
-  await page.waitForFunction(
-    () => !document.querySelector('[data-brief-approvals] button[data-decision="answer"][data-text="Net 30"]'),
-    null,
-    { timeout: 10000 },
-  );
+  const optBtn = page.locator('[data-brief-approvals] button[data-decision="answer"][data-text="Net 30"]');
+  await optBtn.click();
+  await optBtn.waitFor({ state: "detached", timeout: 10000 });
 
   assert.deepEqual(errors, [], `unexpected pageerrors on #/briefing: ${errors.join("; ")}`);
   console.log("ok - #/briefing Outcome Cockpit rendered all 3 sections and resolved grace cancel + 1-click decision");
+} catch (err) {
+  const diag = await page.evaluate(() => ({
+    hash: location.hash,
+    style: document.documentElement.dataset.style,
+    main: (document.querySelector("main")?.innerText || document.body?.innerText || "").slice(0, 800),
+  })).catch(() => ({}));
+  console.error("briefing-cockpit diag:", JSON.stringify({ errors, diag }));
+  throw err;
 } finally {
   await browser.close();
 }
