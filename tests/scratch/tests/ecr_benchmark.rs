@@ -872,9 +872,17 @@ fn extract_work_id(c: &model::Conversation) -> Option<String> {
 }
 
 fn extract_any_work_id(text: &str) -> Option<String> {
-    let idx = text.rfind("work_")?;
-    let id: String = text[idx..].chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_').collect();
-    (id.len() > 5).then_some(id)
+    let mut best: Option<String> = None;
+    let mut rest = text;
+    while let Some(idx) = rest.find("work_") {
+        let sub = &rest[idx..];
+        let id: String = sub.chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_').collect();
+        if id.len() >= 12 && id[5..].chars().all(|c| c.is_ascii_hexdigit()) {
+            best = Some(id);
+        }
+        rest = &sub[5..];
+    }
+    best
 }
 
 fn extract_artifact_id(c: &model::Conversation) -> Option<String> {
