@@ -293,8 +293,10 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
             }
 
             // Woken turns on continuing objectives (W1 email reply wake, W5 peer handoff wake)
-            if !text.contains("ECR-W")
-                && (text.contains("continuing work") || text.contains("Peer handoff") || text.contains("peer_handoff"))
+            if (text.contains("The continuing work item that woke this")
+                || text.contains("continuing work in this conversation woke")
+                || text.contains("Peer handoff")
+                || text.contains("peer_handoff"))
                 && extract_any_work_id(&text).is_some()
             {
                 if (text.contains("peer_started") || text.contains("Coordinate Q4 infra") || text.contains("Bob infra")) && !text.contains("shared:") {
@@ -316,7 +318,7 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
                     _ => {
                         if let Some(wid) = extract_any_work_id(&text) {
                             let art = extract_artifact_id(&c).unwrap_or_else(|| "art_woken".into());
-                            if !c.last_results().iter().any(|r| r.text.contains("Resolved work item") || r.text.contains("\"status\":\"done\"")) {
+                            if !c.last_results().iter().any(|r| r.text.contains("status done") || r.text.contains("Resolved work item") || r.text.contains("\"status\":\"done\"")) {
                                 return tool("work", json!({ "action": "resolve", "id": wid, "evidence_refs": [art] }));
                             }
                         }
@@ -870,7 +872,7 @@ fn extract_work_id(c: &model::Conversation) -> Option<String> {
 }
 
 fn extract_any_work_id(text: &str) -> Option<String> {
-    let idx = text.find("work_")?;
+    let idx = text.rfind("work_")?;
     let id: String = text[idx..].chars().take_while(|ch| ch.is_ascii_alphanumeric() || *ch == '_').collect();
     (id.len() > 5).then_some(id)
 }
