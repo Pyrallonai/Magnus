@@ -289,7 +289,7 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
 
             // Bob's Magnus answering Alice's W5 `peer_request` inside Bob's compartment
             if text.contains("Confirm Q4 infra capacity status") && !text.contains("ECR-W5:") {
-                return Reply::Text("Infra capacity is green at 99.98% availability across all clusters.".into());
+                return complete("Infra capacity is green at 99.98% availability across all clusters.");
             }
 
             // Woken turns on continuing objectives (W1 email reply wake, W5 peer handoff wake)
