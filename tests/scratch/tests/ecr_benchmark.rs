@@ -259,16 +259,13 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
             let text = c.text();
 
             // Child runs spawned by W4 (`spawn_branch` with `prompt`)
-            if text.contains("CHILD_BRANCH_RESEARCH") {
+            if text.contains("CHILD_BRANCH_RESEARCH") && !text.contains("ECR-W4:") {
                 return match c.turn() {
                     0 => tool("artifact", json!({ "action": "create", "format": "md", "title": "Market Research Notes", "content": "# Research\nCompetitor pricing verified." })),
-                    _ => {
-                        let art = extract_artifact_id(&c).unwrap_or_else(|| "art_research".into());
-                        tool("task_complete", json!({ "summary": "Completed research branch.", "output_refs": [art] }))
-                    }
+                    _ => complete("Completed research branch."),
                 };
             }
-            if text.contains("CHILD_BRANCH_DECK") {
+            if text.contains("CHILD_BRANCH_DECK") && !text.contains("ECR-W4:") {
                 return match c.turn() {
                     0 => tool(
                         "artifact",
@@ -279,10 +276,7 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
                             "content": { "blocks": [{ "type": "title", "title": "Launch Executive Deck" }, { "type": "para", "runs": [{ "text": "Ready for Q4 launch." }] }] }
                         }),
                     ),
-                    _ => {
-                        let art = extract_artifact_id(&c).unwrap_or_else(|| "art_deck".into());
-                        tool("task_complete", json!({ "summary": "Completed deck branch.", "output_refs": [art] }))
-                    }
+                    _ => complete("Completed deck branch."),
                 };
             }
 
