@@ -581,7 +581,7 @@ impl Kernel {
                                 input: json!({
                                     "goal": prompt,
                                     "background": true,
-                                    "tools": a.input.get("tools").cloned().unwrap_or(Value::Null),
+                                    "tools": a.input.get("tools").filter(|v| v.is_array()).cloned().unwrap_or_else(|| json!([])),
                                 }),
                                 issuer: a.issuer,
                             };
