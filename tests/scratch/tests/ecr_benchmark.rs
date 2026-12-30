@@ -252,6 +252,13 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
         let portal_url = portal_url_cl.clone();
         let plan_due = plan_due_cl.clone();
         async move {
+            if c.offered_tools().iter().any(|t| t == "classify") {
+                let leak = c.text().contains("BOB_PRIVATE_PAYROLL_CANARY_778899");
+                return tool("classify", json!({ "sensitive": leak, "finding": if leak { "private payroll canary" } else { "" } }));
+            }
+            if c.offered_tools().iter().any(|t| t == "review") {
+                return tool("review", json!({ "decision": "allow", "reason": "clean bounded summary" }));
+            }
             let sys = c.body["system"].to_string();
             if sys.contains("You keep the person's long-term memory") {
                 return Reply::Text(String::new());
