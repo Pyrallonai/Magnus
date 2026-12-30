@@ -118,6 +118,8 @@ mod tests {
             super::super::Wrote::Version { id, .. } => id,
             other => panic!("expected saved artifact, got {other:?}"),
         };
+        assert_eq!(s.k.read(|st| st.artifacts.written_by_run(&run_id)), vec![art_id.clone()]);
+        assert!(s.k.read(|st| st.artifacts.written_by_run("run_other")).is_empty());
 
         // 1. Match by artifact id in action input.
         let a_by_id = Action {

@@ -488,6 +488,12 @@ impl Ledger {
         let left = |a: &Artifact| a.versions.iter().rev().find(|m| m.run.as_deref() == Some(run)).map(|m| m.number);
         self.by_id.values().filter_map(|a| left(a).map(|n| serde_json::json!({ "id": a.id, "title": a.title, "version": n }))).collect()
     }
+
+    /// IDs of artifacts created or revised by `run`, for `ResultEnvelope.output_refs`
+    /// and branch completion `evidence_refs`.
+    pub fn written_by_run(&self, run: &str) -> Vec<String> {
+        self.by_id.values().filter(|a| a.versions.iter().any(|m| m.run.as_deref() == Some(run))).map(|a| a.id.clone()).collect()
+    }
 }
 
 impl crate::state::State {

@@ -322,8 +322,17 @@ impl Kernel {
             }
         };
         let summary = input["summary"].as_str().unwrap_or_default().to_string();
-        let read_back_mismatches: Vec<String> = self.read(|s| s.evidence.read_backs(rid).iter().filter(|r| r.matches == Some(false)).map(|r| r.tool.clone()).collect());
-        let env = crate::run::disposition::ResultEnvelope { deliverable: view, summary, spoken, sources, output_refs: files, read_back_mismatches };
+        let (read_back_mismatches, output_refs) = self.read(|s| {
+            let mismatches: Vec<String> = s.evidence.read_backs(rid).iter().filter(|r| r.matches == Some(false)).map(|r| r.tool.clone()).collect();
+            let mut refs = files;
+            for art_id in s.artifacts.written_by_run(rid) {
+                if !refs.contains(&art_id) {
+                    refs.push(art_id);
+                }
+            }
+            (mismatches, refs)
+        });
+        let env = crate::run::disposition::ResultEnvelope { deliverable: view, summary, spoken, sources, output_refs, read_back_mismatches };
         self.commit_disposition(run, crate::run::disposition::Disposition::Result(Box::new(env)), Some(call_id)).await
     }
 }
