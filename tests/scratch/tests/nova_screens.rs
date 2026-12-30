@@ -108,7 +108,7 @@ async fn outcome_cockpit_renders_all_sections_and_resolves_decisions() {
                             "options": ["Net 30", "Net 45"]
                         }),
                     ),
-                    _ => tool("task_complete", json!({ "summary": "Accepted selected contract term." })),
+                    _ => complete("Accepted selected contract term."),
                 };
             }
             Reply::Text("Recorded.".into())

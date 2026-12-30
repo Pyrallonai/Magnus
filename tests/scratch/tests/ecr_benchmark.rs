@@ -434,11 +434,12 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
                     4 => tool("browser_click", json!({ "target": "Open Q4 Exports" })),
                     5 => tool("browser_click", json!({ "target": "Download Q4 CSV" })),
                     6 => tool("browser_downloads", json!({})),
-                    7 => {
-                        let dl_handle = extract_prefixed_token(&text, "dl:").unwrap_or_else(|| panic!("browser_downloads must expose dl: handle: {text}"));
+                    7 => tool("evidence_locate", json!({})),
+                    8 => {
+                        let dl_handle = extract_prefixed_token(&text, "dl:").unwrap_or_else(|| panic!("evidence_locate must expose dl: handle: {text}"));
                         tool("evidence_read", json!({ "handle": dl_handle }))
                     }
-                    8 => {
+                    9 => {
                         assert!(text.contains("Acme,88000") && text.contains("Globex,62000"), "downloaded CSV must be read via dl: handle: {text}");
                         tool(
                             "artifact",
@@ -460,7 +461,7 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
                             }),
                         )
                     }
-                    9 => {
+                    10 => {
                         let wid = extract_work_id(&c).unwrap_or_default();
                         let art = extract_artifact_id(&c).unwrap_or_else(|| "art_portal".into());
                         tool("work", json!({ "action": "resolve", "id": wid, "evidence_refs": [art] }))

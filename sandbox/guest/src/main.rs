@@ -539,7 +539,7 @@ fn start_display() {
         DISPLAY_SCRIPT.to_string()
     } else {
         format!(
-            "magnus-desktop virtual-start :{target_num} >/dev/null 2>&1; pgrep -f '[x]11vnc -display :{target_num} ' >/dev/null || (pkill -x x11vnc >/dev/null 2>&1 || true; x11vnc -display :{target_num} -rfbport 5901 -localhost -nopw -forever -shared -bg -o /tmp/x11vnc.log >/dev/null 2>&1)"
+            "magnus-desktop virtual-start :{target_num} >/dev/null 2>&1; if pgrep -x x11vnc >/dev/null && [ \"$(cat /tmp/magnus-vnc-display 2>/dev/null)\" = \":{target_num}\" ]; then :; else pkill -x x11vnc >/dev/null 2>&1 || true; printf ':{target_num}' > /tmp/magnus-vnc-display; x11vnc -display :{target_num} -rfbport 5901 -localhost -nopw -forever -shared -bg -o /tmp/x11vnc.log >/dev/null 2>&1; fi"
         )
     };
     let _ = std::process::Command::new("sh").arg("-c").arg(script).status();
@@ -549,7 +549,7 @@ fn start_display() {
 /// them it finds changes by scanning the screen a few lines at a time. The
 /// desktop has no compositor (sandbox/desktop/xfconf/xfwm4.xml), so the
 /// reports are exact.
-const DISPLAY_SCRIPT: &str = "export DISPLAY=:0; magnus-desktop start >/dev/null 2>&1; pgrep -f '[x]11vnc -display :0 ' >/dev/null || (pkill -x x11vnc >/dev/null 2>&1 || true; x11vnc -display :0 -rfbport 5901 -localhost -nopw -forever -shared -bg -o /tmp/x11vnc.log >/dev/null 2>&1)";
+const DISPLAY_SCRIPT: &str = "export DISPLAY=:0; magnus-desktop start >/dev/null 2>&1; if pgrep -x x11vnc >/dev/null && [ \"$(cat /tmp/magnus-vnc-display 2>/dev/null)\" = \":0\" ]; then :; else pkill -x x11vnc >/dev/null 2>&1 || true; printf ':0' > /tmp/magnus-vnc-display; x11vnc -display :0 -rfbport 5901 -localhost -nopw -forever -shared -bg -o /tmp/x11vnc.log >/dev/null 2>&1; fi";
 
 fn connect_vnc() -> Option<std::net::TcpStream> {
     (0..VNC_CONNECT_TRIES).find_map(|_| {

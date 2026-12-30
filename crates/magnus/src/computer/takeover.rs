@@ -496,10 +496,10 @@ impl Kernel {
         let b64 = base64::engine::general_purpose::STANDARD.encode(canonical.as_bytes());
         let _ = client::guest(socket, id, client::GuestRequest::write("/tmp/magnus-takeover-display", b64)).await;
         let script = if num == super::virtual_display::FOREGROUND_DISPLAY_NUM {
-            "export DISPLAY=:0; magnus-desktop start >/dev/null 2>&1; pgrep -f 'x11vnc -display :0 ' >/dev/null || (pkill -x x11vnc >/dev/null 2>&1 || true; x11vnc -display :0 -rfbport 5901 -localhost -nopw -forever -shared -bg -o /tmp/x11vnc.log >/dev/null 2>&1)".to_string()
+            "export DISPLAY=:0; magnus-desktop start >/dev/null 2>&1; if pgrep -x x11vnc >/dev/null && [ \"$(cat /tmp/magnus-vnc-display 2>/dev/null)\" = \":0\" ]; then :; else pkill -x x11vnc >/dev/null 2>&1 || true; printf ':0' > /tmp/magnus-vnc-display; x11vnc -display :0 -rfbport 5901 -localhost -nopw -forever -shared -bg -o /tmp/x11vnc.log >/dev/null 2>&1; fi".to_string()
         } else {
             format!(
-                "magnus-desktop virtual-start :{num} >/dev/null 2>&1; pgrep -f 'x11vnc -display :{num} ' >/dev/null || (pkill -x x11vnc >/dev/null 2>&1 || true; x11vnc -display :{num} -rfbport 5901 -localhost -nopw -forever -shared -bg -o /tmp/x11vnc.log >/dev/null 2>&1)"
+                "magnus-desktop virtual-start :{num} >/dev/null 2>&1; if pgrep -x x11vnc >/dev/null && [ \"$(cat /tmp/magnus-vnc-display 2>/dev/null)\" = \":{num}\" ]; then :; else pkill -x x11vnc >/dev/null 2>&1 || true; printf ':{num}' > /tmp/magnus-vnc-display; x11vnc -display :{num} -rfbport 5901 -localhost -nopw -forever -shared -bg -o /tmp/x11vnc.log >/dev/null 2>&1; fi"
             )
         };
         let _ = client::guest(socket, id, client::GuestRequest::exec(script, 10)).await;
