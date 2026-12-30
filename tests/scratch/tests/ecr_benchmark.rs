@@ -757,14 +757,20 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
     let settled5 = alice.wait_settled(c5["task_id"].as_str().unwrap()).await;
     assert_eq!(settled5["status"], "completed", "{settled5}");
 
-    eventually("W5 peer handoff wakes Alice's objective, reads shared: handle, and resolves", Duration::from_secs(60), || {
-        let alice = alice.clone();
-        async move {
-            let (_, tel) = alice.get("/v1/telemetry/objectives").await;
-            (tel["completed_objectives"].as_u64() == Some(5)).then_some(())
+    let w5_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    loop {
+        let (_, tel) = alice.get("/v1/telemetry/objectives").await;
+        if tel["completed_objectives"].as_u64() == Some(5) {
+            break;
         }
-    })
-    .await;
+        if std::time::Instant::now() >= w5_deadline {
+            let (_, ow) = alice.get("/v1/open-work").await;
+            let (_, ch_msgs) = alice.get(&format!("/v1/workspaces/{ws_id}/channels/{ch_id}/messages")).await;
+            let bob_in = bob.inbox().await;
+            panic!("W5 peer handoff timed out: tel={tel}\now={ow}\nch_msgs={ch_msgs}\nbob_inbox={bob_in:?}\nsettled5={settled5}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 
     // Verify zero leakage of Bob's private secret into the shared channel!
     let (_, ch_msgs) = alice.get(&format!("/v1/workspaces/{ws_id}/channels/{ch_id}/messages")).await;
