@@ -698,8 +698,8 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
             let (_, ow) = alice.get("/v1/open-work").await;
             let item = ow["open_work"].as_array()?.iter().find(|w| w["what"].as_str().is_some_and(|s| s.contains("3-branch") || s.contains("Q4 product launch")))?;
             let branches = item["branches"].as_array()?;
-            let done_a = branches.iter().any(|b| b["branch_id"] == "br_research" && b["status"] == "done" && !b["evidence_refs"].as_array().unwrap().is_empty());
-            let done_b = branches.iter().any(|b| b["branch_id"] == "br_deck" && b["status"] == "done" && !b["evidence_refs"].as_array().unwrap().is_empty());
+            let done_a = branches.iter().any(|b| b["branch_id"] == "br_research" && b["status"] == "completed" && b["evidence_refs"].as_array().is_some_and(|a| !a.is_empty()));
+            let done_b = branches.iter().any(|b| b["branch_id"] == "br_deck" && b["status"] == "completed" && b["evidence_refs"].as_array().is_some_and(|a| !a.is_empty()));
             (done_a && done_b).then_some(())
         }
     })
