@@ -560,8 +560,8 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
                             json!({
                                 "workspace": ws,
                                 "channel": ch,
-                                "to": "bob",
-                                "question": "Confirm Q4 infra capacity status",
+                                "to_person": "bob",
+                                "request": "Confirm Q4 infra capacity status",
                                 "disclosure_scope": "summary_only",
                                 "work_id": wid,
                                 "branch_id": "br_infra"
