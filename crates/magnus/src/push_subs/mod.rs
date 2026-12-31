@@ -168,7 +168,7 @@ impl Kernel {
                 let want = !self.read(|s| s.identity.is_turned_off(person)) && self.connected(c, person) && usable;
                 let (have, failed) = self.read(|s| (s.push.sub(person, &c.name, *ch), s.push.failed(person, &c.name, *ch)));
                 let expected_res = match kind {
-                    Kind::GmailWatch { topic } => Some(topic.as_str()),
+                    Kind::GoogleGmail { topic } => Some(topic.as_str()),
                     _ => None,
                 };
                 let st = step_with_resource(want, have.as_ref(), failed, base.as_deref(), expected_res, now);
