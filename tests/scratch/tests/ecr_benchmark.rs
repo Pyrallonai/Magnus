@@ -298,6 +298,9 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
                 || (!text.contains("ECR-W") && text.contains("continuing work")))
                 && extract_any_work_id(&text).is_some()
             {
+                if text.contains("Q4 product launch") || text.contains("3-branch") || text.contains("br_legal") {
+                    return Reply::Text("Waiting for legal sign-off on br_legal.".into());
+                }
                 if (text.contains("peer_started") || text.contains("Coordinate Q4 infra") || text.contains("Bob infra")) && !text.contains("shared:") {
                     return Reply::Text("Waiting for Bob's peer handoff reply.".into());
                 }
