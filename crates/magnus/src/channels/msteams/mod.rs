@@ -305,7 +305,7 @@ pub fn schedule(k: Arc<Kernel>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channels::AskAction;
+    use crate::channels::AskButton;
 
     #[test]
     fn approval_card_renders_grace_and_multi_choice_actions() {
@@ -314,7 +314,7 @@ mod tests {
             text: "Sending email in 2m".into(),
             open_url: Some("https://magnus.example/#/briefing".into()),
             decide: false,
-            actions: vec![AskAction { action: "grace_cancel:2".into(), label: "Cancel".into() }, AskAction { action: "grace_send_now:2".into(), label: "Send now".into() }],
+            actions: vec![AskButton { action: "grace_cancel:2".into(), label: "Cancel".into() }, AskButton { action: "grace_send_now:2".into(), label: "Send now".into() }],
             signed_links: vec![],
         };
         let card = approval_card(&ask);

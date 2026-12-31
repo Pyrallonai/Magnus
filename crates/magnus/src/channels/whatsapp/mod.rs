@@ -246,7 +246,7 @@ pub fn schedule(k: Arc<Kernel>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::channels::AskAction;
+    use crate::channels::AskButton;
 
     #[test]
     fn interactive_ask_renders_custom_actions_capped_at_three() {
@@ -256,10 +256,10 @@ mod tests {
             open_url: None,
             decide: false,
             actions: vec![
-                AskAction { action: "grace_cancel:3".into(), label: "Cancel".into() },
-                AskAction { action: "grace_send_now:3".into(), label: "Send now".into() },
-                AskAction { action: "approve".into(), label: "Approve".into() },
-                AskAction { action: "reject".into(), label: "Reject".into() },
+                AskButton { action: "grace_cancel:3".into(), label: "Cancel".into() },
+                AskButton { action: "grace_send_now:3".into(), label: "Send now".into() },
+                AskButton { action: "approve".into(), label: "Approve".into() },
+                AskButton { action: "reject".into(), label: "Reject".into() },
             ],
             signed_links: vec![],
         };
