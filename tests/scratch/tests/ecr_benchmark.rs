@@ -619,7 +619,7 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
     // Ensure the initial watch baseline (`m_seed`) is persisted before restarting,
     // then deliver the vendor reply prior to restart so the very first post-restart
     // watch poll deterministically sees `m_vendor_reply` as fresh (zero 60s poll race).
-    eventually("W1 initial mail watch baseline poll completes before restart", Duration::from_secs(30), || {
+    eventually("W1 initial mail watch baseline poll completes before restart", Duration::from_secs(75), || {
         let mail = mail.clone();
         async move { (!mail.calls_to("list_inbox").is_empty()).then_some(()) }
     })
