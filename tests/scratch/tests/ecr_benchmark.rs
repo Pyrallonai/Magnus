@@ -711,18 +711,29 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
 
     // Prove the 2 independent `prompt`-spawned child branches complete with verified
     // `output_refs` WHILE the parent objective is still suspended on `br_legal`!
-    eventually("sibling branches br_research and br_deck finish while br_legal is blocked", Duration::from_secs(30), || {
-        let alice = alice.clone();
-        async move {
-            let (_, ow) = alice.get("/v1/open-work").await;
-            let item = ow["open_work"].as_array()?.iter().find(|w| w["what"].as_str().is_some_and(|s| s.contains("3-branch") || s.contains("Q4 product launch")))?;
-            let branches = item["branches"].as_array()?;
-            let done_a = branches.iter().any(|b| b["branch_id"] == "br_research" && b["status"] == "completed" && b["evidence_refs"].as_array().is_some_and(|a| !a.is_empty()));
-            let done_b = branches.iter().any(|b| b["branch_id"] == "br_deck" && b["status"] == "completed" && b["evidence_refs"].as_array().is_some_and(|a| !a.is_empty()));
-            (done_a && done_b).then_some(())
+    let w4_deadline = std::time::Instant::now() + Duration::from_secs(30);
+    let mut last_ow = serde_json::Value::Null;
+    loop {
+        let (_, ow) = alice.get("/v1/open-work").await;
+        let done = ow["open_work"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|w| w["what"].as_str().is_some_and(|s| s.contains("3-branch") || s.contains("Q4 product launch"))))
+            .and_then(|item| item["branches"].as_array())
+            .is_some_and(|branches| {
+                let done_a = branches.iter().any(|b| b["branch_id"] == "br_research" && b["status"] == "completed" && b["evidence_refs"].as_array().is_some_and(|a| !a.is_empty()));
+                let done_b = branches.iter().any(|b| b["branch_id"] == "br_deck" && b["status"] == "completed" && b["evidence_refs"].as_array().is_some_and(|a| !a.is_empty()));
+                done_a && done_b
+            });
+        if done {
+            break;
         }
-    })
-    .await;
+        last_ow = ow;
+        if std::time::Instant::now() >= w4_deadline {
+            let (_, arts) = alice.get("/v1/artifacts").await;
+            panic!("timed out after 30s waiting for sibling branches br_research and br_deck: st4={st4}\now={last_ow}\narts={arts}");
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 
     // Unblock `br_legal` (the 1 human intervention in this benchmark suite).
     let inbox_items = alice.inbox().await;
