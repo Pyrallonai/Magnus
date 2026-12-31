@@ -616,13 +616,14 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
     let settled1 = alice.wait_settled(c1["task_id"].as_str().unwrap()).await;
     assert_eq!(settled1["status"], "completed", "{settled1}");
 
-    // Restart server on the same Postgres DB to prove durable wait & staged state!
-    app.restart().await;
-    let alice = app.api("alice");
-    let bob = app.api("bob");
-    let carol = app.api("carol");
-
-    // Deliver vendor reply into `mail`; scheduled watch poll wakes W1 and resolves it hands-free!
+    // Ensure the initial watch baseline (`m_seed`) is persisted before restarting,
+    // then deliver the vendor reply prior to restart so the very first post-restart
+    // watch poll deterministically sees `m_vendor_reply` as fresh (zero 60s poll race).
+    eventually("W1 initial mail watch baseline poll completes before restart", Duration::from_secs(30), || {
+        let mail = mail.clone();
+        async move { (!mail.calls_to("list_inbox").is_empty()).then_some(()) }
+    })
+    .await;
     mail.set_world(
         "inbox",
         json!([
@@ -630,6 +631,13 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
             { "id": "m_vendor_reply", "thread_id": "th_vendor_1", "from": "cfo@vendor.example", "subject": "Re: Q4 Renewal Terms", "body": "Approved Q4 renewal at $120,000." }
         ]),
     );
+
+    // Restart server on the same Postgres DB to prove durable wait & staged state!
+    app.restart().await;
+    let alice = app.api("alice");
+    let bob = app.api("bob");
+    let carol = app.api("carol");
+
     eventually("W1 objective wakes and resolves after vendor reply across restart", Duration::from_secs(90), || {
         let alice = alice.clone();
         async move {

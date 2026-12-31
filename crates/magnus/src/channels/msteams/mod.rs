@@ -181,7 +181,15 @@ impl Msteams {
 
 fn approval_card(ask: &Ask) -> Value {
     let mut actions = Vec::new();
-    if ask.decide {
+    if !ask.actions.is_empty() {
+        for act in &ask.actions {
+            actions.push(json!({
+                "type": "Action.Submit",
+                "title": act.label,
+                "data": { "magnus_action": act.action, "item": ask.item }
+            }));
+        }
+    } else if ask.decide {
         actions.push(json!({
             "type": "Action.Submit",
             "title": "Approve",
@@ -196,7 +204,7 @@ fn approval_card(ask: &Ask) -> Value {
     if let Some(url) = &ask.open_url {
         actions.push(json!({
             "type": "Action.OpenUrl",
-            "title": if ask.decide { "Change" } else { "Open in Magnus" },
+            "title": if ask.decide || !ask.actions.is_empty() { "Change" } else { "Open in Magnus" },
             "url": url
         }));
     }
@@ -292,4 +300,28 @@ pub fn schedule(k: Arc<Kernel>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::channels::AskAction;
+
+    #[test]
+    fn approval_card_renders_grace_and_multi_choice_actions() {
+        let ask = Ask {
+            item: "item_grace_1".into(),
+            text: "Sending email in 2m".into(),
+            open_url: Some("https://magnus.example/#/briefing".into()),
+            decide: false,
+            actions: vec![AskAction { action: "grace_cancel:2".into(), label: "Cancel".into() }, AskAction { action: "grace_send_now:2".into(), label: "Send now".into() }],
+            signed_links: vec![],
+        };
+        let card = approval_card(&ask);
+        let actions = card["attachments"][0]["content"]["actions"].as_array().unwrap();
+        assert_eq!(actions.len(), 3);
+        assert_eq!(actions[0]["data"]["magnus_action"], "grace_cancel:2");
+        assert_eq!(actions[1]["data"]["magnus_action"], "grace_send_now:2");
+        assert_eq!(actions[2]["type"], "Action.OpenUrl");
+    }
 }

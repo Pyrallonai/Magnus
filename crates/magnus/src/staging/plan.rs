@@ -130,7 +130,10 @@ impl super::Ledger {
             }
             let is_mail_or_chat = match &item.kind {
                 super::StageKind::NativeDraft { .. } => true,
-                super::StageKind::MagnusHeld => matches!(item.app.as_str(), "google" | "microsoft" | "gmail" | "outlook" | "google-workspace" | "microsoft-365" | "slack"),
+                super::StageKind::MagnusHeld => matches!(
+                    item.app.as_str(),
+                    "google" | "microsoft" | "gmail" | "outlook" | "google-workspace" | "microsoft-365" | "mail" | "email" | "slack" | "msteams" | "telegram" | "whatsapp"
+                ),
                 super::StageKind::CalendarSilentEvent => false,
             };
             if !is_mail_or_chat || !crate::open_work::same_app(Some(&item.app), app) {

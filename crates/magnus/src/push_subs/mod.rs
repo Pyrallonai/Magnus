@@ -50,13 +50,19 @@ pub enum Step {
 /// person uses the app now. `base`: the server's public address, if any.
 /// `failed`: the last failure, which holds back a new try for a while.
 pub fn step(want: bool, have: Option<&Sub>, failed: Option<DateTime<Utc>>, base: Option<&str>, now: DateTime<Utc>) -> Step {
+    step_with_resource(want, have, failed, base, None, now)
+}
+
+/// Like [`step`], also forcing [`Step::Replace`] when the expected provider
+/// resource (such as `[server] gmail_watch_topic`) changed on an active subscription.
+pub fn step_with_resource(want: bool, have: Option<&Sub>, failed: Option<DateTime<Utc>>, base: Option<&str>, expected_resource: Option<&str>, now: DateTime<Utc>) -> Step {
     let Some(base) = base.filter(|_| want) else { return if have.is_some() { Step::Remove } else { Step::Keep } };
     if failed.is_some_and(|f| now.signed_duration_since(f).num_minutes() < RETRY_AFTER_MINUTES) {
         return Step::Keep;
     }
     match have {
         None => Step::Create,
-        Some(s) if s.base != base || s.expires <= now => Step::Replace,
+        Some(s) if s.base != base || s.expires <= now || expected_resource.is_some_and(|r| s.resource.as_deref() != Some(r)) => Step::Replace,
         Some(s) if s.expires.signed_duration_since(now).num_hours() < RENEW_BEFORE_HOURS => Step::Renew,
         Some(_) => Step::Keep,
     }
@@ -161,7 +167,11 @@ impl Kernel {
                 let usable = account.as_ref().is_some_and(|a| !self.account_lapsed(c, a));
                 let want = !self.read(|s| s.identity.is_turned_off(person)) && self.connected(c, person) && usable;
                 let (have, failed) = self.read(|s| (s.push.sub(person, &c.name, *ch), s.push.failed(person, &c.name, *ch)));
-                let st = step(want, have.as_ref(), failed, base.as_deref(), now);
+                let expected_res = match kind {
+                    Kind::GmailWatch { topic } => Some(topic.as_str()),
+                    _ => None,
+                };
+                let st = step_with_resource(want, have.as_ref(), failed, base.as_deref(), expected_res, now);
                 if st != Step::Keep {
                     let account = account.unwrap_or_else(|| AccountRef::primary(person));
                     self.push_sub_step(ep, c, *ch, kind, &account, st, have, base.as_deref().unwrap_or_default(), now).await;
@@ -357,5 +367,13 @@ mod tests {
         assert!(panicked.is_err());
         let t3 = t2 + chrono::Duration::seconds(PUSH_SUBS_EVERY_SECS + 5);
         assert!(g1.try_acquire(t3).is_some(), "RunningGuard did not release running flag on panic");
+    }
+
+    #[test]
+    fn gmail_watch_topic_change_forces_replace() {
+        let mut s = sub(B, t(48));
+        s.resource = Some("projects/p/topics/old-topic".into());
+        assert_eq!(step_with_resource(true, Some(&s), None, Some(B), Some("projects/p/topics/old-topic"), t(0)), Step::Keep);
+        assert_eq!(step_with_resource(true, Some(&s), None, Some(B), Some("projects/p/topics/new-topic"), t(0)), Step::Replace);
     }
 }

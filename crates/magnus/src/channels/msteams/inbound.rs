@@ -141,25 +141,25 @@ async fn resolve_sender(
 
 async fn handle_card_action(k: &Arc<Kernel>, ms: &Msteams, act: &Activity, chat: &str, sender_id: &str) -> Result<()> {
     let Some(val) = &act.value else { return Ok(()) };
-    let action = val["magnus_action"].as_str().unwrap_or_default();
-    let item = val["item"].as_str().unwrap_or_default();
-    let decision = match action {
-        "approve" => "approve",
-        "reject" => "reject",
-        _ => return Ok(()),
-    };
-    if item.is_empty() {
+    let action = val["magnus_action"].as_str().map(str::trim).unwrap_or_default();
+    let item = val["item"].as_str().map(str::trim).unwrap_or_default();
+    let valid_action = matches!(action, "approve" | "reject" | "always" | "answer" | "decline")
+        || action.starts_with("grace_cancel:")
+        || action.starts_with("grace_send_now:")
+        || action.starts_with("opt:");
+    if !valid_action || item.is_empty() {
         return Ok(());
     }
     let Some(b) = k.read(|s| s.channels.bound(CHANNEL, sender_id).cloned()).filter(|b| k.person(&b.person).is_some()) else {
         return Ok(());
     };
-    let reply_id = act.id.as_str();
+    let reply_id = act.id.trim();
     let Some(sent) = turn::may_decide(k, CHANNEL, &b, item, None) else {
         let _ = ms.post_activity(chat, Some(reply_id), json!({ "type": "message", "text": "That approval is no longer open." })).await;
         return Ok(());
     };
-    let note = turn::decide(k, CHANNEL, &b, item, decision).await?;
+    let cmd_id = (!reply_id.is_empty()).then(|| format!("msteams:{reply_id}"));
+    let note = turn::decide_action(k, CHANNEL, &b, item, action, cmd_id).await?;
     let to = crate::channels::Binding { chat: sent.chat.clone(), ..b };
     let _ = deliver::settle_one(k, ms, &to, item, &sent.message).await;
     let _ = ms.post_activity(chat, Some(reply_id), json!({ "type": "message", "text": note })).await;
@@ -251,11 +251,21 @@ async fn messages(State(k): K, headers: HeaderMap, body: Bytes) -> Response {
         .clone()
         .or_else(|| act.channel_data.as_ref().and_then(|d| d.pointer("/tenant/id").and_then(Value::as_str).map(String::from)))
         .unwrap_or_else(|| "msteams".into());
-    let asked = Change::Asked { person: person.id.clone(), channel: CHANNEL.into(), task: ready.task.clone(), workspace, chat: encoded_chat, thread: conv_id.to_string() };
+    let asked = Change::Asked {
+        person: person.id.clone(),
+        channel: CHANNEL.into(),
+        task: ready.task.clone(),
+        workspace: workspace.clone(),
+        chat: encoded_chat.clone(),
+        thread: conv_id.to_string(),
+    };
     let by = ready.by().to_string();
     ready.after(&by, Ev::Channel(asked));
-    if let Err(e) = k.go(ready).await {
-        tracing::warn!("msteams: mention task failed: {e:#}");
+    match k.go(ready).await {
+        Ok((task_id, _)) => {
+            let _ = k.bind_channel_origin_to_work(&person.id, CHANNEL, Some(&workspace), Some(&encoded_chat), conv_id, &task_id).await;
+        }
+        Err(e) => tracing::warn!("msteams: mention task failed: {e:#}"),
     }
     StatusCode::OK.into_response()
 }

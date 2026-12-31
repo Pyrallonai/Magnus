@@ -188,18 +188,27 @@ async fn handle_message(k: &Arc<Kernel>, wa: &Whatsapp, val: &Value, msg: &Value
 
     if msg_type == "interactive" {
         let btn_id = msg.pointer("/interactive/button_reply/id").and_then(Value::as_str).unwrap_or_default();
-        let (decision, item) = if let Some(id) = btn_id.strip_prefix(APPROVE_PREFIX) {
+        let (action, item) = if let Some(id) = btn_id.strip_prefix(APPROVE_PREFIX) {
             ("approve", id)
         } else if let Some(id) = btn_id.strip_prefix(REJECT_PREFIX) {
             ("reject", id)
+        } else if let Some(rest) = btn_id.strip_prefix(super::ACTION_PREFIX) {
+            let Some((act, id)) = rest.rsplit_once(':') else {
+                return Ok(());
+            };
+            (act, id)
         } else {
             return Ok(());
         };
+        if action.is_empty() || item.is_empty() {
+            return Ok(());
+        }
         let Some(sent) = turn::may_decide(k, CHANNEL, &binding, item, None) else {
             let _ = wa.send_text(from, "That approval is no longer open.").await;
             return Ok(());
         };
-        let note = turn::decide(k, CHANNEL, &binding, item, decision).await?;
+        let cmd_id = (!msg_id.is_empty()).then(|| format!("whatsapp:{msg_id}"));
+        let note = turn::decide_action(k, CHANNEL, &binding, item, action, cmd_id).await?;
         let to = crate::channels::Binding { chat: sent.chat.clone(), ..binding };
         let _ = deliver::settle_one(k, wa, &to, item, &sent.message).await;
         let _ = wa.send_text(from, &note).await;

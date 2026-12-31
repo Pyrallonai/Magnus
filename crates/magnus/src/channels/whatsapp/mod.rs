@@ -35,9 +35,12 @@ pub const MESSAGE_MAX_CHARS: usize = 4096;
 pub const BUTTON_TITLE_MAX_CHARS: usize = 20;
 /// Maximum interactive message body length allowed by WhatsApp Cloud API.
 pub const INTERACTIVE_BODY_MAX_CHARS: usize = 1024;
+/// Maximum interactive reply buttons supported by WhatsApp Cloud API.
+pub const WHATSAPP_MAX_BUTTONS: usize = 3;
 /// Interactive button ID prefixes.
 pub const APPROVE_PREFIX: &str = "approve:";
 pub const REJECT_PREFIX: &str = "reject:";
+pub const ACTION_PREFIX: &str = "act:";
 const CONNECT_WAIT_SECS: Duration = Duration::from_secs(10);
 const CALL_TIMEOUT_SECS: Duration = Duration::from_secs(20);
 
@@ -135,8 +138,28 @@ fn interactive_ask(to: &str, ask: &Ask) -> Value {
         None => ask.text.clone(),
     };
     let body_text: String = full.chars().take(INTERACTIVE_BODY_MAX_CHARS).collect();
-    let approve_title: String = "Approve".chars().take(BUTTON_TITLE_MAX_CHARS).collect();
-    let reject_title: String = "Reject".chars().take(BUTTON_TITLE_MAX_CHARS).collect();
+    let buttons: Vec<Value> = if !ask.actions.is_empty() {
+        ask.actions
+            .iter()
+            .take(WHATSAPP_MAX_BUTTONS)
+            .map(|act| {
+                let id = match act.action.as_str() {
+                    "approve" => format!("{APPROVE_PREFIX}{}", ask.item),
+                    "reject" => format!("{REJECT_PREFIX}{}", ask.item),
+                    other => format!("{ACTION_PREFIX}{other}:{}", ask.item),
+                };
+                let title: String = act.label.chars().take(BUTTON_TITLE_MAX_CHARS).collect();
+                json!({ "type": "reply", "reply": { "id": id, "title": title } })
+            })
+            .collect()
+    } else {
+        let approve_title: String = "Approve".chars().take(BUTTON_TITLE_MAX_CHARS).collect();
+        let reject_title: String = "Reject".chars().take(BUTTON_TITLE_MAX_CHARS).collect();
+        vec![
+            json!({ "type": "reply", "reply": { "id": format!("{APPROVE_PREFIX}{}", ask.item), "title": approve_title } }),
+            json!({ "type": "reply", "reply": { "id": format!("{REJECT_PREFIX}{}", ask.item), "title": reject_title } }),
+        ]
+    };
     json!({
         "messaging_product": "whatsapp",
         "recipient_type": "individual",
@@ -145,12 +168,7 @@ fn interactive_ask(to: &str, ask: &Ask) -> Value {
         "interactive": {
             "type": "button",
             "body": { "text": body_text },
-            "action": {
-                "buttons": [
-                    { "type": "reply", "reply": { "id": format!("{APPROVE_PREFIX}{}", ask.item), "title": approve_title } },
-                    { "type": "reply", "reply": { "id": format!("{REJECT_PREFIX}{}", ask.item), "title": reject_title } }
-                ]
-            }
+            "action": { "buttons": buttons }
         }
     })
 }
@@ -170,7 +188,7 @@ impl Outbound for Whatsapp {
     }
 
     async fn ask(&self, to: &Binding, ask: &Ask) -> Result<String> {
-        if ask.decide {
+        if !ask.actions.is_empty() || ask.decide {
             self.post_graph(interactive_ask(&to.chat, ask)).await
         } else {
             let full = match &ask.open_url {
@@ -223,4 +241,33 @@ pub fn schedule(k: Arc<Kernel>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::channels::AskAction;
+
+    #[test]
+    fn interactive_ask_renders_custom_actions_capped_at_three() {
+        let ask = Ask {
+            item: "item_grace_2".into(),
+            text: "Sending email in 2m".into(),
+            open_url: None,
+            decide: false,
+            actions: vec![
+                AskAction { action: "grace_cancel:3".into(), label: "Cancel".into() },
+                AskAction { action: "grace_send_now:3".into(), label: "Send now".into() },
+                AskAction { action: "approve".into(), label: "Approve".into() },
+                AskAction { action: "reject".into(), label: "Reject".into() },
+            ],
+            signed_links: vec![],
+        };
+        let payload = interactive_ask("15551234567", &ask);
+        let buttons = payload["interactive"]["action"]["buttons"].as_array().unwrap();
+        assert_eq!(buttons.len(), WHATSAPP_MAX_BUTTONS);
+        assert_eq!(buttons[0]["reply"]["id"], "act:grace_cancel:3:item_grace_2");
+        assert_eq!(buttons[1]["reply"]["id"], "act:grace_send_now:3:item_grace_2");
+        assert_eq!(buttons[2]["reply"]["id"], "approve:item_grace_2");
+    }
 }
