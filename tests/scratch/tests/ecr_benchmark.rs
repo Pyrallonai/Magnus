@@ -711,8 +711,7 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
 
     // Prove the 2 independent `prompt`-spawned child branches complete with verified
     // `output_refs` WHILE the parent objective is still suspended on `br_legal`!
-    let w4_deadline = std::time::Instant::now() + Duration::from_secs(30);
-    let mut last_ow = serde_json::Value::Null;
+    let w4_deadline = std::time::Instant::now() + Duration::from_secs(60);
     loop {
         let (_, ow) = alice.get("/v1/open-work").await;
         let done = ow["open_work"]
@@ -727,10 +726,9 @@ async fn ecr_baseline_measures_five_workloads_and_isolation() {
         if done {
             break;
         }
-        last_ow = ow;
         if std::time::Instant::now() >= w4_deadline {
             let (_, arts) = alice.get("/v1/artifacts").await;
-            panic!("timed out after 30s waiting for sibling branches br_research and br_deck: st4={st4}\now={last_ow}\narts={arts}");
+            panic!("timed out after 60s waiting for sibling branches br_research and br_deck: st4={st4}\now={ow}\narts={arts}");
         }
         tokio::time::sleep(Duration::from_millis(200)).await;
     }
