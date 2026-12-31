@@ -256,10 +256,10 @@ mod tests {
             open_url: None,
             decide: false,
             actions: vec![
-                AskButton { action: "grace_cancel:3".into(), label: "Cancel".into() },
-                AskButton { action: "grace_send_now:3".into(), label: "Send now".into() },
-                AskButton { action: "approve".into(), label: "Approve".into() },
-                AskButton { action: "reject".into(), label: "Reject".into() },
+                AskButton { action: "grace_cancel:3".into(), label: "Cancel".into(), style: "danger" },
+                AskButton { action: "grace_send_now:3".into(), label: "Send now".into(), style: "primary" },
+                AskButton { action: "approve".into(), label: "Approve".into(), style: "primary" },
+                AskButton { action: "reject".into(), label: "Reject".into(), style: "danger" },
             ],
             signed_links: vec![],
         };
