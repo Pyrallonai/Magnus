@@ -279,7 +279,7 @@ fn request_body(model: &str, settings: &Value, system: &str, messages: &[proto::
         body["thinking"] = json!({ "type": "adaptive" });
         let effort = match level {
             Some("off") => Some("low"),
-            Some(l @ ("low" | "medium" | "high")) => Some(l),
+            Some(l @ ("low" | "medium" | "high" | "max")) => Some(l),
             _ => None,
         };
         if let Some(e) = effort {
@@ -295,7 +295,7 @@ fn request_body(model: &str, settings: &Value, system: &str, messages: &[proto::
             Some("off") => None,
             Some("low") => Some(THINKING_BUDGET_LOW_TOKENS),
             Some("medium") => Some(THINKING_BUDGET_MEDIUM_TOKENS),
-            Some("high") => Some(THINKING_BUDGET_HIGH_TOKENS),
+            Some("high" | "max") => Some(THINKING_BUDGET_HIGH_TOKENS),
             _ => settings["thinking_budget"].as_u64(),
         };
         // Anthropic rejects requests where `thinking.budget_tokens >= max_tokens`

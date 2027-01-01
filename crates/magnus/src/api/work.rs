@@ -163,15 +163,15 @@ pub(super) async fn submit(State(k): K, Caller(p): Caller, Body(b): Body<Value>)
     })
 }
 
-/// Optional per-request reasoning effort (`off`, `low`, `medium`, `high`).
+/// Optional per-request reasoning effort (`off`, `low`, `medium`, `high`, `max`).
 pub(crate) fn chosen_reasoning(b: &Value) -> ApiResult<Option<String>> {
     let Some(raw) = b["model"]["reasoning"].as_str().map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
     };
-    if matches!(raw, "off" | "low" | "medium" | "high") {
+    if matches!(raw, "off" | "low" | "medium" | "high" | "max") {
         Ok(Some(raw.to_string()))
     } else {
-        refuse(StatusCode::BAD_REQUEST, "reasoning must be one of: off, low, medium, high")
+        refuse(StatusCode::BAD_REQUEST, "reasoning must be one of: off, low, medium, high, max")
     }
 }
 

@@ -248,7 +248,7 @@ pub(crate) fn request_body(p: &CompleteParams) -> Value {
             "off" => custom.or(Some(THINKING_BUDGET_OFF_TOKENS)),
             "low" => custom.or(Some(THINKING_BUDGET_LOW_TOKENS)),
             "medium" => custom.or(Some(THINKING_BUDGET_MEDIUM_TOKENS)),
-            "high" => custom.or(Some(THINKING_BUDGET_HIGH_TOKENS)),
+            "high" | "max" => custom.or(Some(THINKING_BUDGET_HIGH_TOKENS)),
             _ => None,
         };
         if let Some(b) = budget {

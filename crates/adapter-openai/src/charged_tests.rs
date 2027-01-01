@@ -193,3 +193,90 @@ async fn rejects_ssrf_provider_and_version_urls() {
         assert!(matches!(events.last(), Some(Event::Error { class: ErrorClass::InvalidRequest, .. })), "{events:?}");
     }
 }
+
+#[tokio::test]
+async fn catalog_refreshes_oauth_token_on_401_and_returns_grok_5() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        for _ in 0..3 {
+            let (mut s, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            let n = s.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]);
+            let (status, body) = if req.starts_with("POST /token ") {
+                ("200 OK", r#"{"access_token":"fresh-tok","refresh_token":"ref-2","expires_in":3600}"#)
+            } else if req.contains("authorization: Bearer fresh-tok") || req.contains("Authorization: Bearer fresh-tok") {
+                ("200 OK", r#"{"data":[{"id":"grok-5-beta"},{"id":"grok-4.7"}]}"#)
+            } else {
+                ("401 Unauthorized", r#"{"error":{"message":"token expired"}}"#)
+            };
+            let resp = format!("HTTP/1.1 {status}\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}", body.len());
+            s.write_all(resp.as_bytes()).await.unwrap();
+        }
+    });
+
+    let sock = std::env::temp_dir().join(format!("magnus-catalog-401-{}.sock", std::process::id()));
+    let _ = std::fs::remove_file(&sock);
+    let sock_srv = sock.clone();
+    let srv = tokio::spawn(async move {
+        let _ = proto::serve(&sock_srv, move |req, sink| handle(build_http_client().unwrap(), req, sink)).await;
+    });
+    for _ in 0..50 {
+        if sock.exists() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+
+    let settings = json!({
+        "api": "chat",
+        "base_url": format!("http://{addr}"),
+        "models_path": "/models-v2",
+        "auth": {
+            "kind": "oauth_device",
+            "token_url": format!("http://{addr}/token"),
+            "client_id": "test-client"
+        }
+    });
+    let future_exp = chrono::Utc::now().timestamp() + 3600;
+    let cred = json!({ "access_token": "stale-tok", "refresh_token": "ref-1", "expires_at": future_exp }).to_string();
+    let mut call = proto::Call::open(&sock, Request::Catalog { settings, credential: Some(cred) }).await.unwrap();
+    let mut events = vec![];
+    while let Some(ev) = call.next().await.unwrap() {
+        events.push(ev);
+    }
+    srv.abort();
+    server.abort();
+    let _ = std::fs::remove_file(&sock);
+
+    assert!(events.iter().any(|e| matches!(e, Event::Credential { value } if value.contains("fresh-tok"))), "expected refreshed credential event: {events:?}");
+    let models = events
+        .iter()
+        .find_map(|e| match e {
+            Event::Catalog { models } => Some(models.iter().map(|m| m.id.as_str()).collect::<Vec<_>>()),
+            _ => None,
+        })
+        .expect("expected Catalog event after 401 refresh retry");
+    assert_eq!(models, vec!["grok-5-beta", "grok-4.7"]);
+}
+
+#[test]
+fn grok_5_pricing_and_max_reasoning_effort_work() {
+    let settings = json!({
+        "reasoning_effort": "max",
+        "prices": {
+            "grok-4": { "input": 2.0, "output": 6.0, "cache_read": 0.5 },
+            "grok-5": { "input": 2.0, "output": 6.0, "cache_read": 0.2 },
+        }
+    });
+    let u = Usage { input_tokens: 1_000_000, output_tokens: 1_000_000, cache_read_tokens: 500_000, ..zero_usage() };
+    let c = cost(&settings, "grok-5-beta", &u).expect("grok-5-beta should be priced");
+    assert!((c - 7.1).abs() < 1e-6, "got {c}");
+
+    let p =
+        CompleteParams { model: "grok-5-beta".into(), settings, credential: None, system: String::new(), messages: vec![], tools: vec![], max_tokens: 1024, conversation: None };
+    assert_eq!(chat::request_body(&p)["reasoning_effort"], json!("max"));
+    assert_eq!(responses::request_body(&p)["reasoning"]["effort"], json!("max"));
+}

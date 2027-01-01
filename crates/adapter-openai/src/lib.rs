@@ -351,28 +351,36 @@ async fn handle(http: reqwest::Client, mut req: Request, mut sink: Sink) -> anyh
 }
 
 async fn catalog(http: &reqwest::Client, settings: &Value, credential: Option<String>, sink: &mut Sink) -> anyhow::Result<()> {
-    let (token, account, refreshed) = match bearer(http, settings, &credential, false).await {
-        Ok(t) => t,
-        Err((c, m)) => return sink.error(c, m).await,
-    };
-    if let Some(r) = refreshed {
-        sink.send(&Event::Credential { value: r }).await?;
-    }
     let path = settings["models_path"].as_str().unwrap_or("/models");
-    let mut r = http.get(format!("{}{path}", base(settings))).bearer_auth(&token);
-    if let (Some(h), Some(a)) = (settings["auth"]["account_header"].as_str(), &account) {
-        r = r.header(h, a);
-    }
-    if let Some(hs) = settings["headers"].as_object() {
-        for (k, v) in hs {
-            if let Some(v) = v.as_str() {
-                r = r.header(k, v);
+    let mut force = false;
+    let resp = loop {
+        let (token, account, refreshed) = match bearer(http, settings, &credential, force).await {
+            Ok(t) => t,
+            Err((c, m)) => return sink.error(c, m).await,
+        };
+        if let Some(r) = refreshed {
+            sink.send(&Event::Credential { value: r }).await?;
+        }
+        let mut r = http.get(format!("{}{path}", base(settings))).bearer_auth(&token);
+        if let (Some(h), Some(a)) = (settings["auth"]["account_header"].as_str(), &account) {
+            r = r.header(h, a);
+        }
+        if let Some(hs) = settings["headers"].as_object() {
+            for (k, v) in hs {
+                if let Some(v) = v.as_str() {
+                    r = r.header(k, v);
+                }
             }
         }
-    }
-    let resp = match r.send().await {
-        Ok(r) => r,
-        Err(e) => return sink.error(ErrorClass::Unavailable, format!("could not reach the provider: {e}")).await,
+        let resp = match r.send().await {
+            Ok(r) => r,
+            Err(e) => return sink.error(ErrorClass::Unavailable, format!("could not reach the provider: {e}")).await,
+        };
+        if resp.status().as_u16() == 401 && !force && settings["auth"]["kind"].as_str().unwrap_or("api_key") != "api_key" {
+            force = true;
+            continue;
+        }
+        break resp;
     };
     let status = resp.status().as_u16();
     let body = match read_bounded_text(resp, MAX_NON_STREAM_BODY_BYTES).await {

@@ -593,7 +593,7 @@ function killSwitch(ks) {
 // providers list them now. The server's default is used until the viewer
 // picks another; a pick holds only while the default it was made under is
 // still the default, so changing the default reaches new messages (#540).
-const REASONING_LEVELS = [["", "Reasoning: Auto"], ["off", "Reasoning: Off"], ["low", "Reasoning: Low"], ["medium", "Reasoning: Medium"], ["high", "Reasoning: High"]];
+const REASONING_LEVELS = [["", "Reasoning: Auto"], ["off", "Reasoning: Off"], ["low", "Reasoning: Low"], ["medium", "Reasoning: Medium"], ["high", "Reasoning: High"], ["max", "Reasoning: Max"]];
 
 async function modelPicker() {
   const { default: dflt, adapters } = await Server.models.list().catch(() => ({ default: null, adapters: [] }));
